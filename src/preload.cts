@@ -567,6 +567,18 @@ contextBridge.exposeInMainWorld(
     runtimeManaged: true as const,
     ...(harnessVersion === undefined ? {} : { harnessVersion }),
     attention: Object.freeze(attentionCapabilities),
+    runtimeUpdate: Object.freeze({
+      snapshot: async () => parseRuntimeUpdateNoticeSnapshot(await ipcRenderer.invoke("arkme:runtime-update-notice:snapshot")),
+      open: async (messageId: string) => await ipcRenderer.invoke("arkme:runtime-update-notice:open", messageId) as boolean,
+      onChanged(listener: (state: RuntimeUpdateNoticeSnapshot | null) => void): () => void {
+        const handler = (_event: Electron.IpcRendererEvent, value: unknown) => {
+          const state = parseRuntimeUpdateNoticeSnapshot(value);
+          if (state !== null || value === null) listener(state);
+        };
+        ipcRenderer.on("arkme:runtime-update-notice:changed", handler);
+        return () => { ipcRenderer.removeListener("arkme:runtime-update-notice:changed", handler); };
+      }
+    }),
     update: Object.freeze({
       status: async () => await ipcRenderer.invoke("arkme-app-update:status"),
       check: async () => {
