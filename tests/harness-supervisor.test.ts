@@ -1325,3 +1325,14 @@ test('timeout records completed authentication separately from unhealthy respons
   const line = log.split('\n').find(line => line.startsWith('[supervisor] startup-timeout '))!;
   expect(JSON.parse(line.slice(line.indexOf('{')))).toMatchObject({healthChecks: 3, pollCount: 4, phase: 'health-check', lastHealthReason: 'unhealthy'});
 });
+
+test('records both signal and exit wait outcomes without changing failed cleanup ownership',async()=>{
+ const h=await createHarness({noLaunchUrl:true,startupTimeoutMs:10,waitForExit:async()=>false});
+ await h.supervisor.start(h.root,{timeoutMs:10,pollIntervalMs:5}).catch(()=>{});
+ await new Promise(resolve=>setTimeout(resolve,50));
+ const log=await readFile(path.join(h.root,'logs','harness.log'),'utf8');
+ expect(log).toContain('startup-timeout');expect(log).toContain('startup-operation-failed');
+ expect(log).toContain('process-signal-result');expect(log).toContain('"exited":false');
+ expect(log).toContain('process-cleanup-failed');
+ h.child.exit(1);await h.supervisor.stop('quit');
+});

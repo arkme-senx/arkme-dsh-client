@@ -72,6 +72,31 @@ export function buildProcessTerminationPlan(
   return { kind: "signal", pid: -pid, signal };
 }
 
+export interface ProcessSignalDiagnostic {
+  signal: string;
+  signalResult: "sent" | "failed" | "already-exited";
+  elapsedMs: number;
+  commandExitCode?: number;
+  signalErrorCode?: string;
+}
+
+// Do not retain taskkill output: it contains localized text and process names.
+export async function signalHarnessProcessGroup(pid: number, signal: NodeJS.Signals): Promise<ProcessSignalDiagnostic> {
+  const started = Date.now();
+  const plan = buildProcessTerminationPlan(pid, signal);
+  try {
+    if (plan.kind === "taskkill") await execFile("taskkill.exe", plan.args);
+    else process.kill(plan.pid, plan.signal);
+    return {signal, signalResult: "sent", elapsedMs: Date.now() - started};
+  } catch (error) {
+    const e = error as NodeJS.ErrnoException;
+    if (plan.kind !== "taskkill" && !isNoSuchProcessError(error)) throw error;
+    return {signal, signalResult: isNoSuchProcessError(error) ? "already-exited" : "failed", elapsedMs: Date.now() - started,
+      ...(Number.isSafeInteger(e.code) ? {commandExitCode: Number(e.code)} : {}),
+      ...(["ENOENT", "EACCES", "EPERM", "ESRCH"].includes(String(e.code)) ? {signalErrorCode: String(e.code)} : {})};
+  }
+}
+
 export interface ManagedChild extends EventEmitter {
   send?: (message: unknown, callback: (error: Error | null) => void) => boolean;
   readonly pid?: number;
@@ -118,7 +143,7 @@ interface SupervisorDependencies {
   checkApiReady: (url: string, session: HarnessAuthSession) => Promise<boolean>;
   sleep: (milliseconds: number) => Promise<void>;
   now: () => number;
-  signalProcessGroup: (pid: number, signal: NodeJS.Signals) => Promise<void>;
+  signalProcessGroup: (pid: number, signal: NodeJS.Signals) => Promise<void | ProcessSignalDiagnostic>;
   waitForExit: (child: ManagedChild, timeoutMs: number) => Promise<boolean>;
   closeLog: (log: Writable) => Promise<void>;
   registerWorkspace: (url: string, workspacePath: string, signal: AbortSignal, session: HarnessAuthSession) => Promise<void>;
@@ -660,7 +685,7 @@ export class HarnessProcessSupervisor {
       return { running, url };
     } catch (error) {
       const diagnostic = harnessFailureDiagnostic(error);
-      if (Object.keys(diagnostic).length) this.recordLifecycle(running, "startup-operation-failed", {...diagnostic});
+      this.recordLifecycle(running, "startup-operation-failed", {failureKind: error instanceof Error && error.message.startsWith("Harness did not become ready within ") ? "readiness-timeout" : "startup-error", ...diagnostic});
       try { await this.stopRunningProcess(running, false); }
       catch (cleanupError) {
         this.recordLifecycle(running, "process-cleanup-failed", {...harnessFailureDiagnostic(cleanupError)});
@@ -982,15 +1007,21 @@ export class HarnessProcessSupervisor {
         pid,
         expected: running.expectedStop
       });
-      await this.dependencies.signalProcessGroup(pid, "SIGTERM");
+      const terminate = await this.dependencies.signalProcessGroup(pid, "SIGTERM");
+      this.recordLifecycle(running, "process-signal-result", {signal: "SIGTERM", ...terminate});
+      const waitStarted = this.dependencies.now();
       const exited = await this.dependencies.waitForExit(running.child, SHUTDOWN_TIMEOUT_MS);
+      this.recordLifecycle(running, "process-exit-wait", {signal: "SIGTERM", exited, timeoutMs: SHUTDOWN_TIMEOUT_MS, elapsedMs: this.dependencies.now() - waitStarted});
       if (!exited) {
         this.recordLifecycle(running, "process-force-stop-requested", { pid });
-        await this.dependencies.signalProcessGroup(pid, "SIGKILL");
+        const force = await this.dependencies.signalProcessGroup(pid, "SIGKILL");
+        this.recordLifecycle(running, "process-signal-result", {signal: "SIGKILL", ...force});
+        const forceWaitStarted = this.dependencies.now();
         const forceExited = await this.dependencies.waitForExit(
           running.child,
           FORCE_EXIT_TIMEOUT_MS
         );
+        this.recordLifecycle(running, "process-exit-wait", {signal: "SIGKILL", exited: forceExited, timeoutMs: FORCE_EXIT_TIMEOUT_MS, elapsedMs: this.dependencies.now() - forceWaitStarted});
         if (!forceExited) {
           throw new Error(`Harness process ${pid} did not exit after SIGKILL`);
         }
@@ -1278,25 +1309,7 @@ const defaultDependencies: SupervisorDependencies = {
     await new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
   },
   now: () => Date.now(),
-  signalProcessGroup: async (pid, signal) => {
-    try {
-      const plan = buildProcessTerminationPlan(pid, signal);
-      if (plan.kind === "taskkill") {
-        try {
-          await execFile("taskkill.exe", plan.args);
-        } catch {
-          // The child may have exited between the check and taskkill, or the
-          // tree may contain a process we cannot terminate. Shutdown is best
-          // effort; never replace the original startup/runtime error with a
-          // taskkill diagnostic.
-        }
-      } else {
-        process.kill(plan.pid, plan.signal);
-      }
-    } catch (error) {
-      if (!isNoSuchProcessError(error)) throw error;
-    }
-  },
+  signalProcessGroup: signalHarnessProcessGroup,
   waitForExit: async (child, timeoutMs) => {
     if (child.exitCode !== null || child.signalCode !== null) return true;
     return new Promise<boolean>((resolve) => {

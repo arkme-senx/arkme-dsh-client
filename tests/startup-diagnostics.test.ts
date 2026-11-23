@@ -191,3 +191,16 @@ test('keeps correlation and completed recovery on offline resend',async()=>{
  reporter.begin();await reporter.settled();expect(sent).toHaveLength(2);
  expect(sent.find(r=>r.recovery==='completed')).toEqual(saved.find(r=>r.recovery==='completed'));
 });
+
+test('retains current timed stop evidence when child output pushes spawn outside tail', async()=>{
+ const dir=await mkdtemp(path.join(os.tmpdir(),'startup-tail-'));roots.push(dir);
+ const file=path.join(dir,'harness.log');const since=Date.now()-1000;
+ await writeFile(file,'[supervisor] spawned {}\n'+'x'.repeat(70000)+'\n'+
+  `[supervisor] process-signal-result {"atMs":${since-1},"signal":"SIGTERM","signalResult":"sent"}\n`+
+  `[supervisor] process-signal-result {"atMs":${since+1},"signal":"SIGKILL","signalResult":"failed","commandExitCode":5,"stderr":"secret username"}\n`+
+  `[supervisor] process-exit-wait {"atMs":${since+2},"signal":"SIGKILL","exited":false,"timeoutMs":5000}\n`);
+ const tail=await startupLifecycleTail(file,since);
+ expect(tail).toContain('"commandExitCode":5');expect(tail).toContain('"exited":false');
+ expect(tail).not.toContain('SIGTERM');expect(tail).not.toContain('secret');
+ expect(await startupLifecycleTail(file)).toBe('');
+});
