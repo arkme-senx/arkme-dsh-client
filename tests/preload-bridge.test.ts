@@ -477,7 +477,7 @@ describe("desktop notification preload", () => {
     stopSecond();
   });
 
-  it("installs the private runtime update renderer without exposing it to the Arkme plugin", async () => {
+  it("keeps the runtime update renderer private alongside the bounded desktop bridge", async () => {
     const { document, emit, exposed, invokeCalls } = await executePreload("0.1.0-rc.8");
 
     await vi.waitFor(() => expect(document.getElementById("arkme-runtime-update-notice")).not.toBeNull());
@@ -898,4 +898,28 @@ it("retains the latest acknowledged restore value when a newer save fails", asyn
   rejectC(new Error("disk full"));
   await saveC;
   expect(bridge.restore()).toBe('{"sessionId":"B"}');
+});
+
+describe('runtime update sidebar bridge', () => {
+  it('exposes a frozen snapshot/open/events bridge with safe state parsing', async () => {
+    const { exposed, invokeCalls, emit } = await executePreload('0.2.1-rc.2');
+    const desktop = exposed.arkmeDesktop as { runtimeUpdate: {
+      snapshot(): Promise<unknown>;
+      open(messageId: string): Promise<boolean>;
+      onChanged(listener: (state: unknown) => void): () => void;
+    }};
+    expect(Object.isFrozen(desktop.runtimeUpdate)).toBe(true);
+    await desktop.runtimeUpdate.snapshot();
+    await desktop.runtimeUpdate.open('attempt:installed');
+    expect(invokeCalls).toContainEqual({ channel: 'arkme:runtime-update-notice:open', args: ['attempt:installed'] });
+    expect(invokeCalls.some(call => call.channel === 'arkme:runtime-update-notice:restart')).toBe(false);
+    const listener = vi.fn();
+    const stop = desktop.runtimeUpdate.onChanged(listener);
+    const state = { schemaVersion: 1, messageId: 'attempt:installed', kind: 'installed', visible: false };
+    emit('arkme:runtime-update-notice:changed', state);
+    expect(listener).toHaveBeenLastCalledWith(state);
+    stop();
+    emit('arkme:runtime-update-notice:changed', { ...state, visible: true });
+    expect(listener).toHaveBeenCalledTimes(1);
+  });
 });

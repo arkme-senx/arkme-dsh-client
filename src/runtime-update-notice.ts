@@ -4,6 +4,7 @@ import type { RuntimeInstallProgress } from "./runtime/manager.js";
 export const RUNTIME_UPDATE_NOTICE_SNAPSHOT_CHANNEL = "arkme:runtime-update-notice:snapshot";
 export const RUNTIME_UPDATE_NOTICE_CHANGED_CHANNEL = "arkme:runtime-update-notice:changed";
 export const RUNTIME_UPDATE_NOTICE_DISMISS_CHANNEL = "arkme:runtime-update-notice:dismiss";
+export const RUNTIME_UPDATE_NOTICE_OPEN_CHANNEL = "arkme:runtime-update-notice:open";
 export const RUNTIME_UPDATE_NOTICE_RESTART_CHANNEL = "arkme:runtime-update-notice:restart";
 
 export type RuntimeUpdateNoticeKind = "installing" | "installed" | "failed";
@@ -43,7 +44,7 @@ interface RuntimeUpdateNoticeCoordinatorOptions {
   quit(): void;
   applicationName?: string;
   diagnostic?(
-    event: "installing" | "dismissed" | "installed" | "failed" | "restart-requested" | "native-notification-failed",
+    event: "installing" | "dismissed" | "opened" | "installed" | "failed" | "restart-requested" | "native-notification-failed",
     details: { messageId: string; error?: string }
   ): void;
 }
@@ -126,6 +127,16 @@ export class RuntimeUpdateNoticeCoordinator {
     this.current = { ...this.current, visible: false };
     this.publish();
     this.options.diagnostic?.("dismissed", { messageId });
+    return true;
+  }
+
+  open(senderUrl: string, messageId: unknown): boolean {
+    if (!this.isCurrentHarnessPage(senderUrl) || typeof messageId !== "string"
+      || this.current === undefined || this.current.messageId !== messageId
+      || this.suppressedByAppUpdate || this.restartRequested) return false;
+    this.current = { ...this.current, visible: true };
+    this.publish();
+    this.options.diagnostic?.("opened", { messageId });
     return true;
   }
 
@@ -268,6 +279,9 @@ export function registerRuntimeUpdateNoticeIpc(
   ));
   ipc.handle(RUNTIME_UPDATE_NOTICE_DISMISS_CHANNEL, (event, messageId) => (
     coordinator.dismiss(event.senderFrame?.url ?? "", messageId)
+  ));
+  ipc.handle(RUNTIME_UPDATE_NOTICE_OPEN_CHANNEL, (event, messageId) => (
+    coordinator.open(event.senderFrame?.url ?? "", messageId)
   ));
   ipc.handle(RUNTIME_UPDATE_NOTICE_RESTART_CHANNEL, (event, messageId) => (
     coordinator.restart(event.senderFrame?.url ?? "", messageId)
