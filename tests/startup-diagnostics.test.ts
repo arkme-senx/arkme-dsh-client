@@ -204,3 +204,18 @@ test('retains current timed stop evidence when child output pushes spawn outside
  expect(tail).not.toContain('SIGTERM');expect(tail).not.toContain('secret');
  expect(await startupLifecycleTail(file)).toBe('');
 });
+
+test('runtime cleanup primary code survives offline queue and upload sanitization',async()=>{
+ const {withStagingCleanup}=await import('../src/runtime/cleanup-diagnostics.js');
+ const {reporter,directory,fetcher}=await fixture();
+ reporter.begin();
+ try {await withStagingCleanup(async()=>{throw Object.assign(new Error('private-primary'),{code:'ENOSPC',syscall:'open'})},async()=>{throw Object.assign(new Error('cleanup'),{code:'ENOTEMPTY',syscall:'rmdir'})});}
+ catch(error){reporter.fail((error as Error).stack!);}
+ await reporter.settled();
+ const files=await readdir(directory);expect(files).toHaveLength(1);
+ const report=JSON.parse(await readFile(path.join(directory,files[0]!),'utf8'));
+ expect(report.log).toContain('[runtime-cleanup]');expect(report.log).toContain('ENOSPC');
+ expect(report.log).not.toContain('private-primary');
+ expect(fetcher).toHaveBeenCalled();
+ expect(String(vi.mocked(fetcher).mock.calls[0]![1]!.body)).toContain('ENOSPC');
+});
