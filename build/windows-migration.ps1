@@ -475,6 +475,8 @@ public sealed class JiwoMigrationProcess : IDisposable {
         if(native!=null)verification.Data["JiwoOriginalNativeCode"]=native.NativeErrorCode;
         throw;
       } finally {result.Dispose();}
+      original.Data["JiwoExitVerified"]=true;
+      original.Data["JiwoExited"]=exited;
       if(exited)return null;throw;
     }
   }
@@ -493,10 +495,14 @@ public sealed class JiwoMigrationProcess : IDisposable {
 }
 '@
 }
-function Write-MigrationProcessDiagnostic($Failure, [int]$ProcessId, [long]$ElapsedMs) {
+function Write-MigrationProcessDiagnostic($Failure, [int]$ProcessId, [long]$ElapsedMs, [string]$CandidateName = 'unknown', [bool]$CimPathPresent = $false) {
   # Fixed keys and enum values only: no paths, command lines, SID or exception text.
   $base=$Failure.Exception.GetBaseException()
   $detail=[ordered]@{operation='process-open';pid=$ProcessId;elapsedMs=$ElapsedMs;hresult=$base.HResult}
+  $detail.candidateName=if($CandidateName -in @('jotmo.exe','Jotmo-Kernel.exe','arkme.exe','node.exe')){$CandidateName}else{'unknown'}
+  $detail.cimPathPresent=$CimPathPresent
+  $detail.exitVerified=$base.Data['JiwoExitVerified'] -eq $true
+  if($detail.exitVerified){$detail.exited=$base.Data['JiwoExited'] -eq $true}
   $allowed=@('OpenProcess','GetProcessTimes','GetProcessTimes.ExitCheck','QueryFullProcessImageName')
   if($base -is [ComponentModel.Win32Exception]){$detail.nativeErrorCode=$base.NativeErrorCode}
   if($base.Data['JiwoNativeApi'] -in $allowed){$detail.nativeApi=$base.Data['JiwoNativeApi']}
@@ -515,7 +521,7 @@ function Get-MigrationProcesses([string[]]$Roots) {
     try { $process=[JiwoMigrationProcess]::Open([int]$item.ProcessId) }
     catch {
       # Diagnostic failure must not replace the original process verification error.
-      try { Write-MigrationProcessDiagnostic $_ ([int]$item.ProcessId) $openTimer.ElapsedMilliseconds } catch {}
+      try { Write-MigrationProcessDiagnostic $_ ([int]$item.ProcessId) $openTimer.ElapsedMilliseconds $item.Name (![string]::IsNullOrWhiteSpace($item.ExecutablePath)) } catch {}
       throw
     }
     if(!$process){continue}

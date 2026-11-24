@@ -1,3 +1,4 @@
+import { withStagingCleanup } from "./cleanup-diagnostics.js";
 import { randomUUID } from "node:crypto";
 import { access, lstat, mkdir, open, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -531,7 +532,7 @@ export class ElectronRuntimeManager {
     const stagingPath = path.join(this.stagingPath, `${manifest.releaseId}-${randomUUID()}`);
     await rm(stagingPath, { recursive: true, force: true });
     await mkdir(stagingPath, { recursive: true });
-    try {
+    await withStagingCleanup(async () => {
       await this.options.installRelease(manifest, stagingPath, progress);
       await writeFile(
         path.join(stagingPath, RELEASE_ENVIRONMENT_RECEIPT),
@@ -543,9 +544,7 @@ export class ElectronRuntimeManager {
       await rename(stagingPath, releasePath);
       this.discardExistingRuntime = false;
       await this.resolveRelease(manifest.releaseId, false);
-    } finally {
-      await rm(stagingPath, { recursive: true, force: true });
-    }
+    }, () => rm(stagingPath, { recursive: true, force: true }));
   }
 
   private async resolveRelease(releaseId: string, probation: boolean): Promise<ResolvedElectronRuntime> {

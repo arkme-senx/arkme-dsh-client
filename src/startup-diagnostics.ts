@@ -54,20 +54,27 @@ export async function startupLifecycleTail(file: string, since = 0): Promise<str
     if (start > 0) lines.shift();
     let latest = -1;
     for (let i = lines.length - 1; i >= 0; i--) if (lines[i]!.startsWith('[supervisor] spawned ')) { latest = i; break; }
-    if (latest < 0) return ''; // Do not reuse unrelated/historical logs.
-    lines = lines.slice(latest);
+    // A noisy child can push spawned outside the 64 KiB tail. In that case
+    // only accept timestamped lifecycle records from the current attempt.
+    if (latest < 0 && since <= 0) return '';
+    if (latest >= 0) lines = lines.slice(latest);
     const selected: string[] = [];
     for (const line of lines) {
-      const match = /^\[supervisor\] (spawned|startup-operation-failed|process-cleanup-failed|authentication-started|authentication-ready|authentication-failed|post-authentication-started|post-authentication-ready|post-authentication-failed|health-waiting|health-ready|startup-timeout|process-exit|process-stop-requested|process-force-stop-requested) (\{.*\})$/.exec(line);
+      const match = /^\[supervisor\] (spawned|startup-operation-failed|process-cleanup-failed|authentication-started|authentication-ready|authentication-failed|post-authentication-started|post-authentication-ready|post-authentication-failed|health-waiting|health-ready|startup-timeout|process-exit|process-stop-requested|process-force-stop-requested|process-signal-result|process-exit-wait) (\{.*\})$/.exec(line);
       if (!match) continue;
       try {
         const parsed = JSON.parse(match[2]!) as Record<string, unknown>;
+        if (latest < 0 && (typeof parsed.atMs !== 'number' || parsed.atMs < since)) continue;
         const safe: Record<string, number | boolean | string> = {};
-        for (const key of ['timeoutMs','healthChecks','pollCount','code','expected','atMs','elapsedMs','lastHealthStatus','status','nativeHresult']) {
+        for (const key of ['timeoutMs','healthChecks','pollCount','code','expected','atMs','elapsedMs','lastHealthStatus','status','nativeHresult','commandExitCode','exited']) {
           const v = parsed[key];
-          if ((typeof v === 'number' && Number.isSafeInteger(v)) || (key === 'expected' && typeof v === 'boolean')) safe[key] = v;
+          if ((typeof v === 'number' && Number.isSafeInteger(v)) || ((key === 'expected' || key === 'exited') && typeof v === 'boolean')) safe[key] = v;
         }
         const enums: Record<string, readonly string[]> = {
+          failureKind: ['readiness-timeout','startup-error'],
+          signal: ['SIGTERM','SIGKILL'],
+          signalResult: ['sent','failed','already-exited'],
+          signalErrorCode: ['ENOENT','EACCES','EPERM','ESRCH'],
           operation: ['register-new','verify-previous','clear-exited'],
           authPhase: ['token-exchange','token-response','authenticated-page','page-response'],
           diagnosticReason: ['request-timeout','cancelled','protocol-error','network-error','invalid-pid','query-timeout','query-output-limit','query-unavailable','query-failed','invalid-json','invalid-identity','process-missing','liveness-unverified','command-line-unavailable'],

@@ -41,8 +41,18 @@ try {
     Assert-True ($native.Data['JiwoNativeApi'] -in @('OpenProcess','GetProcessTimes','QueryFullProcessImageName','GetProcessTimes.ExitCheck')) 'Failure API diagnostic missing.'
     $captured=@(Write-MigrationProcessDiagnostic $_ 4 1 6>&1)
   }
+  Assert-True (($captured | Out-String) -match 'exitVerified') 'Exit verification diagnostic missing.'
+  Assert-True (($captured | Out-String) -match 'candidateName') 'Candidate classification missing.'
   Assert-True (($captured | Out-String) -match 'nativeErrorCode') 'Native code missing from safe transcript.'
   Assert-True (!(($captured | Out-String).Contains($root))) 'Private path entered diagnostic.'
+  # Synthetic native code validates metadata transport, not reproduction of the incident.
+  $synthetic=New-Object ComponentModel.Win32Exception 31
+  $synthetic.Data['JiwoNativeApi']='QueryFullProcessImageName'
+  $synthetic.Data['JiwoExitVerified']=$true
+  $synthetic.Data['JiwoExited']=$false
+  try {throw $synthetic} catch {$line=(Write-MigrationProcessDiagnostic $_ 123 20 'arkme.exe' $true 6>&1 | Out-String -Width 4096)}
+  Write-Output $line
+  Assert-True ($line -match '"nativeErrorCode":31' -and $line -match '"exitVerified":true' -and $line -match '"exited":false' -and $line -match '"candidateName":"arkme.exe"') 'Native31 metadata missing.'
   $script:mode='normal'
   $held=[JiwoMigrationProcess]::Open($fixture.Id)
   try {

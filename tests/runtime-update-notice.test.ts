@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   RUNTIME_UPDATE_NOTICE_CHANGED_CHANNEL,
   RUNTIME_UPDATE_NOTICE_DISMISS_CHANNEL,
+  RUNTIME_UPDATE_NOTICE_OPEN_CHANNEL,
   RUNTIME_UPDATE_NOTICE_RESTART_CHANNEL,
   RUNTIME_UPDATE_NOTICE_SNAPSHOT_CHANNEL,
   RuntimeUpdateNoticeCoordinator,
@@ -266,7 +267,7 @@ describe("client update suppresses runtime notices", () => {
 });
 
 describe("runtime update notice IPC and styles", () => {
-  it("maps only bounded snapshot, dismiss and restart handlers to the coordinator", async () => {
+  it("maps only bounded snapshot, open, dismiss and restart handlers to the coordinator", async () => {
     const { coordinator, quit, relaunch } = fixture();
     const handlers = new Map<string, (event: { senderFrame?: { url: string } | null }, value?: unknown) => unknown>();
     registerRuntimeUpdateNoticeIpc({
@@ -275,6 +276,7 @@ describe("runtime update notice IPC and styles", () => {
 
     expect([...handlers.keys()].sort()).toEqual([
       RUNTIME_UPDATE_NOTICE_DISMISS_CHANNEL,
+      RUNTIME_UPDATE_NOTICE_OPEN_CHANNEL,
       RUNTIME_UPDATE_NOTICE_RESTART_CHANNEL,
       RUNTIME_UPDATE_NOTICE_SNAPSHOT_CHANNEL
     ].sort());
@@ -397,4 +399,37 @@ it('rejects stale runtime restart actions while a client installation owns resta
   expect(quit).not.toHaveBeenCalled();
   coordinator.setAppUpdateState({status:'current',canAutoInstall:false});
   expect(coordinator.restart(`${harnessOrigin}/workspace`,notice.messageId)).toBe(true);
+});
+
+describe('runtime notice sidebar reopening', () => {
+  it.each(['installing', 'installed', 'failed'] as const)('reopens dismissed %s without restarting or native notifications', kind => {
+    const f = fixture();
+    const handlers = new Map<string, (event: { senderFrame?: { url: string } | null }, value?: unknown) => unknown>();
+    registerRuntimeUpdateNoticeIpc({ handle: (channel, handler) => { handlers.set(channel, handler); } }, f.coordinator);
+    const first = f.coordinator.beginInstallation('sidebar');
+    const notice = kind === 'installed' ? f.coordinator.completeInstallation('sidebar')
+      : kind === 'failed' ? f.coordinator.failInstallation('sidebar') : first;
+    const sender = { senderFrame: { url: harnessOrigin } };
+    expect(f.coordinator.dismiss(harnessOrigin, notice.messageId)).toBe(true);
+    expect(handlers.get('arkme:runtime-update-notice:open')?.(sender, notice.messageId)).toBe(true);
+    expect(f.coordinator.snapshot(harnessOrigin)).toMatchObject({ kind, visible: true });
+    expect(f.relaunch).not.toHaveBeenCalled();
+    expect(f.quit).not.toHaveBeenCalled();
+    expect(f.notifications).toHaveLength(0);
+  });
+
+  it('rejects unknown origins, stale messages and app-update suppression', () => {
+    const f = fixture();
+    const handlers = new Map<string, (event: { senderFrame?: { url: string } | null }, value?: unknown) => unknown>();
+    registerRuntimeUpdateNoticeIpc({ handle: (channel, handler) => { handlers.set(channel, handler); } }, f.coordinator);
+    const open = (url: string, id: unknown) => handlers.get('arkme:runtime-update-notice:open')?.({ senderFrame: { url } }, id);
+    expect(open(harnessOrigin, 'missing')).toBe(false);
+    const first = f.coordinator.beginInstallation('sidebar');
+    f.coordinator.dismiss(harnessOrigin, first.messageId);
+    expect(open('https://untrusted.test', first.messageId)).toBe(false);
+    expect(open(harnessOrigin, 'stale')).toBe(false);
+    f.coordinator.setAppUpdateState({ status: 'installing', canAutoInstall: true });
+    expect(open(harnessOrigin, first.messageId)).toBe(false);
+    expect(f.coordinator.snapshot(harnessOrigin)?.visible).toBe(false);
+  });
 });
