@@ -1067,6 +1067,7 @@ if (window.top === window) {
     },
     start: () => ipcRenderer.invoke(enginePrefix + "start"),
     restart: () => ipcRenderer.invoke(enginePrefix + "restart"),
-    repairSafeMode: () => ipcRenderer.invoke(enginePrefix + "repair-safe-mode")
+    repairSafeMode: () => ipcRenderer.invoke(enginePrefix + "repair-safe-mode"),
+    setLazy: (lazy: boolean) => ipcRenderer.invoke(enginePrefix + "set-lazy", lazy === true)
   }));
 }

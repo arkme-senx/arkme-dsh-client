@@ -197,6 +197,27 @@ export class RuntimeDataTransactionStore {
     return new RuntimeDataTransaction(this, record)
   }
 
+  async hasPendingRecovery(): Promise<boolean> {
+    if (!(await pathExists(this.transactionsPath))) return false
+    const entries = await readdir(this.transactionsPath, { withFileTypes: true })
+    for (const entry of entries) {
+      if (!TRANSACTION_ID_PATTERN.test(entry.name)) continue
+      if (entry.isSymbolicLink()) return true
+      if (!entry.isDirectory()) continue
+      const journalPath = join(this.transactionsPath, entry.name, 'transaction.json')
+      if (!(await pathExists(journalPath))) continue
+      try {
+        const record = JSON.parse(await readFile(journalPath, 'utf8')) as Partial<RuntimeDataTransactionRecord>
+        if (record.phase === 'completed') continue
+        if (record.phase === 'prepared' && record.restoreState === 'restored') continue
+        return true
+      } catch {
+        return true
+      }
+    }
+    return false
+  }
+
   async recover(): Promise<RuntimeDataRecovery[]> {
     if (!(await pathExists(this.transactionsPath))) return []
     const recoveries: RuntimeDataRecovery[] = []

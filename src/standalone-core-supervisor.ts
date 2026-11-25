@@ -15,9 +15,98 @@ export interface DesktopDshEngineState {
   readonly upright: boolean;
   readonly status: DesktopDshEngineStatus;
   readonly lazy: boolean;
+  readonly warmupScheduled?: boolean;
   readonly url?: string;
   readonly error?: string;
   readonly quarantinedPackages?: readonly string[];
+}
+
+export const UPRIGHT_DSH_WARMUP_DELAY_MS = 2_200;
+const DEFAULT_CORE_CRASH_WINDOW_MS = 60_000;
+const DEFAULT_CORE_CRASH_BACKOFFS_MS = [300, 1_000, 2_500] as const;
+
+export class DshEngineLaunchCancelledError extends Error {
+  constructor(message = "Background DSH engine launch was superseded") {
+    super(message);
+    this.name = "DshEngineLaunchCancelledError";
+  }
+}
+
+export function resolveNativeWindowBackgroundColor(shouldUseDarkColors: boolean): string {
+  return shouldUseDarkColors ? "#15171b" : "#ffffff";
+}
+
+export function resolveEffectiveDshLazyMode(
+  envValue: string | undefined,
+  persistedLazy: boolean
+): boolean {
+  if (envValue === "1") return true;
+  if (envValue === "0") return false;
+  return persistedLazy;
+}
+
+export type StandaloneCoreCrashDecision =
+  | { readonly allow: true; readonly attempt: number; readonly delayMs: number }
+  | { readonly allow: false; readonly recentCount: number };
+
+/**
+ * Bounded automatic crash-recovery budget for the standalone core process.
+ * Allows short-backoff restarts on transient crashes without spinning forever.
+ */
+export class StandaloneCoreCrashRecoveryPolicy {
+  private readonly crashTimestamps: number[] = [];
+
+  constructor(
+    private readonly maxRestartsInWindow = DEFAULT_CORE_CRASH_BACKOFFS_MS.length,
+    private readonly windowMs = DEFAULT_CORE_CRASH_WINDOW_MS,
+    private readonly backoffsMs: readonly number[] = DEFAULT_CORE_CRASH_BACKOFFS_MS
+  ) {}
+
+  recordCrash(nowMs = Date.now()): StandaloneCoreCrashDecision {
+    const cutoff = nowMs - this.windowMs;
+    while (this.crashTimestamps.length > 0 && this.crashTimestamps[0]! < cutoff) {
+      this.crashTimestamps.shift();
+    }
+    this.crashTimestamps.push(nowMs);
+    const count = this.crashTimestamps.length;
+    if (count > this.maxRestartsInWindow) {
+      return { allow: false, recentCount: count };
+    }
+    const delayMs = this.backoffsMs[Math.min(count - 1, this.backoffsMs.length - 1)] ?? 1_000;
+    return { allow: true, attempt: count, delayMs };
+  }
+
+  reset(): void {
+    this.crashTimestamps.length = 0;
+  }
+}
+
+/**
+ * Defers background DSH warm-up until after the standalone shell paints,
+ * while letting on-demand user requests cancel the timer and boot immediately.
+ */
+export class DeferredDshWarmupScheduler {
+  private timer: ReturnType<typeof setTimeout> | null = null;
+
+  schedule(delayMs: number, onTrigger: () => void): void {
+    this.cancel();
+    const safeDelay = Math.max(0, Math.trunc(delayMs));
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      onTrigger();
+    }, safeDelay);
+  }
+
+  cancel(): boolean {
+    if (this.timer === null) return false;
+    clearTimeout(this.timer);
+    this.timer = null;
+    return true;
+  }
+
+  isScheduled(): boolean {
+    return this.timer !== null;
+  }
 }
 
 export interface StandaloneCoreReadyInfo {

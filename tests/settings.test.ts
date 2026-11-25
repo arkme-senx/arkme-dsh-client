@@ -4,9 +4,12 @@ import path from "node:path";
 import { describe, expect, test } from "vitest";
 import {
   ensureDefaultWorkspace,
+  loadDesktopPreferences,
   loadLastWorkspace,
   resolveArkmeAppDataPath,
+  resolveDesktopPreferencesPath,
   resolveUserDataPath,
+  saveDesktopPreferences,
   saveLastWorkspace
 } from "../src/settings.js";
 
@@ -99,5 +102,22 @@ describe("workspace settings", () => {
     );
 
     await expect(loadLastWorkspace(settingsPath)).resolves.toBeNull();
+  });
+
+  test("persists and reloads desktop DSH lazy startup preferences independently of workspace settings", async () => {
+    const root = await makeTempDir();
+    const prefsPath = resolveDesktopPreferencesPath(root);
+    expect(prefsPath).toBe(path.join(root, "desktop-preferences.json"));
+
+    await expect(loadDesktopPreferences(prefsPath)).resolves.toEqual({ dshLazyStartup: false });
+
+    await saveDesktopPreferences(prefsPath, { dshLazyStartup: true });
+    await expect(loadDesktopPreferences(prefsPath)).resolves.toEqual({ dshLazyStartup: true });
+
+    await saveDesktopPreferences(prefsPath, { dshLazyStartup: false });
+    await expect(loadDesktopPreferences(prefsPath)).resolves.toEqual({ dshLazyStartup: false });
+
+    await writeFile(prefsPath, "{bad-json", "utf8");
+    await expect(loadDesktopPreferences(prefsPath)).resolves.toEqual({ dshLazyStartup: false });
   });
 });

@@ -62,6 +62,11 @@ export class DshAccountScopeStore {
 
   async configured(): Promise<boolean> { return await exists(this.registryPath); }
 
+  async hasPendingLegacyMigration(): Promise<boolean> {
+    const registry = await this.readRegistry();
+    return registry?.pendingLegacy !== undefined;
+  }
+
   async legacyLaunch(): Promise<DshAccountScopeLaunch> {
     const launch = this.paths(LEGACY_CONTAINER_REF, { kind: "legacy" });
     await Promise.all([
