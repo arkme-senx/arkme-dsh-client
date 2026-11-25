@@ -863,11 +863,10 @@ async function bootstrap(manualRetry = false): Promise<void> {
   if (canUseUpright) {
     uprightShellMode = true;
     activeLaunchRuntime = runtime;
+    setDesktopDshEngineState({ upright: true, status: "idle", lazy: dshLazyMode });
     await startUprightStandaloneCore(runtime, accountScopeLaunchPaths(userDataPath, accountScope));
     finishRuntimeBootstrap(accountScope.logPath);
-    if (dshLazyMode) {
-      setDesktopDshEngineState({ upright: true, status: "idle", lazy: true });
-    } else {
+    if (!dshLazyMode) {
       void ensureBackgroundDshEngineStarted();
     }
     return;
@@ -940,7 +939,7 @@ async function startUprightStandaloneCore(
 
 async function ensureBackgroundDshEngineStarted(): Promise<void> {
   if (!uprightShellMode) return;
-  if (desktopDshEngineState.status === "ready") return;
+  if (desktopDshEngineState.upright && desktopDshEngineState.status === "ready") return;
   if (dshEngineStartPromise !== null) return await dshEngineStartPromise;
   const runtime = activeLaunchRuntime;
   const scope = activeAccountScope;
