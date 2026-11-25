@@ -1054,3 +1054,19 @@ if (window.top === window && (process.platform === 'darwin' || process.platform 
     }
   });
 }
+
+// Scoped desktop DSH engine lifecycle bridge for Upright Shell architecture.
+if (window.top === window) {
+  const enginePrefix = "arkme-desktop-engine:";
+  contextBridge.exposeInMainWorld("arkmeDesktopEngine", Object.freeze({
+    getState: () => ipcRenderer.sendSync(enginePrefix + "get-state"),
+    onState: (listener: (state: unknown) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, state: unknown) => listener(state);
+      ipcRenderer.on(enginePrefix + "state", handler);
+      return () => { ipcRenderer.removeListener(enginePrefix + "state", handler); };
+    },
+    start: () => ipcRenderer.invoke(enginePrefix + "start"),
+    restart: () => ipcRenderer.invoke(enginePrefix + "restart"),
+    repairSafeMode: () => ipcRenderer.invoke(enginePrefix + "repair-safe-mode")
+  }));
+}
