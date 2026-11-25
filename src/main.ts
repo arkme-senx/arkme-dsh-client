@@ -892,6 +892,7 @@ async function startUprightStandaloneCore(
   standaloneCoreSupervisor = null;
 
   const { coreEntryPath } = standaloneCoreAssetPaths(runtime.arkmePluginPath);
+  const desktopComputerName = await readDesktopComputerName().catch(() => "");
   const supervisor = new StandaloneCoreSupervisor({
     execPath: process.execPath,
     entryPath: coreEntryPath,
@@ -901,6 +902,7 @@ async function startUprightStandaloneCore(
     inheritedEnv: {
       ...startupEnvironment,
       ARKME_APP_VERSION: app.getVersion(),
+      ...(desktopComputerName ? { ARKME_DESKTOP_COMPUTER_NAME: desktopComputerName } : {}),
       ...pluginHostEnvironment(masChannel, !app.isPackaged || packagedLocalTest ? paths.userDataPath : undefined),
       ...(paths.accountScopeRequired ? {
         ARKME_ACCOUNT_SCOPE_REQUIRED: "1",
@@ -1595,6 +1597,7 @@ async function initializeHarnessRuntime(
   });
   onProfileTransaction(provisionedProfile.runtimeTransaction);
   logDiagnostic("profile-ready", { dshHome: paths.dshHome, source: runtime.runtimeManaged ? "release-set" : "development" });
+  const desktopComputerName = await readDesktopComputerName().catch(() => "");
   const supervisor = new HarnessProcessSupervisor({
     // MAS x64 under Rosetta needs additional time to initialize the embedded runtime.
     ...(masChannel && process.arch === "x64" ? { startupTimeoutMs: 300_000 } : {}),
@@ -1639,6 +1642,7 @@ async function initializeHarnessRuntime(
     inheritedEnv: {
       ...packageManagerEnvironment,
       ARKME_APP_VERSION: app.getVersion(),
+      ...(desktopComputerName ? { ARKME_DESKTOP_COMPUTER_NAME: desktopComputerName } : {}),
       ...pluginHostEnvironment(masChannel, !app.isPackaged || packagedLocalTest ? paths.userDataPath : undefined),
       ...(uprightShellMode ? { ARKME_DSH_ENGINE_ONLY: "1" } : {}),
       ...(paths.localSessionStore ? {ARKME_LOCAL_SESSION_ROOT: paths.localSessionStore.root} : {}),
