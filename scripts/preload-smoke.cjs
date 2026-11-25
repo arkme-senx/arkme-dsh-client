@@ -61,6 +61,14 @@ app.whenReady().then(async () => {
     ipcMain.on("arkme:desktop-notification:permission-state", event => {
       event.returnValue = true;
     });
+    ipcMain.on("arkme-desktop-engine:get-state", event => {
+      event.returnValue = {
+        upright: true,
+        status: "idle",
+        lazy: false,
+        warmupScheduled: true
+      };
+    });
     ipcMain.handle("arkme:runtime-update-notice:snapshot", () => null);
     const manualUpdate = process.env.ARKME_TEST_MANUAL_UPDATE === "1";
     const updateActions = [];
@@ -118,6 +126,13 @@ app.whenReady().then(async () => {
       appUpdateOpenAvailable: typeof window.arkmeDesktop?.update?.open === "function",
       appUpdateSubscriptionAvailable: typeof window.arkmeDesktop?.update?.onChanged === "function",
       appUpdateShowInFolderAbsent: !("showInFolder" in (window.arkmeDesktop?.update ?? {})),
+      desktopEngineFrozen: Object.isFrozen(window.arkmeDesktopEngine),
+      desktopEngineState: window.arkmeDesktopEngine?.getState?.(),
+      desktopEngineControlsAvailable: typeof window.arkmeDesktopEngine?.onState === "function"
+        && typeof window.arkmeDesktopEngine?.start === "function"
+        && typeof window.arkmeDesktopEngine?.restart === "function"
+        && typeof window.arkmeDesktopEngine?.repairSafeMode === "function"
+        && typeof window.arkmeDesktopEngine?.setLazy === "function",
     })`);
     if (
       !result.present
@@ -138,6 +153,10 @@ app.whenReady().then(async () => {
       || !result.appUpdateOpenAvailable
       || !result.appUpdateSubscriptionAvailable
       || !result.appUpdateShowInFolderAbsent
+      || !result.desktopEngineFrozen
+      || result.desktopEngineState?.upright !== true
+      || result.desktopEngineState?.status !== "idle"
+      || !result.desktopEngineControlsAvailable
     ) {
       const details = preloadErrors.length > 0 ? `\n${preloadErrors.join("\n")}` : "";
       throw new Error(`Arkme desktop capability was not exposed: ${JSON.stringify(result)}${details}`);

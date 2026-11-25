@@ -18,3 +18,13 @@ test('requires candidate commit then clean authenticated renderer evidence for t
   expect(hasCompletedPackagedRuntimeStartup({ state, release: { releaseId: 'release-b' }, log: completed + ready })).toBe(false);
   expect(hasCompletedPackagedRuntimeStartup({ state, release, log: completed + 'render-ready {"url":"http://127.0.0.1:4321/?token=not-accepted"}' })).toBe(false);
 });
+
+test('accepts upright-shell pre-commit shell render followed by candidate commit and post-commit render-ready', () => {
+  const state = { activeReleaseId: 'release-upright' };
+  const release = { releaseId: 'release-upright' };
+  const preReady = 'render-ready {"url":"http://127.0.0.1:41234/"}\n';
+  const completed = 'runtime-candidate-complete {"releaseId":"release-upright"}\n';
+  const postReady = 'render-ready {"url":"http://127.0.0.1:41234/"}\n';
+  expect(hasCompletedPackagedRuntimeStartup({ state, release, log: preReady + completed })).toBe(false);
+  expect(hasCompletedPackagedRuntimeStartup({ state, release, log: preReady + completed + postReady })).toBe(true);
+});
