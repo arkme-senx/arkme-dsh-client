@@ -189,13 +189,13 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
     expect(launchCatch).toContain("if (!uprightShellMode) {\n        activeAccountScope = initialAccountScope;");
 
     // Regression checks for Codex R1 F1/F2/F3:
-    // F1: pendingLegacy checks previous harness exit BEFORE store.launch renames directories
+    // F1: beforeLegacyMigration hook enforces previous harness exit BEFORE transferCommittedIdentity and directory rename
     const scopeConfig = mainSource.slice(
       mainSource.indexOf("async function configureAccountScopeForRuntime("),
       mainSource.indexOf("async function attestDesktopAccountScope(")
     );
-    expect(scopeConfig.indexOf("hasPendingLegacyMigration")).toBeGreaterThan(-1);
-    expect(scopeConfig.indexOf("ensurePreviousHarnessExitedOnce")).toBeLessThan(scopeConfig.indexOf("store.launch("));
+    expect(scopeConfig.indexOf("ensurePreviousHarnessExitedOnce")).toBeGreaterThan(-1);
+    expect(scopeConfig.indexOf("ensurePreviousHarnessExitedOnce")).toBeLessThan(scopeConfig.indexOf("transferCommittedIdentity"));
 
     // F2: core crash recovery drains conversation drafts BEFORE replacing page; onExit preserves activeHarnessOrigin
     const recoverCore = mainSource.slice(
@@ -302,11 +302,11 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
       },
       harnessCookieInstaller: { idle: vi.fn(async () => undefined) },
       conversationQuitPrepared: false,
+      deferredAccountScopeRelaunch: false,
+      holdCandidateNavigation: false,
       longArticleWindows: { size: 0 },
       conversationWindows: { prepareToClose: vi.fn(async () => undefined) },
       desktopSessionSelection: { invalidate: vi.fn(), flush: vi.fn(async () => undefined) },
-      deferredAccountScopeRelaunch: false,
-      holdCandidateNavigation: false,
       app: { getPath: () => "/tmp/user-data" },
       accountScopeLaunchPaths: () => ({}),
       ensurePreviousHarnessExitedOnce: vi.fn(async () => undefined),
@@ -547,12 +547,12 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
       standaloneCoreSupervisor: { setDshEngineTarget: vi.fn(async () => true), stop: vi.fn(async () => undefined) },
       harnessCookieInstaller: { idle: vi.fn(async () => undefined) },
       conversationQuitPrepared: false,
+      deferredAccountScopeRelaunch: false,
+      holdCandidateNavigation: false,
       longArticleWindows: { size: 0 },
       conversationWindows: { prepareToClose: vi.fn(async () => undefined), flush: vi.fn(async () => undefined) },
       desktopSessionSelection: { invalidate: vi.fn(), flush: vi.fn(async () => undefined) },
       accountScopeStore: { launch: vi.fn(async () => ({ dshHome: "/tmp/new", logPath: "/tmp/new.log" })) },
-      deferredAccountScopeRelaunch: false,
-      holdCandidateNavigation: false,
       runtimeRecoveryRequired: false,
       runtimeFailureVisible: false,
       appUpdateNotices: { isInstalling: () => false },
@@ -609,5 +609,242 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
     releasePrep();
     await Promise.all([bgStart, retryPromise]);
     expect(order).toEqual(["old-launch-cancelled-gen-1->2", "bootstrap-start"]);
+  });
+
+  it("enforces previous-harness exit check before legacy rename on deferred/account-switch paths and restores lifecycle after update install failure (Commit 88dc772 F1 & F2)", async () => {
+    const mainSource = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+    const { DshAccountScopeStore } = await import("../src/dsh-account-scope.js");
+    const { mkdtempSync, writeFileSync, readFileSync: readFsSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const pathMod = await import("node:path");
+
+    // F1: configureAccountScopeForRuntime wires ensurePreviousHarnessExitedOnce into beforeLegacyMigration,
+    // so runtimeManaged deferred startup -> switchAccountScopeRuntime fails closed if the previous harness is still alive.
+    const configSlice = mainSource.slice(
+      mainSource.indexOf("async function configureAccountScopeForRuntime("),
+      mainSource.indexOf("async function attestDesktopAccountScope(")
+    );
+    const guardSlice = mainSource.slice(
+      mainSource.indexOf("function isDshGenerationActive("),
+      mainSource.indexOf("function clearNativeBadgeForExit(")
+    );
+    const engineSlice = mainSource.slice(
+      mainSource.indexOf("async function ensureBackgroundDshEngineStarted("),
+      mainSource.indexOf("async function restartBackgroundDshEngine(")
+    );
+    const switchSlice = mainSource.slice(
+      mainSource.indexOf("async function switchAccountScopeRuntime("),
+      mainSource.indexOf("function accountScopeLaunchPaths(")
+    );
+    const compiled = ts.transpileModule(`${guardSlice}\n${engineSlice}\n${configSlice}\n${switchSlice}`, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
+    }).outputText;
+
+    const userDataPath = mkdtempSync(pathMod.join(tmpdir(), "arkme-f1-legacy-"));
+    try {
+    const seedStore = new DshAccountScopeStore(userDataPath, () => "scope_migrated_01");
+    const legacy = await seedStore.legacyLaunch();
+    writeFileSync(pathMod.join(legacy.dshHome, "marker.txt"), "active-legacy");
+    await seedStore.reconcile({ kind: "account", userId: 99 });
+
+    let previousAlive = true;
+    const ensureExitChecks: string[] = [];
+    const ctx: Record<string, unknown> = {
+      DshAccountScopeStore,
+      DshEngineLaunchCancelledError,
+      appExitRequested: false,
+      uprightShellMode: true,
+      dshLazyMode: false,
+      masChannel: false,
+      dshEngineGeneration: 1,
+      dshEngineStartPromise: null,
+      dshWarmupScheduler: new DeferredDshWarmupScheduler(),
+      standaloneCoreRecoveryTimer: null,
+      standaloneCoreCrashRecovery: new StandaloneCoreCrashRecoveryPolicy(),
+      dshProfileRecoveredScope: null,
+      accountScopeStore: null,
+      accountScopeChoices: [],
+      activeAccountScope: null,
+      accountScopeReady: false,
+      activeHarnessOrigin: null,
+      lastHarnessReadyState: null,
+      activeLaunchRuntime: { arkmePluginPath: "/tmp/plugin", runtimeManaged: true },
+      runtimeDataStore: { transferCommittedIdentity: vi.fn(async () => undefined) },
+      desktopDshEngineState: { upright: true, status: "idle", lazy: false },
+      dshBackgroundAuthSession: null,
+      controller: null,
+      standaloneAuthAbort: null,
+      standaloneCoreSupervisor: { setDshEngineTarget: vi.fn(async () => true), stop: vi.fn(async () => undefined) },
+      directoryPickerBridge: { close: vi.fn(async () => undefined) },
+      desktopCapabilityBridge: { close: vi.fn(async () => undefined) },
+      appQuitGuard: { allowImmediateQuit: vi.fn(), restoreGuardedQuit: vi.fn() },
+      harnessCookieInstaller: { idle: vi.fn(async () => undefined) },
+      conversationQuitPrepared: false,
+      deferredAccountScopeRelaunch: false,
+      holdCandidateNavigation: false,
+      longArticleWindows: { size: 0 },
+      conversationWindows: { prepareToClose: vi.fn(async () => undefined), flush: vi.fn(async () => undefined) },
+      desktopSessionSelection: { invalidate: vi.fn(), flush: vi.fn(async () => undefined) },
+      app: { getPath: () => userDataPath },
+      logPath: "",
+      arkmePluginSupportsDesktopAccountScope: vi.fn(async () => true),
+      ensurePreviousHarnessExitedOnce: vi.fn(async (dir: string) => {
+        ensureExitChecks.push(dir);
+        if (previousAlive) throw new Error("previous harness still running");
+      }),
+      accountScopeLaunchPaths: (_dir: string, scope: { dshHome: string }) => ({ dshHome: scope.dshHome }),
+      startUprightStandaloneCore: vi.fn(async () => undefined),
+      scheduleDeferredDshWarmup: vi.fn(),
+      ensureDshProfileRecoveredForScope: vi.fn(async () => undefined),
+      setDesktopDshEngineState: (next: unknown) => { ctx.desktopDshEngineState = next; },
+      logDiagnostic: vi.fn(),
+      logUprightTiming: vi.fn(),
+      harnessCookieHeader: () => "dsh=1",
+      scheduleAccountScopeRelaunch: vi.fn(),
+      clearTimeout,
+      launchHarnessRuntime: vi.fn(async (rt: unknown) => {
+        ctx.controller = { stop: vi.fn(async () => undefined) };
+        (ctx.setDesktopDshEngineState as (s: unknown) => void)({ upright: true, status: "ready", lazy: false });
+        return rt;
+      })
+    };
+    vm.runInNewContext(compiled, ctx);
+
+    await (ctx.configureAccountScopeForRuntime as (u: string, r: unknown) => Promise<void>)(userDataPath, ctx.activeLaunchRuntime);
+    expect(ensureExitChecks).toEqual([]);
+    // Menu query must not migrate or fail while deferred.
+    expect(await (ctx.accountScopeStore as InstanceType<typeof DshAccountScopeStore>).accountContainers()).toEqual([]);
+    // Switching account scope while previous harness is still alive must abort BEFORE renaming legacy directory.
+    await expect((ctx.switchAccountScopeRuntime as () => Promise<void>)()).rejects.toThrow(/still running/i);
+    expect(ensureExitChecks).toEqual([userDataPath]);
+    expect(readFsSync(pathMod.join(legacy.dshHome, "marker.txt"), "utf8")).toBe("active-legacy");
+
+    // Once previous harness exits, switchAccountScopeRuntime migrates cleanly.
+    previousAlive = false;
+    await (ctx.switchAccountScopeRuntime as () => Promise<void>)();
+    expect(readFsSync(pathMod.join((ctx.activeAccountScope as { dshHome: string }).dshHome, "marker.txt"), "utf8")).toBe("active-legacy");
+
+    // F2: After stopHarnessForExit() succeeds during update install, a subsequent install failure
+    // calls restoreDesktopLifecycleAfterCancelledExit(), clears appExitRequested & closed bridges,
+    // and allows ensureBackgroundDshEngineStarted() to launch again.
+    ctx.controller = { stop: vi.fn(async () => undefined) };
+    ctx.standaloneCoreSupervisor = { setDshEngineTarget: vi.fn(async () => true), stop: vi.fn(async () => undefined) };
+    await (ctx.stopHarnessForExit as () => Promise<void>)();
+    await (ctx.closeDirectoryPickerForExit as () => Promise<void>)();
+    await (ctx.closeDesktopCapabilitiesForExit as () => Promise<void>)();
+    expect(ctx.appExitRequested).toBe(true);
+    expect(ctx.conversationQuitPrepared).toBe(true);
+    expect(ctx.directoryPickerBridge).toBeNull();
+    expect(ctx.desktopCapabilityBridge).toBeNull();
+
+    (ctx.restoreDesktopLifecycleAfterCancelledExit as () => void)();
+    expect(ctx.appExitRequested).toBe(false);
+    expect(ctx.conversationQuitPrepared).toBe(false);
+    expect((ctx.appQuitGuard as { restoreGuardedQuit: ReturnType<typeof vi.fn> }).restoreGuardedQuit).toHaveBeenCalledTimes(1);
+    expect((ctx.desktopDshEngineState as { status: string }).status).toBe("idle");
+
+    await (ctx.ensureBackgroundDshEngineStarted as () => Promise<void>)();
+    expect(ctx.launchHarnessRuntime as ReturnType<typeof vi.fn>).toHaveBeenCalledTimes(1);
+    expect((ctx.desktopDshEngineState as { status: string }).status).toBe("ready");
+
+    // Verify real installAppUpdateController callback + subscribe recovers BOTH upright and non-upright modes
+    // on BOTH synchronous launchInstaller() throw AND asynchronous failed-install notifications (Codex R2 F1).
+    const installFnSlice = mainSource.slice(
+      mainSource.indexOf("async function installAppUpdateController("),
+      mainSource.indexOf("function checkAutomaticUpdates(")
+    );
+    const installCompiled = ts.transpileModule(`${guardSlice}\n${installFnSlice}`, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
+    }).outputText;
+
+    for (const mode of [true, false]) {
+      for (const failureKind of ["sync", "async"] as const) {
+        let capturedInstallUpdate!: (target: { version: string; versionCode: number }, launch: () => void) => Promise<void>;
+        const listeners: Array<(snapshot: { status: string; failureStage?: string; error?: string; latestVersionCode?: number }) => void> = [];
+        const queued: Array<() => Promise<void>> = [];
+        const bootstrapMock = vi.fn(async () => undefined);
+        const restoreQuitMock = vi.fn();
+
+        class FakeUpdateController {
+          constructor(opts: { installUpdate?: typeof capturedInstallUpdate }) {
+            capturedInstallUpdate = opts.installUpdate!;
+          }
+          snapshotNow() { return { status: "idle" }; }
+          subscribe(fn: (snapshot: { status: string; failureStage?: string; error?: string; latestVersionCode?: number }) => void) {
+            listeners.push(fn);
+          }
+        }
+
+        const ic: Record<string, unknown> = {
+          DshEngineLaunchCancelledError,
+          ArkmeAppUpdateController: FakeUpdateController,
+          packagedLocalTest: false,
+          masChannel: false,
+          uprightShellMode: mode,
+          dshLazyMode: false,
+          appExitRequested: false,
+          conversationQuitPrepared: false,
+          dshEngineGeneration: 1,
+          dshEngineStartPromise: null,
+          dshWarmupScheduler: new DeferredDshWarmupScheduler(),
+          standaloneCoreRecoveryTimer: null,
+          controller: { stop: vi.fn(async () => undefined) },
+          dshBackgroundAuthSession: null,
+          standaloneAuthAbort: null,
+          standaloneCoreSupervisor: mode ? { setDshEngineTarget: vi.fn(async () => true), stop: vi.fn(async () => undefined) } : null,
+          directoryPickerBridge: { close: vi.fn(async () => undefined) },
+          desktopCapabilityBridge: { close: vi.fn(async () => undefined) },
+          harnessCookieInstaller: { idle: vi.fn(async () => undefined) },
+          longArticleWindows: { size: 0 },
+          conversationWindows: { prepareToClose: vi.fn(async () => undefined) },
+          desktopSessionSelection: { invalidate: vi.fn(), flush: vi.fn(async () => undefined) },
+          desktopDshEngineState: { upright: mode, status: "ready", lazy: false },
+          setDesktopDshEngineState: (next: unknown) => { ic.desktopDshEngineState = next; },
+          appQuitGuard: { allowImmediateQuit: vi.fn(), restoreGuardedQuit: restoreQuitMock },
+          appUpdateController: null,
+          appUpdateNotices: { attach: vi.fn() },
+          runtimeUpdateNotices: { setAppUpdateState: vi.fn() },
+          mainWindow: { isDestroyed: () => false },
+          appIdentity: { appId: "cc.jiwo.arkme" },
+          runtimeServiceConfig: { serviceBaseUrl: "https://api.jotmo.cc" },
+          app: { getPath: () => userDataPath, getVersion: () => "1.0.0", isPackaged: true },
+          process: { platform: "darwin", arch: "arm64", resourcesPath: "/tmp" },
+          resolveSupportedAppUpdateTarget: () => ({ platform: "darwin", arch: "arm64" }),
+          resolveAppUpdateInstallReceiptPath: () => pathMod.join(userDataPath, "receipt.json"),
+          reconcilePendingAppUpdateInstall: vi.fn(async () => ({ outcome: "none" })),
+          writePendingAppUpdateInstall: vi.fn(async () => undefined),
+          clearPendingAppUpdateInstall: vi.fn(async () => undefined),
+          createElectronAppUpdater: vi.fn(),
+          clearNativeBadgeForExit: vi.fn(),
+          logDiagnostic: vi.fn(),
+          clearTimeout,
+          enqueueAction: (fn: () => Promise<void>) => { queued.push(fn); },
+          bootstrap: bootstrapMock
+        };
+        vm.runInNewContext(installCompiled, ic);
+        await (ic.installAppUpdateController as (v: number) => Promise<void>)(100);
+
+        if (failureKind === "sync") {
+          await expect(
+            capturedInstallUpdate({ version: "1.0.1", versionCode: 101 }, () => { throw new Error("quitAndInstall failed"); })
+          ).rejects.toThrow("quitAndInstall failed");
+        } else {
+          await capturedInstallUpdate({ version: "1.0.1", versionCode: 101 }, () => undefined);
+          expect(ic.appExitRequested).toBe(true);
+        }
+        // Emit failed/install notification just as ArkmeAppUpdateController.fail("install", ...) does.
+        for (const fn of listeners) fn({ status: "failed", failureStage: "install", error: "install failed" });
+
+        expect(ic.appExitRequested).toBe(false);
+        expect(ic.conversationQuitPrepared).toBe(false);
+        expect(restoreQuitMock).toHaveBeenCalled();
+        expect(queued).toHaveLength(1);
+        await queued[0]!();
+        expect(bootstrapMock).toHaveBeenCalledWith(true);
+      }
+    }
+    } finally {
+      rmSync(userDataPath, { recursive: true, force: true });
+    }
   });
 });

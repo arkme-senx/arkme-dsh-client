@@ -842,11 +842,31 @@ async function stopHarnessForExit(): Promise<void> {
 }
 
 async function closeDirectoryPickerForExit(): Promise<void> {
-  await directoryPickerBridge?.close();
+  const bridge = directoryPickerBridge;
+  directoryPickerBridge = null;
+  await bridge?.close();
 }
 
 async function closeDesktopCapabilitiesForExit(): Promise<void> {
-  await desktopCapabilityBridge?.close();
+  const bridge = desktopCapabilityBridge;
+  desktopCapabilityBridge = null;
+  await bridge?.close();
+}
+
+function restoreDesktopLifecycleAfterCancelledExit(): void {
+  appExitRequested = false;
+  conversationQuitPrepared = false;
+  appQuitGuard?.restoreGuardedQuit();
+  if (uprightShellMode && controller === null) {
+    const quarantined = desktopDshEngineState.quarantinedPackages;
+    setDesktopDshEngineState({
+      upright: true,
+      status: "idle",
+      lazy: dshLazyMode,
+      warmupScheduled: false,
+      ...(quarantined === undefined ? {} : { quarantinedPackages: quarantined })
+    });
+  }
 }
 
 function clearNativeBadgeForExit(): void {
@@ -935,6 +955,8 @@ async function bootstrap(manualRetry = false): Promise<void> {
     standaloneCoreRecoveryTimer = null;
   }
   if (manualRetry) {
+    appExitRequested = false;
+    conversationQuitPrepared = false;
     standaloneCoreCrashRecovery.reset();
     previousHarnessExitChecked = false;
     dshProfileRecoveredScope = null;
@@ -1319,13 +1341,11 @@ async function configureAccountScopeForRuntime(
 ): Promise<void> {
   desktopSessionSelection.invalidate();
   const store = new DshAccountScopeStore(userDataPath, undefined, async (source, target) => {
+    await ensurePreviousHarnessExitedOnce(userDataPath);
     await runtimeDataStore?.transferCommittedIdentity(source, target);
   });
   if (await arkmePluginSupportsDesktopAccountScope(runtime.arkmePluginPath)) {
     const deferLegacyMigration = runtime.runtimeManaged || masChannel;
-    if (!deferLegacyMigration && await store.hasPendingLegacyMigration()) {
-      await ensurePreviousHarnessExitedOnce(userDataPath);
-    }
     accountScopeStore = store;
     activeAccountScope = await store.launch({deferLegacyMigration});
     accountScopeReady = false;
@@ -2113,6 +2133,7 @@ async function installAppUpdateController(currentVersionCode: number): Promise<v
   }
   const inAppInstallSupported = app.isPackaged
     && (target.platform === "darwin" || target.platform === "win32");
+  let installStoppedServices = false;
   appUpdateController = new ArkmeAppUpdateController({
     appId: appIdentity.appId,
     currentVersion: app.getVersion(),
@@ -2141,20 +2162,18 @@ async function installAppUpdateController(currentVersionCode: number): Promise<v
         targetVersion
       ),
       installUpdate: async (installTarget: { version: string; versionCode: number }, launchInstaller: () => void) => {
+        installStoppedServices = false;
         await writePendingAppUpdateInstall(receiptPath, installTarget);
         try {
           await stopHarnessForExit();
+          installStoppedServices = true;
           await closeDirectoryPickerForExit().catch(error => logDiagnostic("app-update-directory-picker-close-failed", error));
           await closeDesktopCapabilitiesForExit().catch(error => logDiagnostic("app-update-desktop-capabilities-close-failed", error));
           clearNativeBadgeForExit();
           appQuitGuard?.allowImmediateQuit();
-          try {
-            launchInstaller();
-          } catch (error) {
-            appQuitGuard?.restoreGuardedQuit();
-            throw error;
-          }
+          launchInstaller();
         } catch (error) {
+          restoreDesktopLifecycleAfterCancelledExit();
           await clearPendingAppUpdateInstall(receiptPath).catch(clearError => {
             logDiagnostic("app-update-install-receipt-clear-failed", clearError);
           });
@@ -2167,7 +2186,18 @@ async function installAppUpdateController(currentVersionCode: number): Promise<v
   runtimeUpdateNotices.setAppUpdateState(appUpdateController.snapshotNow());
   appUpdateController.subscribe(snapshot => {
     runtimeUpdateNotices.setAppUpdateState(snapshot);
-    if (snapshot.status === "failed" && snapshot.failureStage === "install") appQuitGuard?.restoreGuardedQuit();
+    if (snapshot.status === "failed" && snapshot.failureStage === "install") {
+      const shouldRestart = installStoppedServices;
+      installStoppedServices = false;
+      restoreDesktopLifecycleAfterCancelledExit();
+      if (shouldRestart && standaloneCoreSupervisor === null && controller === null && mainWindow !== null && !mainWindow.isDestroyed()) {
+        enqueueAction(async () => {
+          if (!appExitRequested && standaloneCoreSupervisor === null && controller === null) {
+            await bootstrap(true);
+          }
+        });
+      }
+    }
     if (snapshot.status !== "downloading") logDiagnostic("app-update-state", {
       status: snapshot.status, versionCode: snapshot.latestVersionCode, failureStage: snapshot.failureStage, error: snapshot.error
     });

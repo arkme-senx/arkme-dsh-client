@@ -355,3 +355,35 @@ test('defers a historical pending legacy rename until after the new runtime snap
   expect(committed.dshHome).toBe(pending.launch.dshHome);
   expect(await readFile(join(committed.dshHome,'records'),'utf8')).toBe('committed-trial');
 });
+
+test('accountContainers does not trigger pending legacy rename, and beforeLegacyMigration blocks rename if previous harness is alive', async () => {
+  const userData = await makeTempDirectory('account-scope-readonly-menu-');
+  const previous = new DshAccountScopeStore(userData, () => 'scope_pending_01');
+  const legacy = await previous.legacyLaunch();
+  await writeFile(join(legacy.dshHome, 'records'), 'still-in-use');
+  const pending = await previous.reconcile({ kind: 'account', userId: 77 });
+
+  let previousHarnessAlive = true;
+  const resumed = new DshAccountScopeStore(userData, undefined, async () => {
+    if (previousHarnessAlive) throw new Error('previous harness process is still alive');
+  });
+
+  // Querying accountContainers() must be strictly read-only and must NOT touch or rename legacyHome.
+  expect(await resumed.accountContainers()).toEqual([]);
+  expect(await readFile(join(legacy.dshHome, 'records'), 'utf8')).toBe('still-in-use');
+
+  // Deferred launch must also leave legacyHome untouched.
+  const trial = await resumed.launch({ deferLegacyMigration: true });
+  expect(trial.containerRef).toBe('legacy');
+
+  // Non-deferred launch (e.g., switchAccountScopeRuntime) must fail BEFORE renaming while previous harness is alive.
+  await expect(resumed.launch()).rejects.toThrow(/still alive/i);
+  expect(await readFile(join(legacy.dshHome, 'records'), 'utf8')).toBe('still-in-use');
+
+  // Once the previous harness exits, migration completes cleanly and accountContainers() lists the migrated scope.
+  previousHarnessAlive = false;
+  const migrated = await resumed.launch();
+  expect(migrated.dshHome).toBe(pending.launch.dshHome);
+  expect(await readFile(join(migrated.dshHome, 'records'), 'utf8')).toBe('still-in-use');
+  expect(await resumed.accountContainers()).toHaveLength(1);
+});
