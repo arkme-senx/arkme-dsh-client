@@ -1646,8 +1646,10 @@ async function initializeHarnessRuntime(
       ...pluginHostEnvironment(masChannel, !app.isPackaged || packagedLocalTest ? paths.userDataPath : undefined),
       ...(uprightShellMode ? { ARKME_DSH_ENGINE_ONLY: "1" } : {}),
       ...(paths.localSessionStore ? {ARKME_LOCAL_SESSION_ROOT: paths.localSessionStore.root} : {}),
-      ...(paths.accountScopeRequired ? {
+      ...(paths.accountScopeRequired && !uprightShellMode ? {
         ARKME_ACCOUNT_SCOPE_REQUIRED: "1",
+      } : {}),
+      ...(paths.accountScopeRequired ? {
         ARKME_DSH_RUNTIME_SCOPE_REF: paths.runtimeScopeRef
       } : {}),
       ...(runtime.runtimeManaged || masChannel ? { ARKME_RUNTIME_MANAGED: "1" } : {}),
