@@ -78,6 +78,7 @@ import {
 } from "./deep-link.js";
 import { DesktopController } from "./desktop-controller.js";
 import { openExternalBrowser, showRecordingLinkError } from "./external-browser.js";
+import { openWorkBuddyConnector } from "./workbuddy-launch.js";
 import { resolveArkmePreloadPath } from "./desktop-capabilities.js";
 import { AppUpdateNoticeCoordinator, registerAppUpdateNoticeIpc, installAppUpdateNoticeStyles } from "./app-update-notice.js";
 import { createElectronAppUpdater } from "./electron-app-updater.js";
@@ -580,6 +581,12 @@ ipcMain.handle(DESKTOP_NOTIFICATION_REFRESH_PERMISSION_CHANNEL, async event => {
     return "unavailable" satisfies DesktopNotificationPermissionState;
   }
   return await refreshDesktopNotificationPermission("renderer-refresh");
+});
+ipcMain.on("arkme:desktop-notification:window-foreground", event => {
+  const window = mainWindow;
+  event.returnValue = isCurrentAppUpdateSender(event) && window !== null && !window.isDestroyed()
+    && window.isFocused() && window.isVisible() && !window.isMinimized()
+    && (process.platform !== "darwin" || app.isActive());
 });
 ipcMain.on("arkme-desktop:attention-capabilities", event => {
   event.returnValue = {
@@ -1820,6 +1827,11 @@ ipcMain.handle('arkme-video-clipboard:cancel', (event, requestId: unknown) => {
   if (!scope || !origin || !authenticated) return;
   videoClipboard?.cancel({ sender: event.senderFrame, scope: JSON.stringify([scope.dshHome, origin, videoClipboardSession(authenticated)]) }, requestId);
 });
+ipcMain.handle("arkme-workbuddy:open-connector", event => openWorkBuddyConnector(
+  isCurrentAppUpdateSender(event) && accountScopeReady && activeAccountScope?.owner.kind === "account"
+    && desktopDeviceLock?.protected !== true,
+  url => shell.openExternal(url)
+));
 ipcMain.handle("arkme-desktop:directory-badge", (event, count: unknown) => (
   isCurrentAppUpdateSender(event) && nativeBadges.applyDirectoryCount(count).accepted
 ));

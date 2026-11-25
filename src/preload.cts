@@ -35,9 +35,8 @@ interface DesktopNotificationActivation {
   sourceKey?: string;
 }
 
-interface DesktopNotificationActivationV2 extends DesktopNotificationActivation {
-  activationId: string;
-}
+type DesktopNotificationActivationV2 = { activationId: string } & (DesktopNotificationActivation
+  | { kind: "workbuddy-grant"; accountScope: string; grantId: string });
 
 type DesktopNotificationActivationV2Outcome =
   | "resolved"
@@ -496,6 +495,10 @@ let initialAppUpdateCheck = true;
 const harnessReadyNonce = ipcRenderer.sendSync("arkme-runtime:page-ready-nonce") as unknown;
 let harnessReadyNotified = false;
 
+contextBridge.exposeInMainWorld("arkmeWorkBuddy", Object.freeze({
+  openConnector: () => ipcRenderer.invoke("arkme-workbuddy:open-connector") as Promise<"handed-off" | "share-page" | "unavailable">
+}));
+
 contextBridge.exposeInMainWorld(
   "arkmeDesktop",
   Object.freeze({
@@ -639,6 +642,12 @@ contextBridge.exposeInMainWorld("arkmeDesktopNotifications", Object.freeze({
     return () => { ipcRenderer.removeListener(DESKTOP_NOTIFICATION_PERMISSION_CHANGED_CHANNEL, handler); };
   },
   show(request: DesktopNotificationRequest): Promise<{ shown: boolean }> {
+    return ipcRenderer.invoke("arkme:desktop-notification:show", request) as Promise<{ shown: boolean }>;
+  },
+  isWindowForeground(): boolean {
+    return ipcRenderer.sendSync("arkme:desktop-notification:window-foreground") === true;
+  },
+  showWorkBuddyConnected(request: unknown): Promise<{ shown: boolean }> {
     return ipcRenderer.invoke("arkme:desktop-notification:show", request) as Promise<{ shown: boolean }>;
   },
   onActivated(listener: (sourceRef: string) => void): () => void {
@@ -847,6 +856,13 @@ function parseDesktopNotificationActivationV2(
 ): DesktopNotificationActivationV2 | undefined {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
   const candidate = value as Record<string, unknown>;
+  if (candidate.kind === "workbuddy-grant") {
+    if (Object.keys(candidate).length !== 4 || !boundedNonBlankString(candidate.activationId, 128)
+      || typeof candidate.accountScope !== "string" || !/^(prod|test):[1-9][0-9]{0,19}$/.test(candidate.accountScope)
+      || typeof candidate.grantId !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(candidate.grantId)
+      || candidate.activationId !== `workbuddy:${candidate.grantId}`) return undefined;
+    return { kind: "workbuddy-grant", activationId: candidate.activationId, accountScope: candidate.accountScope, grantId: candidate.grantId };
+  }
   const hasSourceKey = Object.prototype.hasOwnProperty.call(candidate, "sourceKey");
   const expectedKeyCount = hasSourceKey ? 4 : 3;
   if (

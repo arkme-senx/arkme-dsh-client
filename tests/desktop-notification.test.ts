@@ -115,7 +115,7 @@ function fixture(limits: {
   return { clickListeners, coordinator, createNotification, diagnostic, notifications, window };
 }
 
-const submission: DesktopNotificationSubmission = {
+const submission = {
   idempotencyKey: request.eventUid,
   kind: "chat.message",
   occurredAtMillis: request.eventAtMillis,
@@ -126,7 +126,7 @@ const submission: DesktopNotificationSubmission = {
     sourceRef: request.sourceRef,
     sourceKey: "group:stable-id"
   }
-};
+} satisfies DesktopNotificationSubmission;
 
 describe("DesktopNotificationCoordinator", () => {
   it("invalidates a V2 consumer only for a new main-frame document", () => {
@@ -313,6 +313,34 @@ describe("DesktopNotificationCoordinator", () => {
     expect(window.send).toHaveBeenCalledWith(
       "arkme:desktop-notification:activated",
       submission.activation.sourceRef
+    );
+  });
+
+  it("delivers a WorkBuddy grant to the V2 renderer once and never to chat navigation", () => {
+    const { clickListeners, coordinator, window } = fixture({ now: () => request.eventAtMillis });
+    window.sendActivationV2 = vi.fn();
+    const grantId = "w".repeat(43);
+    const market = {
+      ...submission,
+      kind: "workbuddy.connected",
+      idempotencyKey: `workbuddy:${grantId}`,
+      presentation: { title: "WorkBuddy 已连接", body: "点击查看授权记录" },
+      activation: { kind: "workbuddy-grant", accountScope: "test:42", grantId }
+    };
+    expect(parseDesktopNotificationSubmission(market)?.kind).toBe("workbuddy.connected");
+    expect(coordinator.show("https://example.com", market)).toEqual({ shown: false });
+    expect(coordinator.show("http://127.0.0.1:4173", {
+      ...market, activation: { ...market.activation, grantId: "invalid" }
+    })).toEqual({ shown: false });
+    expect(coordinator.show("http://127.0.0.1:4173", market)).toEqual({ shown: true });
+    expect(coordinator.show("http://127.0.0.1:4173", market)).toEqual({ shown: false });
+    coordinator.markHarnessReady("http://127.0.0.1:4173");
+    clickListeners[0]?.();
+    expect(window.send).not.toHaveBeenCalled();
+    expect(window.focus).toHaveBeenCalledOnce();
+    coordinator.markReadyV2("http://127.0.0.1:4173", { consumerId: "consumer-1" });
+    expect(window.sendActivationV2).toHaveBeenCalledExactlyOnceWith(
+      "arkme:desktop-notification:activated-v2", { activationId: market.idempotencyKey, ...market.activation }
     );
   });
 
