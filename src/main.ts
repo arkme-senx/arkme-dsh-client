@@ -1,5 +1,27 @@
 import { installGameWindowNative } from './game-window-native.js';
 import {harnessFailureDiagnostic} from './harness-process-lifetime.js';
+
+function isBrokenStdioStreamError(error: unknown): boolean {
+  const code = error !== null && typeof error === "object" && "code" in error
+    ? (error as NodeJS.ErrnoException).code
+    : undefined;
+  return code === "EIO"
+    || code === "EPIPE"
+    || code === "EBADF"
+    || code === "ERR_STREAM_DESTROYED"
+    || code === "ERR_STREAM_WRITE_AFTER_END";
+}
+
+function installBrokenStdioErrorGuard(): void {
+  const handleStreamError = (error: NodeJS.ErrnoException): void => {
+    if (isBrokenStdioStreamError(error)) return;
+    throw error;
+  };
+  process.stdout?.on("error", handleStreamError);
+  process.stderr?.on("error", handleStreamError);
+}
+
+installBrokenStdioErrorGuard();
 import { readLocalChat } from './local-chat-read.js';
 import { focusWindowsUpdateWindow } from "./windows-update-window.js";
 import { installCallWindow } from './call-window.js';
@@ -335,12 +357,28 @@ let dshLazyMode = process.env.ARKME_DSH_LAZY === "1";
 const dshWarmupScheduler = new DeferredDshWarmupScheduler();
 const standaloneCoreCrashRecovery = new StandaloneCoreCrashRecoveryPolicy();
 let standaloneCoreRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
+type StandaloneCoreRecoveryState = "idle" | "scheduled" | "queued" | "running" | "exhausted";
+let standaloneCoreRecoveryState: StandaloneCoreRecoveryState = "idle";
+let standaloneCoreRecoveryGeneration = 0;
+const mainRendererCrashRecovery = new StandaloneCoreCrashRecoveryPolicy();
+let mainRendererRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
+let mainRendererRecoveryTimerGeneration: number | null = null;
+let mainRendererGone = false;
+let mainRendererGoneGeneration = 0;
 let appExitRequested = false;
 let previousHarnessExitChecked = false;
 let dshProfileRecoveredScope: string | null = null;
 let nativeThemeListenerInstalled = false;
 let standaloneCoreSupervisor: StandaloneCoreSupervisor | null = null;
+let standaloneCorePluginPath: string | null = null;
 let standaloneAuthAbort: AbortController | null = null;
+let standaloneShellVerifiedUrl: string | null = null;
+let standaloneShellReadiness: Promise<void> | null = null;
+let standaloneShellReadinessAbort: AbortController | null = null;
+let standaloneShellReadinessPending = false;
+let standaloneShellDocumentGeneration = 0;
+let standaloneCoreDshTargetBound = false;
+let standaloneCoreDshTargetSeq = 0;
 let dshBackgroundAuthSession: HarnessAuthSession | null = null;
 let dshEngineStartPromise: Promise<void> | null = null;
 let dshEngineGeneration = 0;
@@ -351,12 +389,32 @@ let desktopDshEngineState: DesktopDshEngineState = Object.freeze({
   lazy: false
 });
 
+function safeSendToWindow(
+  window: BrowserWindow | null,
+  channel: string,
+  ...args: unknown[]
+): boolean {
+  if (
+    window === null
+    || window.isDestroyed()
+    || window.webContents.isDestroyed()
+    || window.webContents.isCrashed()
+    || (window === mainWindow && mainRendererGone)
+    || window.webContents.mainFrame == null
+  ) {
+    return false;
+  }
+  try {
+    window.webContents.send(channel, ...args);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function setDesktopDshEngineState(next: DesktopDshEngineState): void {
   desktopDshEngineState = Object.freeze(next);
-  const window = mainWindow;
-  if (window !== null && !window.isDestroyed()) {
-    window.webContents.send("arkme-desktop-engine:state", desktopDshEngineState);
-  }
+  safeSendToWindow(mainWindow, "arkme-desktop-engine:state", desktopDshEngineState);
 }
 
 ipcMain.on("arkme-desktop-engine:get-state", event => {
@@ -378,13 +436,14 @@ ipcMain.handle("arkme-desktop-engine:set-lazy", async (event, value: unknown) =>
   if (!isCurrentAppUpdateSender(event)) return desktopDshEngineState;
   const nextLazy = value === true;
   dshLazyMode = nextLazy;
-  if (dshLazyMode) {
+  const probationActive = activeLaunchRuntime?.release?.probation === true;
+  if (dshLazyMode && !probationActive) {
     dshWarmupScheduler.cancel();
   }
   setDesktopDshEngineState({
     ...desktopDshEngineState,
     lazy: dshLazyMode,
-    warmupScheduled: dshLazyMode ? false : dshWarmupScheduler.isScheduled()
+    warmupScheduled: dshWarmupScheduler.isScheduled()
   });
   const prefsPath = resolveDesktopPreferencesPath(app.getPath("userData"));
   const write = desktopPreferencesWriteTail.then(async () => {
@@ -529,7 +588,7 @@ const appUpdateNotices = new AppUpdateNoticeCoordinator({
     return {
       webContentsId: window.webContents.id,
       getCurrentUrl: () => window.webContents.getURL(),
-      send: (channel, snapshot) => { if (!window.webContents.isDestroyed()) window.webContents.send(channel, snapshot); }
+      send: (channel, snapshot) => { safeSendToWindow(window, channel, snapshot); }
     };
   },
   openExternal: async url => { await shell.openExternal(url); }
@@ -795,6 +854,154 @@ function assertDshGenerationActive(expectedGeneration?: number): void {
   }
 }
 
+function invalidateStandaloneShellReadiness(abortPending = true): void {
+  standaloneShellDocumentGeneration += 1;
+  standaloneShellVerifiedUrl = null;
+  if (abortPending) {
+    standaloneShellReadinessPending = false;
+    standaloneShellReadinessAbort?.abort();
+    standaloneShellReadinessAbort = null;
+    standaloneShellReadiness = null;
+  }
+}
+
+function clearStandaloneCoreDshTargetState(): void {
+  standaloneCoreDshTargetSeq += 1;
+  standaloneCoreDshTargetBound = false;
+}
+
+async function updateStandaloneCoreDshTarget(
+  supervisor: StandaloneCoreSupervisor | null,
+  origin: string | null,
+  cookieHeader?: string,
+  expectedAuthSession?: HarnessAuthSession | null
+): Promise<{ applied: boolean; ok: boolean; seq: number }> {
+  const seq = ++standaloneCoreDshTargetSeq;
+  if (origin === null) {
+    standaloneCoreDshTargetBound = false;
+    if (supervisor === null) return { applied: true, ok: true, seq };
+    const ok = await supervisor.setDshEngineTarget(null);
+    return { applied: seq === standaloneCoreDshTargetSeq, ok, seq };
+  }
+  if (supervisor === null) {
+    standaloneCoreDshTargetBound = false;
+    return { applied: true, ok: false, seq };
+  }
+  const ok = await supervisor.setDshEngineTarget(origin, cookieHeader) === true;
+  const stillCurrent = seq === standaloneCoreDshTargetSeq
+    && standaloneCoreSupervisor === supervisor
+    && (expectedAuthSession === undefined
+      || (expectedAuthSession !== null
+        && dshBackgroundAuthSession === expectedAuthSession
+        && !expectedAuthSession.signal.aborted));
+  if (!stillCurrent) {
+    return { applied: false, ok: false, seq };
+  }
+  standaloneCoreDshTargetBound = ok;
+  return { applied: true, ok, seq };
+}
+
+function maybeLogUprightRenderReady(url: string): void {
+  if (
+    standaloneShellVerifiedUrl !== url
+    || standaloneCoreSupervisor?.info?.url !== url
+    || mainWindow === null
+    || mainWindow.isDestroyed()
+    || mainWindow.webContents.isCrashed()
+  ) return;
+  if (activeLaunchRuntime?.release?.probation === true) return;
+  if (desktopDshEngineState.status === "failed") return;
+  const dshBoundAndHealthy = desktopDshEngineState.status === "ready"
+    && standaloneCoreDshTargetBound
+    && dshBackgroundAuthSession !== null
+    && !dshBackgroundAuthSession.signal.aborted;
+  const steadyLazyIdle = dshLazyMode && desktopDshEngineState.status === "idle";
+  if (dshBoundAndHealthy || steadyLazyIdle) {
+    logDiagnostic("render-ready", { url });
+  }
+}
+
+function armStandaloneShellReadiness(
+  window: BrowserWindow,
+  supervisor: StandaloneCoreSupervisor,
+  sessionSignal: AbortSignal
+): void {
+  const readyUrl = supervisor.info?.url;
+  if (readyUrl === undefined || window.isDestroyed()) return;
+  const docGen = ++standaloneShellDocumentGeneration;
+  standaloneShellVerifiedUrl = null;
+  standaloneShellReadinessAbort?.abort();
+  const readinessAbort = new AbortController();
+  standaloneShellReadinessAbort = readinessAbort;
+  standaloneShellReadinessPending = true;
+  const readinessSignal = AbortSignal.any([sessionSignal, readinessAbort.signal]);
+  const readiness = harnessPageReadiness.arm(window.webContents.id, readyUrl, readinessSignal);
+  const verifiedReady = readiness.ready.then(
+    () => {
+      if (standaloneShellDocumentGeneration === docGen) {
+        standaloneShellReadinessPending = false;
+      }
+      if (
+        readinessSignal.aborted
+        || standaloneCoreSupervisor !== supervisor
+        || standaloneShellDocumentGeneration !== docGen
+        || mainWindow === null
+        || mainWindow.isDestroyed()
+        || mainWindow.webContents.isCrashed()
+      ) {
+        throw new Error("Standalone shell document invalidated before readiness completed");
+      }
+      standaloneShellVerifiedUrl = readyUrl;
+      logUprightTiming("standalone-shell-ready", { url: readyUrl });
+      maybeLogUprightRenderReady(readyUrl);
+    },
+    error => {
+      if (standaloneShellDocumentGeneration === docGen) {
+        standaloneShellReadinessPending = false;
+      }
+      throw error;
+    }
+  );
+  void verifiedReady.catch(() => undefined);
+  standaloneShellReadiness = verifiedReady;
+}
+
+function handleMainFrameDocumentNavigation(url: string): void {
+  const window = mainWindow;
+  const webContentsId = window === null || window.isDestroyed() ? -1 : window.webContents.id;
+  if (!uprightShellMode) {
+    harnessPageReadiness.navigation(webContentsId);
+    return;
+  }
+  const supervisor = standaloneCoreSupervisor;
+  const sessionAbort = standaloneAuthAbort;
+  let sameStandaloneOrigin = false;
+  if (supervisor?.info !== null && supervisor?.info !== undefined) {
+    try {
+      sameStandaloneOrigin = new URL(url).origin === supervisor.info.origin;
+    } catch {
+      sameStandaloneOrigin = false;
+    }
+  }
+  if (
+    sameStandaloneOrigin
+    && window !== null
+    && !window.isDestroyed()
+    && supervisor !== null
+    && sessionAbort !== null
+    && !sessionAbort.signal.aborted
+  ) {
+    if (standaloneShellReadinessPending) {
+      harnessPageReadiness.navigation(webContentsId);
+    } else {
+      armStandaloneShellReadiness(window, supervisor, sessionAbort.signal);
+    }
+    return;
+  }
+  harnessPageReadiness.navigation(webContentsId);
+  invalidateStandaloneShellReadiness();
+}
+
 async function stopHarnessForExit(): Promise<void> {
   if (longArticleWindows.size > 0) throw new Error("请先保存并关闭长文窗口，再重试更新或退出");
   await conversationWindows.prepareToClose();
@@ -805,6 +1012,13 @@ async function stopHarnessForExit(): Promise<void> {
   if (standaloneCoreRecoveryTimer !== null) {
     clearTimeout(standaloneCoreRecoveryTimer);
     standaloneCoreRecoveryTimer = null;
+  }
+  standaloneCoreRecoveryState = "idle";
+  standaloneCoreRecoveryGeneration += 1;
+  if (mainRendererRecoveryTimer !== null) {
+    clearTimeout(mainRendererRecoveryTimer);
+    mainRendererRecoveryTimer = null;
+    mainRendererRecoveryTimerGeneration = null;
   }
   try {
     if (dshEngineStartPromise !== null) {
@@ -818,10 +1032,13 @@ async function stopHarnessForExit(): Promise<void> {
       controller = null;
     }
     dshBackgroundAuthSession = null;
+    clearStandaloneCoreDshTargetState();
+    invalidateStandaloneShellReadiness();
     standaloneAuthAbort?.abort();
     standaloneAuthAbort = null;
     await standaloneCoreSupervisor?.stop();
     standaloneCoreSupervisor = null;
+    standaloneCorePluginPath = null;
     await harnessCookieInstaller?.idle();
     conversationQuitPrepared = true;
   } catch (error) {
@@ -913,6 +1130,14 @@ async function deliverPendingDeepLink(): Promise<void> {
   const intent = deepLinks.peek();
   const window = mainWindow;
   if (intent === undefined || activeHarnessOrigin === null || window === null || window.isDestroyed()) return;
+  if (
+    uprightShellMode
+    && standaloneCoreSupervisor !== null
+    && standaloneAuthAbort !== null
+    && !standaloneAuthAbort.signal.aborted
+  ) {
+    armStandaloneShellReadiness(window, standaloneCoreSupervisor, standaloneAuthAbort.signal);
+  }
   await window.loadURL(createExtensionShareHarnessUrl(activeHarnessOrigin, intent));
   deepLinks.markDelivered(intent);
   focusMainWindow();
@@ -932,20 +1157,22 @@ async function ensureDshProfileRecoveredForScope(dshHome: string): Promise<void>
 
 function scheduleDeferredDshWarmup(): void {
   dshWarmupScheduler.cancel();
-  if (!uprightShellMode || dshLazyMode || appExitRequested) return;
+  const probationActive = activeLaunchRuntime?.release?.probation === true;
+  if (!uprightShellMode || (dshLazyMode && !probationActive) || appExitRequested) return;
   if (desktopDshEngineState.status === "ready" || dshEngineStartPromise !== null) return;
   const quarantined = desktopDshEngineState.quarantinedPackages;
   setDesktopDshEngineState({
     upright: true,
     status: "idle",
-    lazy: false,
+    lazy: dshLazyMode,
     warmupScheduled: true,
     ...(quarantined === undefined ? {} : { quarantinedPackages: quarantined })
   });
-  logUprightTiming("dsh-warmup-scheduled", { delayMs: UPRIGHT_DSH_WARMUP_DELAY_MS });
+  logUprightTiming("dsh-warmup-scheduled", { delayMs: UPRIGHT_DSH_WARMUP_DELAY_MS, probation: probationActive });
   dshWarmupScheduler.schedule(UPRIGHT_DSH_WARMUP_DELAY_MS, () => {
-    if (!uprightShellMode || dshLazyMode || appExitRequested) return;
-    logUprightTiming("dsh-warmup-triggered");
+    const stillProbation = activeLaunchRuntime?.release?.probation === true;
+    if (!uprightShellMode || (dshLazyMode && !stillProbation) || appExitRequested) return;
+    logUprightTiming("dsh-warmup-triggered", { probation: stillProbation });
     void ensureBackgroundDshEngineStarted();
   });
 }
@@ -956,10 +1183,18 @@ async function bootstrap(manualRetry = false): Promise<void> {
     clearTimeout(standaloneCoreRecoveryTimer);
     standaloneCoreRecoveryTimer = null;
   }
+  standaloneCoreRecoveryState = "idle";
+  standaloneCoreRecoveryGeneration += 1;
+  if (mainRendererRecoveryTimer !== null) {
+    clearTimeout(mainRendererRecoveryTimer);
+    mainRendererRecoveryTimer = null;
+    mainRendererRecoveryTimerGeneration = null;
+  }
   if (manualRetry) {
     appExitRequested = false;
     conversationQuitPrepared = false;
     standaloneCoreCrashRecovery.reset();
+    mainRendererCrashRecovery.reset();
     previousHarnessExitChecked = false;
     dshProfileRecoveredScope = null;
   }
@@ -1043,11 +1278,12 @@ async function bootstrap(manualRetry = false): Promise<void> {
   if (canUseUpright) {
     uprightShellMode = true;
     activeLaunchRuntime = runtime;
+    const probationActive = runtime.release?.probation === true;
     setDesktopDshEngineState({
       upright: true,
       status: "idle",
       lazy: dshLazyMode,
-      warmupScheduled: !dshLazyMode
+      warmupScheduled: !dshLazyMode || probationActive
     });
     await startUprightStandaloneCore(runtime, accountScopeLaunchPaths(userDataPath, accountScope));
     finishRuntimeBootstrap(accountScope.logPath);
@@ -1067,21 +1303,159 @@ async function bootstrap(manualRetry = false): Promise<void> {
   finishRuntimeBootstrap(accountScope.logPath);
 }
 
-async function recoverUprightStandaloneCore(): Promise<void> {
+function scheduleMainRendererRecovery(details: { reason?: string; exitCode?: number }): void {
+  const crashedWindow = mainWindow;
+  if (appExitRequested || crashedWindow === null || crashedWindow.isDestroyed()) return;
+  const crashedGeneration = mainRendererGoneGeneration;
+  if (mainRendererRecoveryTimer !== null) {
+    if (mainRendererRecoveryTimerGeneration === crashedGeneration) return;
+    clearTimeout(mainRendererRecoveryTimer);
+    mainRendererRecoveryTimer = null;
+    mainRendererRecoveryTimerGeneration = null;
+  }
+  const decision = mainRendererCrashRecovery.recordCrash();
+  if (decision.allow) {
+    logDiagnostic("main-renderer-recovering", {
+      attempt: decision.attempt,
+      delayMs: decision.delayMs,
+      reason: details.reason,
+      exitCode: details.exitCode
+    });
+    mainRendererRecoveryTimerGeneration = crashedGeneration;
+    mainRendererRecoveryTimer = setTimeout(() => {
+      mainRendererRecoveryTimer = null;
+      mainRendererRecoveryTimerGeneration = null;
+      enqueueAction(() => recoverMainRenderer(crashedWindow, crashedGeneration));
+    }, decision.delayMs);
+    return;
+  }
+  logDiagnostic("main-renderer-recovery-exhausted", {
+    recentCount: decision.recentCount,
+    reason: details.reason,
+    exitCode: details.exitCode
+  });
+  enqueueAction(async () => {
+    if (
+      appExitRequested
+      || !mainRendererGone
+      || mainWindow === null
+      || mainWindow !== crashedWindow
+      || mainWindow.isDestroyed()
+      || mainRendererGoneGeneration !== crashedGeneration
+    ) return;
+    await renderFailure(
+      new Error(`界面渲染进程连续异常退出（reason=${String(details.reason ?? "unknown")}），请点击重试恢复。`),
+      true
+    );
+  });
+}
+
+async function recoverMainRenderer(
+  expectedWindow?: BrowserWindow,
+  expectedGeneration?: number
+): Promise<void> {
+  if (appExitRequested || !mainRendererGone) return;
+  const window = mainWindow;
+  if (window === null || window.isDestroyed()) return;
+  if (expectedWindow !== undefined && window !== expectedWindow) return;
+  if (expectedGeneration !== undefined && mainRendererGoneGeneration !== expectedGeneration) return;
+  try {
+    if (uprightShellMode) {
+      const supervisor = standaloneCoreSupervisor;
+      const sessionAbort = standaloneAuthAbort;
+      const coreUrl = supervisor?.info?.url;
+      if (
+        supervisor !== null
+        && coreUrl !== undefined
+        && standaloneCorePluginPath !== null
+        && sessionAbort !== null
+        && !sessionAbort.signal.aborted
+      ) {
+        const goneGen = mainRendererGoneGeneration;
+        armStandaloneShellReadiness(window, supervisor, sessionAbort.signal);
+        await window.loadURL(coreUrl);
+        if (mainRendererGoneGeneration === goneGen && !window.isDestroyed() && !window.webContents.isCrashed()) {
+          mainRendererGone = false;
+        }
+        logDiagnostic("main-renderer-recovered", { mode: "upright", url: coreUrl });
+        return;
+      }
+      if (
+        standaloneCoreRecoveryState === "scheduled"
+        || standaloneCoreRecoveryState === "queued"
+        || standaloneCoreRecoveryState === "running"
+      ) {
+        return;
+      }
+      if (standaloneCoreRecoveryState === "exhausted") {
+        if (runtimeFailureVisible) {
+          await renderFailure(new Error("即我核心服务暂不可用，请点击重试恢复。"), true);
+        }
+        return;
+      }
+      if (runtimeFailureVisible) {
+        await renderFailure(new Error("即我核心服务暂不可用，请点击重试恢复。"), true);
+        return;
+      }
+      if (activeLaunchRuntime !== null && activeAccountScope !== null) {
+        await recoverUprightStandaloneCore();
+        return;
+      }
+      await renderFailure(new Error("即我核心服务暂不可用，请点击重试恢复。"), true);
+      return;
+    }
+    if (lastHarnessReadyState !== null && harnessAuthSession !== null && !harnessAuthSession.signal.aborted) {
+      const goneGen = mainRendererGoneGeneration;
+      await renderState(lastHarnessReadyState);
+      if (mainRendererGoneGeneration === goneGen && !window.isDestroyed() && !window.webContents.isCrashed()) {
+        mainRendererGone = false;
+      }
+      logDiagnostic("main-renderer-recovered", { mode: "harness", url: lastHarnessReadyState.url });
+      return;
+    }
+    await bootstrap(false);
+  } catch (error) {
+    logDiagnostic("main-renderer-recovery-failed", error);
+    await renderFailure(error, true);
+  }
+}
+
+async function recoverUprightStandaloneCore(expectedRecoveryGeneration?: number): Promise<void> {
   if (appExitRequested || !uprightShellMode) return;
+  if (standaloneCoreRecoveryState === "exhausted") return;
+  if (
+    expectedRecoveryGeneration !== undefined
+    && standaloneCoreRecoveryGeneration !== expectedRecoveryGeneration
+  ) return;
   const runtime = activeLaunchRuntime;
   const scope = activeAccountScope;
-  if (runtime === null || scope === null) return;
-  if (activeHarnessOrigin !== null) {
-    // Drain unsaved drafts while activeHarnessOrigin still authorizes the live document.
-    await conversationWindows.prepareToClose();
+  if (runtime === null || scope === null) {
+    if (standaloneCoreRecoveryState === "queued") standaloneCoreRecoveryState = "idle";
+    return;
   }
+  standaloneCoreRecoveryState = "running";
   try {
+    if (activeHarnessOrigin !== null) {
+      // Drain unsaved drafts from any still-live editors while activeHarnessOrigin still authorizes them.
+      await conversationWindows.prepareToClose();
+    }
+    if (appExitRequested || !uprightShellMode) return;
+    if (!hasStandaloneCoreBundle(runtime.arkmePluginPath)) {
+      await cancelAndStopBackgroundDshEngine("restart");
+      if (appExitRequested) return;
+      uprightShellMode = false;
+      await bootstrap(true);
+      return;
+    }
     await startUprightStandaloneCore(runtime, accountScopeLaunchPaths(app.getPath("userData"), scope));
     logDiagnostic("upright-standalone-core-recovered");
   } catch (error) {
     logDiagnostic("upright-standalone-core-recovery-failed", error);
     await renderFailure(error, true);
+  } finally {
+    if (standaloneCoreRecoveryState === "running") {
+      standaloneCoreRecoveryState = "idle";
+    }
   }
 }
 
@@ -1093,95 +1467,178 @@ async function startUprightStandaloneCore(
     clearTimeout(standaloneCoreRecoveryTimer);
     standaloneCoreRecoveryTimer = null;
   }
-  standaloneAuthAbort?.abort();
-  standaloneAuthAbort = null;
-  await standaloneCoreSupervisor?.stop();
-  standaloneCoreSupervisor = null;
+  standaloneCoreRecoveryGeneration += 1;
+  standaloneCoreRecoveryState = "running";
+  if (mainRendererRecoveryTimer !== null) {
+    clearTimeout(mainRendererRecoveryTimer);
+    mainRendererRecoveryTimer = null;
+    mainRendererRecoveryTimerGeneration = null;
+  }
+  try {
+    invalidateStandaloneShellReadiness();
+    clearStandaloneCoreDshTargetState();
+    standaloneAuthAbort?.abort();
+    standaloneAuthAbort = null;
+    await standaloneCoreSupervisor?.stop();
+    standaloneCoreSupervisor = null;
+    standaloneCorePluginPath = null;
 
-  const { coreEntryPath } = standaloneCoreAssetPaths(runtime.arkmePluginPath);
-  const desktopComputerName = await cachedDesktopComputerNamePromise;
-  const supervisor = new StandaloneCoreSupervisor({
-    execPath: process.execPath,
-    entryPath: coreEntryPath,
-    environment: runtimeEnvironment,
-    dshHome: paths.dshHome,
-    logPath: path.join(path.dirname(paths.harnessLogPath), "standalone-core.log"),
-    inheritedEnv: {
-      ...startupEnvironment,
-      ARKME_APP_VERSION: app.getVersion(),
-      ...(desktopComputerName ? { ARKME_DESKTOP_COMPUTER_NAME: desktopComputerName } : {}),
-      ...pluginHostEnvironment(masChannel, !app.isPackaged || packagedLocalTest ? paths.userDataPath : undefined),
-      ...(paths.accountScopeRequired ? {
-        ARKME_ACCOUNT_SCOPE_REQUIRED: "1",
-        ARKME_DSH_RUNTIME_SCOPE_REF: paths.runtimeScopeRef
-      } : {}),
-      ...(runtime.runtimeManaged || masChannel ? { ARKME_RUNTIME_MANAGED: "1" } : {}),
-      ...(runtime.release === undefined ? {} : { ARKME_RUNTIME_RELEASE_ID: runtime.release.releaseId })
-    },
-    ...(directoryPickerBridge === null ? {} : { directoryPickerBridge }),
-    ...(desktopCapabilityBridge === null ? {} : { desktopCapabilityBridge }),
-    onExit: details => {
-      if (appExitRequested || !uprightShellMode || supervisor !== standaloneCoreSupervisor) return;
-      logDiagnostic("upright-standalone-core-exited", details);
-      standaloneCoreSupervisor = null;
-      standaloneAuthAbort?.abort();
-      standaloneAuthAbort = null;
-      harnessAuthSession = null;
-      // Preserve activeHarnessOrigin until conversationWindows.prepareToClose() drains drafts.
-      const decision = standaloneCoreCrashRecovery.recordCrash();
-      if (decision.allow) {
-        logDiagnostic("upright-standalone-core-restarting", {
-          attempt: decision.attempt,
-          delayMs: decision.delayMs
+    const { coreEntryPath } = standaloneCoreAssetPaths(runtime.arkmePluginPath);
+    const desktopComputerName = await cachedDesktopComputerNamePromise;
+    const supervisor = new StandaloneCoreSupervisor({
+      execPath: process.execPath,
+      entryPath: coreEntryPath,
+      environment: runtimeEnvironment,
+      dshHome: paths.dshHome,
+      logPath: path.join(path.dirname(paths.harnessLogPath), "standalone-core.log"),
+      inheritedEnv: {
+        ...startupEnvironment,
+        ARKME_APP_VERSION: app.getVersion(),
+        ...(desktopComputerName ? { ARKME_DESKTOP_COMPUTER_NAME: desktopComputerName } : {}),
+        ...pluginHostEnvironment(masChannel, !app.isPackaged || packagedLocalTest ? paths.userDataPath : undefined),
+        ...(paths.accountScopeRequired ? {
+          ARKME_ACCOUNT_SCOPE_REQUIRED: "1",
+          ARKME_DSH_RUNTIME_SCOPE_REF: paths.runtimeScopeRef
+        } : {}),
+        ...(runtime.runtimeManaged || masChannel ? { ARKME_RUNTIME_MANAGED: "1" } : {}),
+        ...(runtime.release === undefined ? {} : { ARKME_RUNTIME_RELEASE_ID: runtime.release.releaseId })
+      },
+      ...(directoryPickerBridge === null ? {} : { directoryPickerBridge }),
+      ...(desktopCapabilityBridge === null ? {} : { desktopCapabilityBridge }),
+      onExit: details => {
+        if (appExitRequested || !uprightShellMode || supervisor !== standaloneCoreSupervisor) return;
+        logDiagnostic("upright-standalone-core-exited", details);
+        clearStandaloneCoreDshTargetState();
+        invalidateStandaloneShellReadiness();
+        standaloneCoreSupervisor = null;
+        standaloneCorePluginPath = null;
+        standaloneAuthAbort?.abort();
+        standaloneAuthAbort = null;
+        harnessAuthSession = null;
+        // Preserve activeHarnessOrigin until conversationWindows.prepareToClose() drains drafts.
+        const recoveryGen = ++standaloneCoreRecoveryGeneration;
+        const decision = standaloneCoreCrashRecovery.recordCrash();
+        if (decision.allow) {
+          standaloneCoreRecoveryState = "scheduled";
+          logDiagnostic("upright-standalone-core-restarting", {
+            attempt: decision.attempt,
+            delayMs: decision.delayMs
+          });
+          standaloneCoreRecoveryTimer = setTimeout(() => {
+            standaloneCoreRecoveryTimer = null;
+            if (
+              appExitRequested
+              || !uprightShellMode
+              || standaloneCoreRecoveryState !== "scheduled"
+              || standaloneCoreRecoveryGeneration !== recoveryGen
+            ) return;
+            standaloneCoreRecoveryState = "queued";
+            enqueueAction(() => recoverUprightStandaloneCore(recoveryGen));
+          }, decision.delayMs);
+          return;
+        }
+        standaloneCoreRecoveryState = "exhausted";
+        logDiagnostic("upright-standalone-core-recovery-exhausted", {
+          recentCount: decision.recentCount
         });
-        standaloneCoreRecoveryTimer = setTimeout(() => {
-          standaloneCoreRecoveryTimer = null;
-          enqueueAction(recoverUprightStandaloneCore);
-        }, decision.delayMs);
-        return;
+        enqueueAction(async () => {
+          if (
+            appExitRequested
+            || !uprightShellMode
+            || standaloneCoreRecoveryState !== "exhausted"
+            || standaloneCoreRecoveryGeneration !== recoveryGen
+            || standaloneCoreSupervisor !== null
+          ) return;
+          await renderFailure(
+            new Error(`即我核心服务连续异常退出（code=${String(details.code)}, signal=${String(details.signal)}），请点击重试恢复。`),
+            true
+          );
+        });
       }
-      logDiagnostic("upright-standalone-core-recovery-exhausted", {
-        recentCount: decision.recentCount
-      });
-      enqueueAction(async () => {
-        await renderFailure(
-          new Error(`即我核心服务连续异常退出（code=${String(details.code)}, signal=${String(details.signal)}），请点击重试恢复。`),
-          true
-        );
-      });
+    });
+    standaloneCoreSupervisor = supervisor;
+    let ready: Awaited<ReturnType<StandaloneCoreSupervisor["start"]>>;
+    try {
+      ready = await supervisor.start();
+    } catch (error) {
+      if (standaloneCoreSupervisor === supervisor) {
+        standaloneCoreSupervisor = null;
+        standaloneCorePluginPath = null;
+      }
+      throw error;
     }
-  });
-  standaloneCoreSupervisor = supervisor;
-  const ready = await supervisor.start();
-  logDiagnostic("upright-standalone-core-ready", { url: ready.url, port: ready.port, pid: ready.pid });
-  logUprightTiming("standalone-core-ready", { port: ready.port, pid: ready.pid });
+    logDiagnostic("upright-standalone-core-ready", { url: ready.url, port: ready.port, pid: ready.pid });
+    logUprightTiming("standalone-core-ready", { port: ready.port, pid: ready.pid });
 
-  if (dshBackgroundAuthSession !== null && !dshBackgroundAuthSession.signal.aborted) {
-    const dshOrigin = new URL(dshBackgroundAuthSession.url).origin;
-    await supervisor.setDshEngineTarget(dshOrigin, harnessCookieHeader(dshBackgroundAuthSession));
+    if (dshBackgroundAuthSession !== null && !dshBackgroundAuthSession.signal.aborted) {
+      const authSession = dshBackgroundAuthSession;
+      const dshOrigin = new URL(authSession.url).origin;
+      await updateStandaloneCoreDshTarget(supervisor, dshOrigin, harnessCookieHeader(authSession), authSession);
+    }
+
+    const abort = new AbortController();
+    standaloneAuthAbort = abort;
+    harnessAuthSession = {
+      url: ready.url,
+      cookie: { name: "arkme_standalone", value: "1", path: "/", httpOnly: true, sameSite: "strict" },
+      signal: abort.signal
+    };
+    activeHarnessOrigin = ready.origin;
+    const window = mainWindow;
+    if (window !== null && !window.isDestroyed()) {
+      const goneGen = mainRendererGoneGeneration;
+      armStandaloneShellReadiness(window, supervisor, abort.signal);
+      const intent = deepLinks.peek();
+      await window.loadURL(intent === undefined ? ready.url : createExtensionShareHarnessUrl(ready.url, intent));
+      if (mainRendererGoneGeneration === goneGen && !window.isDestroyed() && !window.webContents.isCrashed()) {
+        mainRendererGone = false;
+      }
+      if (intent !== undefined) deepLinks.markDelivered(intent);
+      runtimeFailureVisible = false;
+      startupDiagnostics.cancel();
+      logUprightTiming("standalone-shell-loaded", { url: ready.url });
+      if (!window.isVisible()) {
+        window.show();
+        logUprightTiming("window-shown", { trigger: "post-load" });
+      }
+    }
+    if (standaloneCoreSupervisor === supervisor) {
+      standaloneCorePluginPath = runtime.arkmePluginPath;
+    }
+  } finally {
+    if (standaloneCoreRecoveryState === "running") {
+      standaloneCoreRecoveryState = "idle";
+    }
   }
+}
 
-  const abort = new AbortController();
-  standaloneAuthAbort = abort;
-  harnessAuthSession = {
-    url: ready.url,
-    cookie: { name: "arkme_standalone", value: "1", path: "/", httpOnly: true, sameSite: "strict" },
-    signal: abort.signal
-  };
-  activeHarnessOrigin = ready.origin;
+async function verifyUprightStandaloneShellReady(): Promise<string> {
+  const supervisor = standaloneCoreSupervisor;
+  const expectedUrl = supervisor?.info?.url;
+  if (supervisor === null || expectedUrl === undefined) {
+    throw new Error("Standalone core is unavailable");
+  }
   const window = mainWindow;
-  if (window !== null && !window.isDestroyed()) {
-    const intent = deepLinks.peek();
-    await window.loadURL(intent === undefined ? ready.url : createExtensionShareHarnessUrl(ready.url, intent));
-    if (intent !== undefined) deepLinks.markDelivered(intent);
-    runtimeFailureVisible = false;
-    startupDiagnostics.cancel();
-    logUprightTiming("standalone-shell-loaded", { url: ready.url });
-    if (!window.isVisible()) {
-      window.show();
-      logUprightTiming("window-shown", { trigger: "post-load" });
-    }
+  if (window === null || window.isDestroyed() || window.webContents.isCrashed()) {
+    throw new Error("Standalone shell renderer is unavailable");
   }
+  if (standaloneShellVerifiedUrl !== expectedUrl) {
+    const pending = standaloneShellReadiness;
+    if (pending === null) {
+      throw new Error("Standalone shell page readiness was not verified");
+    }
+    await pending;
+  }
+  if (
+    standaloneCoreSupervisor !== supervisor
+    || standaloneShellVerifiedUrl !== expectedUrl
+    || mainWindow === null
+    || mainWindow.isDestroyed()
+    || mainWindow.webContents.isCrashed()
+  ) {
+    throw new Error("Standalone shell renderer did not remain ready");
+  }
+  return expectedUrl;
 }
 
 async function ensureBackgroundDshEngineStarted(): Promise<void> {
@@ -1226,15 +1683,76 @@ async function ensureBackgroundDshEngineStarted(): Promise<void> {
       );
       assertDshGenerationActive(generation);
       activeLaunchRuntime = updated;
-      if (dshBackgroundAuthSession !== null && !dshBackgroundAuthSession.signal.aborted) {
-        const dshOrigin = new URL(dshBackgroundAuthSession.url).origin;
-        await standaloneCoreSupervisor?.setDshEngineTarget(
-          dshOrigin,
-          harnessCookieHeader(dshBackgroundAuthSession)
-        );
+      const coreNeedsSwitch = !hasStandaloneCoreBundle(updated.arkmePluginPath)
+        || standaloneCoreSupervisor === null
+        || standaloneCoreSupervisor.info === null
+        || standaloneCorePluginPath === null
+        || updated.arkmePluginPath !== standaloneCorePluginPath;
+      if (coreNeedsSwitch) {
+        if (activeHarnessOrigin !== null) {
+          await conversationWindows.prepareToClose();
+        }
+        assertDshGenerationActive(generation);
+        if (hasStandaloneCoreBundle(updated.arkmePluginPath)) {
+          await startUprightStandaloneCore(updated, accountScopeLaunchPaths(userDataPath, scope));
+        } else {
+          const activeController = controller as DesktopController | null;
+          if (activeController !== null) {
+            await activeController.stop("restart");
+            controller = null;
+          }
+          assertDshGenerationActive(generation);
+          dshBackgroundAuthSession = null;
+          clearStandaloneCoreDshTargetState();
+          invalidateStandaloneShellReadiness();
+          standaloneAuthAbort?.abort();
+          standaloneAuthAbort = null;
+          await standaloneCoreSupervisor?.stop();
+          standaloneCoreSupervisor = null;
+          standaloneCorePluginPath = null;
+          assertDshGenerationActive(generation);
+          uprightShellMode = false;
+          setDesktopDshEngineState({ upright: false, status: "idle", lazy: false, warmupScheduled: false });
+          enqueueAction(async () => {
+            if (appExitRequested || !isDshGenerationActive(generation)) return;
+            await bootstrap(true);
+          });
+          return;
+        }
       }
+      assertDshGenerationActive(generation);
+      const authSession = dshBackgroundAuthSession;
+      if (authSession === null || authSession.signal.aborted) {
+        clearStandaloneCoreDshTargetState();
+        throw new Error("Background DSH engine session is unavailable");
+      }
+      const dshOrigin = new URL(authSession.url).origin;
+      const bindResult = await updateStandaloneCoreDshTarget(
+        standaloneCoreSupervisor,
+        dshOrigin,
+        harnessCookieHeader(authSession),
+        authSession
+      );
+      assertDshGenerationActive(generation);
+      if (!bindResult.applied || !bindResult.ok) {
+        throw new Error("Failed to bind background DSH engine target to standalone core");
+      }
+      const currentQuarantine = desktopDshEngineState.quarantinedPackages;
+      logDiagnostic("upright-dsh-engine-ready", { url: authSession.url });
+      setDesktopDshEngineState({
+        upright: true,
+        status: "ready",
+        lazy: dshLazyMode,
+        warmupScheduled: false,
+        url: authSession.url,
+        ...(currentQuarantine === undefined ? {} : { quarantinedPackages: currentQuarantine })
+      });
       logUprightTiming("dsh-engine-ready");
-      if (deferredAccountScopeRelaunch && !holdCandidateNavigation) {
+      const verifiedShellUrl = await verifyUprightStandaloneShellReady().catch(() => null);
+      if (verifiedShellUrl !== null && isDshGenerationActive(generation)) {
+        maybeLogUprightRenderReady(verifiedShellUrl);
+      }
+      if (deferredAccountScopeRelaunch && !holdCandidateNavigation && isDshGenerationActive(generation)) {
         deferredAccountScopeRelaunch = false;
         scheduleAccountScopeRelaunch();
       }
@@ -1247,7 +1765,8 @@ async function ensureBackgroundDshEngineStarted(): Promise<void> {
       const message = error instanceof Error ? error.message : String(error);
       logDiagnostic("upright-dsh-engine-failed", error);
       logUprightTiming("dsh-engine-failed", { message: message.slice(0, 240) });
-      await standaloneCoreSupervisor?.setDshEngineTarget(null);
+      await updateStandaloneCoreDshTarget(standaloneCoreSupervisor, null);
+      if (!isDshGenerationActive(generation)) return;
       setDesktopDshEngineState({
         upright: true,
         status: "failed",
@@ -1281,7 +1800,7 @@ async function cancelAndStopBackgroundDshEngine(stopReason: "restart" | "failure
   }
   dshBackgroundAuthSession = null;
   dshEngineStartPromise = null;
-  await standaloneCoreSupervisor?.setDshEngineTarget(null);
+  await updateStandaloneCoreDshTarget(standaloneCoreSupervisor, null);
 }
 
 async function restartBackgroundDshEngine(): Promise<void> {
@@ -1558,10 +2077,7 @@ function setDesktopNotificationPermission(
   if (permission === desktopNotificationPermission) return;
   desktopNotificationPermission = permission;
   logDiagnostic("desktop-notification-permission", { permission, source });
-  const window = mainWindow;
-  if (window !== null && !window.isDestroyed()) {
-    window.webContents.send(DESKTOP_NOTIFICATION_PERMISSION_CHANGED_CHANNEL, permission);
-  }
+  safeSendToWindow(mainWindow, DESKTOP_NOTIFICATION_PERMISSION_CHANGED_CHANNEL, permission);
 }
 
 async function refreshDesktopNotificationPermission(
@@ -1640,9 +2156,48 @@ async function launchHarnessRuntime(
         assertDshGenerationActive(expectedGeneration);
         if (!uprightShellMode) {
           await validateCandidateHarnessPage(runtime, authenticated);
+        } else {
+          const boundSupervisor = standaloneCoreSupervisor;
+          const boundDocGen = standaloneShellDocumentGeneration;
+          await verifyUprightStandaloneShellReady();
+          assertDshGenerationActive(expectedGeneration);
+          const bindResult = await updateStandaloneCoreDshTarget(
+            boundSupervisor,
+            new URL(authenticated.url).origin,
+            harnessCookieHeader(authenticated),
+            authenticated
+          );
+          assertDshGenerationActive(expectedGeneration);
+          if (!bindResult.applied || !bindResult.ok) {
+            throw new Error("Failed to bind candidate DSH engine target to standalone core");
+          }
+          if (
+            authenticated.signal.aborted
+            || standaloneCoreSupervisor !== boundSupervisor
+            || standaloneShellDocumentGeneration !== boundDocGen
+          ) {
+            clearStandaloneCoreDshTargetState();
+            throw new Error("Standalone shell or session changed while binding candidate DSH target");
+          }
+          await verifyUprightStandaloneShellReady();
         }
       }
       assertDshGenerationActive(expectedGeneration);
+      if (runtime.release?.probation === true && uprightShellMode) {
+        if (
+          dshBackgroundAuthSession === null
+          || dshBackgroundAuthSession.signal.aborted
+          || !standaloneCoreDshTargetBound
+          || standaloneCoreSupervisor === null
+          || standaloneCoreSupervisor.info === null
+          || standaloneShellVerifiedUrl !== standaloneCoreSupervisor.info.url
+          || mainWindow === null
+          || mainWindow.isDestroyed()
+          || mainWindow.webContents.isCrashed()
+        ) {
+          throw new Error("Standalone shell or DSH session became invalid before commit decision");
+        }
+      }
       const commitProfile = async () => {
         if (profileTransaction === undefined) return;
         await commitRuntimeManagedProfileTransaction(profileTransaction);
@@ -1950,11 +2505,16 @@ async function initializeHarnessRuntime(
         assertDshGenerationActive(expectedGeneration);
         dshBackgroundAuthSession = authenticated;
         const dshOrigin = new URL(authenticated.url).origin;
-        await standaloneCoreSupervisor?.setDshEngineTarget(dshOrigin, harnessCookieHeader(authenticated));
+        await updateStandaloneCoreDshTarget(
+          standaloneCoreSupervisor,
+          dshOrigin,
+          harnessCookieHeader(authenticated),
+          authenticated
+        );
         authenticated.signal.addEventListener("abort", () => {
           if (dshBackgroundAuthSession === authenticated) {
             dshBackgroundAuthSession = null;
-            void standaloneCoreSupervisor?.setDshEngineTarget(null);
+            void updateStandaloneCoreDshTarget(standaloneCoreSupervisor, null);
           }
         }, { once: true });
       } else {
@@ -2515,6 +3075,12 @@ function createMainWindow(): void {
     });
   }
 
+  mainRendererGone = false;
+  if (mainRendererRecoveryTimer !== null) {
+    clearTimeout(mainRendererRecoveryTimer);
+    mainRendererRecoveryTimer = null;
+    mainRendererRecoveryTimerGeneration = null;
+  }
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 820,
@@ -2570,7 +3136,7 @@ function createMainWindow(): void {
     getCurrentUrl: () => statusWindow.webContents.getURL(),
     loadUrl: async url => { await statusWindow.loadURL(url); },
     sendProgress: progress => {
-      statusWindow.webContents.send(RUNTIME_STATUS_PROGRESS_CHANNEL, progress);
+      safeSendToWindow(statusWindow, RUNTIME_STATUS_PROGRESS_CHANNEL, progress);
     }
   }, statusHtmlPath, runtimeEnvironment);
 
@@ -2591,12 +3157,19 @@ function createMainWindow(): void {
   });
   mainWindow.webContents.on("did-start-navigation", (_event, url, isInPlace, isMainFrame) => {
     if (!desktopNotificationDocumentNavigationInvalidatesConsumer(isInPlace, isMainFrame)) return;
-    harnessPageReadiness.navigation(mainWindow?.webContents.id ?? -1);
+    mainRendererGone = false;
+    if (mainRendererRecoveryTimer !== null) {
+      clearTimeout(mainRendererRecoveryTimer);
+      mainRendererRecoveryTimer = null;
+      mainRendererRecoveryTimerGeneration = null;
+    }
+    handleMainFrameDocumentNavigation(url);
     logDiagnostic("did-start-main-frame-navigation", { url });
     nativeBadges.releaseDirectory();
     desktopNotifications.markHarnessLoading();
   });
   mainWindow.webContents.on("did-finish-load", () => {
+    mainRendererGone = false;
     const loadedUrl = mainWindow?.webContents.getURL();
     logDiagnostic("did-finish-load", { url: loadedUrl });
     if (uprightShellMode) logUprightTiming("did-finish-load", { url: loadedUrl });
@@ -2613,14 +3186,45 @@ function createMainWindow(): void {
     });
   });
   mainWindow.webContents.on("did-fail-load", (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (isMainFrame) invalidateStandaloneShellReadiness();
     logDiagnostic("did-fail-load", { errorCode, errorDescription, validatedURL, isMainFrame });
+    if (isMainFrame && errorCode !== -3 && !appExitRequested && uprightShellMode) {
+      const coreOrigin = standaloneCoreSupervisor?.info?.origin;
+      let matchesCore = false;
+      if (coreOrigin !== undefined) {
+        try { matchesCore = new URL(validatedURL).origin === coreOrigin; } catch { matchesCore = false; }
+      }
+      if (matchesCore) {
+        const failedWindow = mainWindow;
+        const failedSupervisor = standaloneCoreSupervisor;
+        const failedDocGen = standaloneShellDocumentGeneration;
+        enqueueAction(async () => {
+          if (
+            appExitRequested
+            || !uprightShellMode
+            || standaloneShellVerifiedUrl !== null
+            || mainWindow !== failedWindow
+            || standaloneCoreSupervisor !== failedSupervisor
+            || standaloneShellDocumentGeneration !== failedDocGen
+          ) return;
+          await renderFailure(new Error(`即我界面加载失败（${errorDescription}，code=${String(errorCode)}），请点击重试。`), true);
+        });
+      }
+    }
   });
   mainWindow.webContents.on("preload-error", (_event, preloadPath, error) => {
+    invalidateStandaloneShellReadiness();
     logDiagnostic("preload-error", { preloadPath, error: error.stack ?? error.message });
   });
   mainWindow.webContents.on("render-process-gone", (_event, details) => {
+    mainRendererGone = true;
+    mainRendererGoneGeneration += 1;
+    invalidateStandaloneShellReadiness();
     nativeBadges.releaseDirectory();
     logDiagnostic("render-process-gone", details);
+    if (!appExitRequested && mainWindow !== null && !mainWindow.isDestroyed()) {
+      scheduleMainRendererRecovery(details);
+    }
   });
   mainWindow.webContents.on("console-message", (_event, level, message, line, sourceId) => {
     logDiagnostic("renderer-console", { level, message: message.slice(0, 4000), line, sourceId: sourceId.slice(0, 512) });
@@ -2629,6 +3233,12 @@ function createMainWindow(): void {
     if (longArticleWindows.requestQuit(() => mainWindow?.close())) event.preventDefault();
   });
   mainWindow.on("closed", () => {
+    mainRendererGone = true;
+    if (mainRendererRecoveryTimer !== null) {
+      clearTimeout(mainRendererRecoveryTimer);
+      mainRendererRecoveryTimer = null;
+    }
+    invalidateStandaloneShellReadiness();
     nativeBadges.releaseDirectory();
     mainWindow = null;
     renderRuntimeProgressPage = null;
@@ -2718,10 +3328,18 @@ async function renderState(
     if (state.kind === "ready") {
       lastHarnessReadyState = state;
       const dshOrigin = new URL(state.url).origin;
-      const cookieHeader = dshBackgroundAuthSession !== null && !dshBackgroundAuthSession.signal.aborted
-        ? harnessCookieHeader(dshBackgroundAuthSession)
-        : undefined;
-      await standaloneCoreSupervisor?.setDshEngineTarget(dshOrigin, cookieHeader);
+      const authSession = dshBackgroundAuthSession;
+      if (authSession === null || authSession.signal.aborted) {
+        return;
+      }
+      const cookieHeader = harnessCookieHeader(authSession);
+      const bindResult = await updateStandaloneCoreDshTarget(
+        standaloneCoreSupervisor,
+        dshOrigin,
+        cookieHeader,
+        authSession
+      );
+      if (!bindResult.applied || !bindResult.ok) return;
       logDiagnostic("upright-dsh-engine-ready", { url: state.url });
       setDesktopDshEngineState({
         upright: true,
@@ -2742,7 +3360,7 @@ async function renderState(
     } else if (state.kind === "failed") {
       const errorText = [state.message, state.technicalDetails].filter(Boolean).join("\n");
       logDiagnostic("upright-dsh-engine-render-failed", { message: state.message, logPath: state.logPath });
-      await standaloneCoreSupervisor?.setDshEngineTarget(null);
+      await updateStandaloneCoreDshTarget(standaloneCoreSupervisor, null);
       setDesktopDshEngineState({
         upright: true,
         status: "failed",
@@ -2835,9 +3453,9 @@ function notificationWindow(): HarnessNotificationWindow | null {
     restore: () => { window.restore(); },
     show: () => { window.show(); },
     focus: () => { window.focus(); },
-    send: (channel, sourceRef) => { window.webContents.send(channel, sourceRef); },
-    sendActivation: (channel, activation) => { window.webContents.send(channel, activation); },
-    sendActivationV2: (channel, activation) => { window.webContents.send(channel, activation); }
+    send: (channel, sourceRef) => { safeSendToWindow(window, channel, sourceRef); },
+    sendActivation: (channel, activation) => { safeSendToWindow(window, channel, activation); },
+    sendActivationV2: (channel, activation) => { safeSendToWindow(window, channel, activation); }
   };
 }
 
@@ -2859,7 +3477,7 @@ function runtimeUpdateNoticeWindow(): RuntimeUpdateNoticeWindow | null {
     restore: () => { window.restore(); },
     show: () => { window.show(); },
     focus: () => { window.focus(); },
-    send: (channel, snapshot) => { window.webContents.send(channel, snapshot); }
+    send: (channel, snapshot) => { safeSendToWindow(window, channel, snapshot); }
   };
 }
 
@@ -3058,6 +3676,9 @@ async function reloadCurrentRuntimeEnvironment(): Promise<void> {
         dshProfileRecoveredScope = null;
         await standaloneCoreSupervisor?.stop();
         standaloneCoreSupervisor = null;
+        standaloneCorePluginPath = null;
+        clearStandaloneCoreDshTargetState();
+        invalidateStandaloneShellReadiness();
         standaloneAuthAbort?.abort();
         standaloneAuthAbort = null;
         await controller?.stop("failure").catch(() => undefined);

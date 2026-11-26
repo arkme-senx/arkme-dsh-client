@@ -45,6 +45,7 @@ const layout = packagedAppLayoutFromRoot(
 assertRuntimeFreePaths([...packagedFiles]);
 const requiredPackagedFiles = [
   "/dist/main.js",
+  "/dist/standalone-core-supervisor.js",
   "/dist/harness-process-lifetime.js",
   "/dist/harness-core-dependencies.js",
   "/dist/macos-notification-permission.js",
