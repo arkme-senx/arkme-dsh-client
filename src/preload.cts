@@ -499,6 +499,33 @@ contextBridge.exposeInMainWorld("arkmeWorkBuddy", Object.freeze({
   openConnector: () => ipcRenderer.invoke("arkme-workbuddy:open-connector") as Promise<"handed-off" | "share-page" | "unavailable">
 }));
 
+contextBridge.exposeInMainWorld("arkmeExternalAi", Object.freeze({
+  version: 1 as const,
+  detectTools: () => ipcRenderer.invoke("arkme-external-ai:detect-tools") as Promise<{
+    codexCli: boolean;
+    claudeCodeCli: boolean;
+    antigravityApp: boolean;
+  }>,
+  connectCodex: () => ipcRenderer.invoke("arkme-external-ai:connect-codex") as Promise<
+    | { status: "awaiting-approval"; requestId: string; callbackPrefix: string }
+    | { status: "launched" }
+    | { status: "not-installed" }
+    | { status: "failed"; code: "oauth-rejected" | "cli-failed" | "already-exists" }
+    | { status: "unavailable" }
+  >,
+  waitCodexCompletion: (requestId: string) => ipcRenderer.invoke("arkme-external-ai:wait-codex-completion", requestId) as Promise<
+    | { status: "connected" }
+    | { status: "failed"; code: "oauth-rejected" | "cli-failed" }
+    | { status: "unavailable" }
+  >,
+  cancelCodexConnect: (requestId?: string) => ipcRenderer.invoke("arkme-external-ai:cancel-codex-connect", requestId) as Promise<boolean>,
+  openClaudeConnectors: () => ipcRenderer.invoke("arkme-external-ai:open-claude-connectors") as Promise<
+    | { status: "launched" }
+    | { status: "unavailable" }
+  >,
+  focusApp: () => ipcRenderer.invoke("arkme-external-ai:focus-app") as Promise<boolean>
+}));
+
 contextBridge.exposeInMainWorld(
   "arkmeDesktop",
   Object.freeze({

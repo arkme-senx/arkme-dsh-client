@@ -95,6 +95,7 @@ import {
 } from "./deep-link.js";
 import { DesktopController } from "./desktop-controller.js";
 import { openExternalBrowser, showRecordingLinkError } from "./external-browser.js";
+import { DesktopExternalAiBridge } from "./external-ai-connect.js";
 import { openWorkBuddyConnector } from "./workbuddy-launch.js";
 import { resolveArkmePreloadPath } from "./desktop-capabilities.js";
 import { AppUpdateNoticeCoordinator, registerAppUpdateNoticeIpc, installAppUpdateNoticeStyles } from "./app-update-notice.js";
@@ -775,6 +776,7 @@ function registerApplicationLifecycle(): void {
     appQuitGuard?.handleBeforeQuit(event);
   });
   app.on("will-quit", () => {
+    externalAiBridge.dispose();
     desktopDeviceLock?.close();
     startupDiagnostics.shutdown();
     desktopLocationPermission?.dispose();
@@ -2437,10 +2439,59 @@ ipcMain.handle('arkme-video-clipboard:cancel', (event, requestId: unknown) => {
   if (!scope || !origin || !authenticated) return;
   videoClipboard?.cancel({ sender: event.senderFrame, scope: JSON.stringify([scope.dshHome, origin, videoClipboardSession(authenticated)]) }, requestId);
 });
-ipcMain.handle("arkme-workbuddy:open-connector", event => openWorkBuddyConnector(
+function bringArkmeToFront(): void {
+  if (process.platform === "darwin") {
+    app.focus({ steal: true });
+  }
+  focusMainWindow();
+}
+
+const externalAiBridge = new DesktopExternalAiBridge({
+  environment: runtimeEnvironment,
+  openExternal: url => shell.openExternal(url),
+  onAppFocusRequested: bringArkmeToFront
+});
+const isTrustedExternalAiSender = (event: Electron.IpcMainInvokeEvent): boolean => (
   isCurrentAppUpdateSender(event) && accountScopeReady && activeAccountScope?.owner.kind === "account"
-    && desktopDeviceLock?.protected !== true,
+    && desktopDeviceLock?.protected !== true
+);
+const makeExternalAiTrustGuard = (event: Electron.IpcMainInvokeEvent): (() => boolean) => {
+  if (!isTrustedExternalAiSender(event)) return () => false;
+  const expectedDshHome = activeAccountScope?.dshHome;
+  const expectedAccountRef = activeAccountScope?.owner.kind === "account" ? activeAccountScope.owner.accountRef : undefined;
+  const expectedOrigin = activeHarnessOrigin;
+  return () => (
+    accountScopeReady
+    && desktopDeviceLock?.protected !== true
+    && activeHarnessOrigin === expectedOrigin
+    && activeAccountScope?.dshHome === expectedDshHome
+    && activeAccountScope?.owner.kind === "account"
+    && activeAccountScope.owner.accountRef === expectedAccountRef
+  );
+};
+ipcMain.handle("arkme-workbuddy:open-connector", event => openWorkBuddyConnector(
+  isTrustedExternalAiSender(event),
   url => shell.openExternal(url)
+));
+ipcMain.handle("arkme-external-ai:detect-tools", event => externalAiBridge.detectTools(
+  isTrustedExternalAiSender(event)
+));
+ipcMain.handle("arkme-external-ai:connect-codex", event => externalAiBridge.connectCodex(
+  makeExternalAiTrustGuard(event)
+));
+ipcMain.handle("arkme-external-ai:wait-codex-completion", (event, requestId: unknown) => externalAiBridge.waitCodexCompletion(
+  makeExternalAiTrustGuard(event),
+  requestId
+));
+ipcMain.handle("arkme-external-ai:cancel-codex-connect", (event, requestId: unknown) => externalAiBridge.cancelCodexConnect(
+  isTrustedExternalAiSender(event),
+  requestId
+));
+ipcMain.handle("arkme-external-ai:open-claude-connectors", event => externalAiBridge.openClaudeConnectors(
+  makeExternalAiTrustGuard(event)
+));
+ipcMain.handle("arkme-external-ai:focus-app", event => externalAiBridge.focusApp(
+  isTrustedExternalAiSender(event)
 ));
 ipcMain.handle("arkme-desktop:directory-badge", (event, count: unknown) => (
   isCurrentAppUpdateSender(event) && nativeBadges.applyDirectoryCount(count).accepted
