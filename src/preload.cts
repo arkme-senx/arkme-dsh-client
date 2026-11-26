@@ -508,8 +508,8 @@ contextBridge.exposeInMainWorld("arkmeExternalAi", Object.freeze({
     codexMcpUrl: string;
   }>,
   connectCodex: () => ipcRenderer.invoke("arkme-external-ai:connect-codex") as Promise<
-    | { status: "awaiting-approval"; requestId: string; callbackPrefix: string }
-    | { status: "launched" }
+    | { status: "awaiting-approval"; requestId: string; callbackPrefix: string; sessionId?: string }
+    | { status: "launched"; sessionId?: string }
     | { status: "not-installed" }
     | { status: "failed"; code: "oauth-rejected" | "cli-failed" | "already-exists" }
     | { status: "unavailable" }

@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,8 +14,8 @@ export interface ExternalAiLocalToolsSnapshot {
 }
 
 export type ExternalAiConnectOutcome =
-  | { status: "awaiting-approval"; requestId: string; callbackPrefix: string }
-  | { status: "launched" }
+  | { status: "awaiting-approval"; requestId: string; callbackPrefix: string; sessionId?: string }
+  | { status: "launched"; sessionId?: string }
   | { status: "not-installed" }
   | { status: "failed"; code: "oauth-rejected" | "cli-failed" | "already-exists" }
   | { status: "unavailable" };
@@ -94,13 +95,22 @@ function stripTomlLineComment(line: string): string {
   return line;
 }
 
-function updateMultilineDelimiter(line: string, active: "\"\"\"" | "'''" | null): "\"\"\"" | "'''" | null {
-  let state = active;
+interface TomlScanState {
+  multiline: "\"\"\"" | "'''" | null;
+  bracketDepth: number;
+}
+
+function scanTomlValueDelimiters(
+  text: string,
+  initial: TomlScanState
+): { multiline: "\"\"\"" | "'''" | null; bracketDepth: number; valid: boolean } {
+  let state = initial.multiline;
+  let bracketDepth = initial.bracketDepth;
   let inSingle = false;
   let inDouble = false;
   let escaped = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i]!;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
     if (state === "\"\"\"") {
       if (escaped) {
         escaped = false;
@@ -110,14 +120,14 @@ function updateMultilineDelimiter(line: string, active: "\"\"\"" | "'''" | null)
         escaped = true;
         continue;
       }
-      if (line.startsWith("\"\"\"", i)) {
+      if (text.startsWith("\"\"\"", i)) {
         state = null;
         i += 2;
       }
       continue;
     }
     if (state === "'''") {
-      if (line.startsWith("'''", i)) {
+      if (text.startsWith("'''", i)) {
         state = null;
         i += 2;
       }
@@ -134,20 +144,28 @@ function updateMultilineDelimiter(line: string, active: "\"\"\"" | "'''" | null)
       continue;
     }
     if (ch === "#") break;
-    if (line.startsWith("\"\"\"", i)) {
+    if (text.startsWith("\"\"\"", i)) {
       state = "\"\"\"";
       i += 2;
       continue;
     }
-    if (line.startsWith("'''", i)) {
+    if (text.startsWith("'''", i)) {
       state = "'''";
       i += 2;
       continue;
     }
     if (ch === "\"") inDouble = true;
     else if (ch === "'") inSingle = true;
+    else if (ch === "[" || ch === "{") bracketDepth += 1;
+    else if (ch === "]" || ch === "}") {
+      bracketDepth -= 1;
+      if (bracketDepth < 0) return { multiline: state, bracketDepth, valid: false };
+    }
   }
-  return state;
+  if (inSingle || inDouble) {
+    return { multiline: state, bracketDepth, valid: false };
+  }
+  return { multiline: state, bracketDepth, valid: true };
 }
 
 function parseTomlDottedKey(rawKey: string): string[] | null {
@@ -240,14 +258,14 @@ function parseTomlSimpleStringValue(rawValue: string): string | null {
 }
 
 function parseTomlKeyAssignment(line: string): { key: string[]; rawValue: string } | null {
-  const stripped = stripTomlLineComment(line).trim();
-  if (stripped === "" || stripped.startsWith("[")) return null;
+  const trimmed = line.trim();
+  if (trimmed === "" || trimmed.startsWith("#") || trimmed.startsWith("[")) return null;
   let inDouble = false;
   let inSingle = false;
   let escaped = false;
   let eqIndex = -1;
-  for (let i = 0; i < stripped.length; i++) {
-    const ch = stripped[i]!;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
     if (inDouble) {
       if (escaped) escaped = false;
       else if (ch === "\\") escaped = true;
@@ -258,6 +276,7 @@ function parseTomlKeyAssignment(line: string): { key: string[]; rawValue: string
       if (ch === "'") inSingle = false;
       continue;
     }
+    if (ch === "#") break;
     if (ch === "\"") inDouble = true;
     else if (ch === "'") inSingle = true;
     else if (ch === "=") {
@@ -266,30 +285,35 @@ function parseTomlKeyAssignment(line: string): { key: string[]; rawValue: string
     }
   }
   if (eqIndex <= 0) return null;
-  const key = parseTomlDottedKey(stripped.slice(0, eqIndex));
+  const key = parseTomlDottedKey(trimmed.slice(0, eqIndex));
   if (!key) return null;
-  return { key, rawValue: stripped.slice(eqIndex + 1).trim() };
+  const rawValue = trimmed.slice(eqIndex + 1).trim();
+  if (rawValue === "" || rawValue.startsWith("#")) return null;
+  return { key, rawValue };
 }
 
 export function ensureCodexJotmoConfigToml(
   rawToml: string | null,
   targetUrl: string,
-  allowedOfficialUrls: readonly string[] = Object.values(MCP_URLS)
+  allowedOfficialUrls: readonly string[] = Object.values(MCP_URLS),
+  validateOutput = true
 ): CodexConfigTomlResult {
   const newline = rawToml !== null && rawToml.includes("\r\n") ? "\r\n" : "\n";
   const normalized = (rawToml ?? "").replace(/\r\n/g, "\n");
   const lines = normalized === "" ? [] : normalized.split("\n");
   if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
 
-  let multiline: "\"\"\"" | "'''" | null = null;
+  let scanState: TomlScanState = { multiline: null, bracketDepth: 0 };
   let currentTable: string[] = [];
   const jotmoSections: Array<{ startLine: number; endLine: number; headerLine: string }> = [];
   let openJotmoIndex = -1;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
-    if (multiline !== null) {
-      multiline = updateMultilineDelimiter(line, multiline);
+    if (scanState.multiline !== null || scanState.bracketDepth > 0) {
+      const nextScan = scanTomlValueDelimiters(line, scanState);
+      if (!nextScan.valid) return { kind: "custom" };
+      scanState = { multiline: nextScan.multiline, bracketDepth: nextScan.bracketDepth };
       continue;
     }
 
@@ -304,9 +328,11 @@ export function ensureCodexJotmoConfigToml(
         openJotmoIndex = -1;
       }
       currentTable = header.path;
+      // Reject [[mcp_servers]] array-of-tables parent conflict, [[mcp_servers.jotmo]], or [mcp_servers.jotmo.*] subtables.
+      const isMcpServersArray = header.path.length === 1 && header.path[0] === "mcp_servers" && header.isArray;
       const isJotmoRoot = header.path.length === 2 && header.path[0] === "mcp_servers" && header.path[1] === "jotmo";
       const isJotmoChild = header.path.length > 2 && header.path[0] === "mcp_servers" && header.path[1] === "jotmo";
-      if (isJotmoChild || (isJotmoRoot && header.isArray)) {
+      if (isMcpServersArray || isJotmoChild || (isJotmoRoot && header.isArray)) {
         return { kind: "custom" };
       }
       if (isJotmoRoot) {
@@ -317,55 +343,70 @@ export function ensureCodexJotmoConfigToml(
     }
 
     const assignment = parseTomlKeyAssignment(line);
-    if (assignment === null) return { kind: "custom" };
+    if (assignment === null || assignment.rawValue === "") return { kind: "custom" };
     const fullPath = [...currentTable, ...assignment.key];
+    // Reject parent mcp_servers = { ... } / scalar / array conflicts (TOML forbids appending [mcp_servers.jotmo] after inline table or scalar).
+    if (fullPath.length === 1 && fullPath[0] === "mcp_servers") {
+      return { kind: "custom" };
+    }
     // Reject inline/dotted jotmo declarations outside a dedicated [mcp_servers.jotmo] table.
     if (openJotmoIndex === -1 && fullPath.length >= 2 && fullPath[0] === "mcp_servers" && fullPath[1] === "jotmo") {
       return { kind: "custom" };
     }
-    multiline = updateMultilineDelimiter(line, null);
+    const nextScan = scanTomlValueDelimiters(assignment.rawValue, scanState);
+    if (!nextScan.valid) return { kind: "custom" };
+    scanState = { multiline: nextScan.multiline, bracketDepth: nextScan.bracketDepth };
   }
 
-  // Malformed TOML with an unclosed multiline string must never be modified.
-  if (multiline !== null) return { kind: "custom" };
+  // Malformed TOML with an unclosed multiline string, array, or inline table must never be modified.
+  if (scanState.multiline !== null || scanState.bracketDepth !== 0) return { kind: "custom" };
   if (openJotmoIndex !== -1) {
     jotmoSections[openJotmoIndex]!.endLine = lines.length;
   }
 
+  let candidateContent: string;
   if (jotmoSections.length === 0) {
     const trimmedEnd = normalized.trimEnd();
     const block = `[mcp_servers.jotmo]\nurl = "${targetUrl}"\n`;
     const next = trimmedEnd === "" ? block : `${trimmedEnd}\n\n${block}`;
-    return { kind: "updated", content: newline === "\r\n" ? next.replace(/\n/g, "\r\n") : next };
-  }
-  if (jotmoSections.length > 1) return { kind: "custom" };
+    candidateContent = newline === "\r\n" ? next.replace(/\n/g, "\r\n") : next;
+  } else {
+    if (jotmoSections.length > 1) return { kind: "custom" };
 
-  const section = jotmoSections[0]!;
-  let urlLineIndex = -1;
-  let existingUrl: string | null = null;
-  for (let i = section.startLine + 1; i < section.endLine; i++) {
-    const line = lines[i]!;
-    const trimmed = line.trim();
-    if (trimmed === "" || trimmed.startsWith("#")) continue;
-    const assignment = parseTomlKeyAssignment(line);
-    if (assignment === null || assignment.key.length !== 1 || assignment.key[0] !== "url") {
-      return { kind: "custom" };
+    const section = jotmoSections[0]!;
+    let urlLineIndex = -1;
+    let existingUrl: string | null = null;
+    for (let i = section.startLine + 1; i < section.endLine; i++) {
+      const line = lines[i]!;
+      const trimmed = line.trim();
+      if (trimmed === "" || trimmed.startsWith("#")) continue;
+      const assignment = parseTomlKeyAssignment(line);
+      if (assignment === null || assignment.key.length !== 1 || assignment.key[0] !== "url") {
+        return { kind: "custom" };
+      }
+      if (urlLineIndex !== -1) return { kind: "custom" };
+      const parsedUrl = parseTomlSimpleStringValue(assignment.rawValue);
+      if (parsedUrl === null) return { kind: "custom" };
+      urlLineIndex = i;
+      existingUrl = parsedUrl.trim();
     }
-    if (urlLineIndex !== -1) return { kind: "custom" };
-    const parsedUrl = parseTomlSimpleStringValue(assignment.rawValue);
-    if (parsedUrl === null) return { kind: "custom" };
-    urlLineIndex = i;
-    existingUrl = parsedUrl.trim();
+
+    if (urlLineIndex === -1 || existingUrl === null) return { kind: "custom" };
+    if (existingUrl === targetUrl) return { kind: "unchanged" };
+    if (!allowedOfficialUrls.includes(existingUrl)) return { kind: "custom" };
+
+    const nextLines = [...lines];
+    nextLines[urlLineIndex] = `url = "${targetUrl}"`;
+    const merged = `${nextLines.join("\n")}\n`;
+    candidateContent = newline === "\r\n" ? merged.replace(/\n/g, "\r\n") : merged;
   }
 
-  if (urlLineIndex === -1 || existingUrl === null) return { kind: "custom" };
-  if (existingUrl === targetUrl) return { kind: "unchanged" };
-  if (!allowedOfficialUrls.includes(existingUrl)) return { kind: "custom" };
-
-  const nextLines = [...lines];
-  nextLines[urlLineIndex] = `url = "${targetUrl}"`;
-  const merged = `${nextLines.join("\n")}\n`;
-  return { kind: "updated", content: newline === "\r\n" ? merged.replace(/\n/g, "\r\n") : merged };
+  // Re-validate the full updated TOML before permitting any disk write.
+  if (validateOutput) {
+    const verification = ensureCodexJotmoConfigToml(candidateContent, targetUrl, allowedOfficialUrls, false);
+    if (verification.kind !== "unchanged") return { kind: "custom" };
+  }
+  return { kind: "updated", content: candidateContent };
 }
 
 export function validateCodexAuthorizeUrl(
@@ -561,7 +602,7 @@ export interface ExternalAiRuntimeDeps {
     timeoutMs: number,
     signal?: AbortSignal
   ) => Promise<ExternalAiAuthorizeRedirectResponse>;
-  killProcessTree?: (pid: number) => void;
+  killProcessTree?: (pid: number) => Promise<boolean> | boolean;
   onAppFocusRequested?: () => void;
   resolveExecutable?: (command: string) => string | null;
   pathExists?: (targetPath: string) => boolean;
@@ -609,15 +650,17 @@ function defaultSpawnCommand(
   });
 }
 
-function defaultKillWin32ProcessTree(pid: number): void {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return;
-  try {
-    execFile("taskkill.exe", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {
-      // Best-effort process tree cleanup.
-    });
-  } catch {
-    // Ignore cleanup errors if taskkill is unavailable.
-  }
+function defaultKillWin32ProcessTree(pid: number): Promise<boolean> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return Promise.resolve(false);
+  return new Promise(resolve => {
+    try {
+      execFile("taskkill.exe", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, timeout: 4_000 }, error => {
+        resolve(!error);
+      });
+    } catch {
+      resolve(false);
+    }
+  });
 }
 
 function classifyCodexFailure(output: string): "oauth-rejected" | "cli-failed" {
@@ -665,6 +708,7 @@ function defaultWriteTextFileAtomic(filePath: string, content: string): void {
 }
 
 interface ActiveCodexSession {
+  sessionId: string;
   child: ChildProcess;
   timer: ReturnType<typeof setTimeout>;
   retainTimer: ReturnType<typeof setTimeout> | null;
@@ -688,7 +732,7 @@ export class DesktopExternalAiBridge {
     timeoutMs: number,
     signal?: AbortSignal
   ) => Promise<ExternalAiAuthorizeRedirectResponse>;
-  private readonly killProcessTree: ((pid: number) => void) | undefined;
+  private readonly killProcessTree: ((pid: number) => Promise<boolean> | boolean) | undefined;
   private readonly onAppFocusRequested: (() => void) | undefined;
   private readonly resolveBinary: (command: string) => string | null;
   private readonly pathExists: (targetPath: string) => boolean;
@@ -865,12 +909,12 @@ export class DesktopExternalAiBridge {
     return { status: "failed", code: "cli-failed" };
   }
 
-  cancelCodexConnect(trusted: ExternalAiTrustCheck, rawRequestId?: unknown): boolean {
+  cancelCodexConnect(trusted: ExternalAiTrustCheck, rawId?: unknown): boolean {
     if (!evaluateTrust(trusted)) return false;
     const session = this.activeCodexSession;
     if (!session) return true;
-    if (rawRequestId !== undefined) {
-      if (typeof rawRequestId !== "string" || session.requestId !== rawRequestId) {
+    if (rawId !== undefined) {
+      if (typeof rawId !== "string" || (session.requestId !== rawId && session.sessionId !== rawId)) {
         return false;
       }
     }
@@ -927,6 +971,7 @@ export class DesktopExternalAiBridge {
     lifetimeTimer.unref?.();
 
     const session: ActiveCodexSession = {
+      sessionId: randomUUID(),
       child,
       timer: lifetimeTimer,
       retainTimer: null,
@@ -1011,7 +1056,8 @@ export class DesktopExternalAiBridge {
               finish({
                 status: "awaiting-approval",
                 requestId,
-                callbackPrefix: validated.callbackPrefix
+                callbackPrefix: validated.callbackPrefix,
+                sessionId: session.sessionId
               });
               return;
             }
@@ -1127,6 +1173,7 @@ export class DesktopExternalAiBridge {
     }, this.codexLifetimeMs);
     lifetimeTimer.unref?.();
     const session: ActiveCodexSession = {
+      sessionId: randomUUID(),
       child,
       timer: lifetimeTimer,
       retainTimer: null,
@@ -1152,7 +1199,7 @@ export class DesktopExternalAiBridge {
       });
       if (settled) return;
 
-      const settleTimer = setTimeout(() => finish({ status: "launched" }), this.codexSettleMs);
+      const settleTimer = setTimeout(() => finish({ status: "launched", sessionId: session.sessionId }), this.codexSettleMs);
       settleTimer.unref?.();
 
       child.once("error", () => {
@@ -1174,7 +1221,7 @@ export class DesktopExternalAiBridge {
           if (evaluateTrust(guard)) {
             this.onAppFocusRequested?.();
           }
-          finish({ status: "launched" });
+          finish({ status: "launched", sessionId: session.sessionId });
           return;
         }
         finish({ status: "failed", code: classifyCodexFailure(output) });
@@ -1208,13 +1255,43 @@ export class DesktopExternalAiBridge {
       active.abortController.abort();
     }
     if (!active.exited) {
-      if (this.killProcessTree && typeof active.child.pid === "number") {
-        this.killProcessTree(active.child.pid);
-      }
-      try {
-        active.child.kill();
-      } catch {
-        // Child already exited.
+      const pid = active.child.pid;
+      if (this.killProcessTree && typeof pid === "number") {
+        // Wait for process tree termination (e.g. taskkill /T /F on Windows) BEFORE falling back to child.kill(),
+        // preventing wrapper-exit races that would orphan real grandchild CLI processes.
+        let fellBack = false;
+        const fallbackKill = () => {
+          if (fellBack || active.exited) return;
+          fellBack = true;
+          try {
+            active.child.kill();
+          } catch {
+            // Child already exited.
+          }
+        };
+        const fallbackTimer = setTimeout(fallbackKill, 4_500);
+        fallbackTimer.unref?.();
+        let killPromise: Promise<boolean>;
+        try {
+          killPromise = Promise.resolve(this.killProcessTree(pid));
+        } catch {
+          killPromise = Promise.resolve(false);
+        }
+        void killPromise
+          .then(killed => {
+            clearTimeout(fallbackTimer);
+            if (!killed && !active.exited) fallbackKill();
+          })
+          .catch(() => {
+            clearTimeout(fallbackTimer);
+            fallbackKill();
+          });
+      } else {
+        try {
+          active.child.kill();
+        } catch {
+          // Child already exited.
+        }
       }
     }
   }

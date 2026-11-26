@@ -102,7 +102,8 @@ describe("DesktopExternalAiBridge", () => {
     const secondChild = new FakeChildProcess();
     const prodSpawn = vi.fn().mockReturnValueOnce(firstChild as unknown as ChildProcess);
     const testSpawn = vi.fn().mockReturnValueOnce(secondChild as unknown as ChildProcess);
-    const killTree = vi.fn();
+    let resolveKillTree!: (ok: boolean) => void;
+    const killTree = vi.fn(() => new Promise<boolean>(resolve => { resolveKillTree = resolve; }));
 
     const prodBridge = new DesktopExternalAiBridge({
       environment: "prod",
@@ -124,10 +125,41 @@ describe("DesktopExternalAiBridge", () => {
       codexMcpUrl: "https://openapi.jotmo.cc/mcp"
     });
 
-    await expect(prodBridge.connectCodex(true)).resolves.toEqual({ status: "launched" });
-    prodBridge.dispose();
+    const launchedOutcome = await prodBridge.connectCodex(true);
+    expect(launchedOutcome).toMatchObject({ status: "launched", sessionId: expect.any(String) });
+    // Cancel by wrong sessionId must NOT stop active session; cancel by exact sessionId stops it cleanly
+    expect(prodBridge.cancelCodexConnect(true, "other-session-id")).toBe(false);
+    expect(killTree).not.toHaveBeenCalled();
+    expect(prodBridge.cancelCodexConnect(true, launchedOutcome.status === "launched" ? launchedOutcome.sessionId : undefined)).toBe(true);
+    // R2-F09: child.kill() MUST NOT race ahead of taskkill /T /F; only runs as fallback if tree kill fails
     expect(killTree).toHaveBeenCalledWith(4242);
+    expect(firstChild.killed).toBe(false);
+    resolveKillTree(false);
+    await Promise.resolve();
+    await Promise.resolve();
     expect(firstChild.killed).toBe(true);
+
+    // When taskkill succeeds, child.kill() is not called prematurely
+    const thirdChild = new FakeChildProcess();
+    prodSpawn.mockReturnValueOnce(thirdChild as unknown as ChildProcess);
+    const killTreeOk = vi.fn(async () => true);
+    const winOkBridge = new DesktopExternalAiBridge({
+      environment: "prod",
+      platform: "win32",
+      inAppCodexOAuth: false,
+      openExternal: vi.fn(async () => {}),
+      resolveExecutable: () => "C:\\Users\\Alice Smith\\AppData\\Roaming\\npm\\codex.cmd",
+      spawnDetachedCommand: prodSpawn,
+      killProcessTree: killTreeOk,
+      codexSettleMs: 30,
+      codexLifetimeMs: 10_000
+    });
+    await winOkBridge.connectCodex(true);
+    winOkBridge.dispose();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(killTreeOk).toHaveBeenCalledWith(4242);
+    expect(thirdChild.killed).toBe(false);
 
     const testBridge = new DesktopExternalAiBridge({
       environment: "test",
@@ -200,10 +232,20 @@ describe("DesktopExternalAiBridge", () => {
       expect(switched.content).toContain('url = "https://fake.example"');
       expect(switched.content).toContain('url = "https://openapi.jotmo.cc/mcp"');
     }
-    // Inline table or dotted key or subtable or unclosed multiline -> custom (refuse overwrite)
+    // Parent inline table / scalar / array-of-tables / unclosed array / subtable / unclosed multiline -> custom (refuse overwrite)
+    expect(ensureCodexJotmoConfigToml('mcp_servers = { other = { url = "https://other.example" } }\n', "https://openapi.jotmo.cc/mcp")).toEqual({ kind: "custom" });
+    expect(ensureCodexJotmoConfigToml('mcp_servers = "bad"\n', "https://openapi.jotmo.cc/mcp")).toEqual({ kind: "custom" });
+    expect(ensureCodexJotmoConfigToml('[[mcp_servers]]\nurl = "https://other.example"\n', "https://openapi.jotmo.cc/mcp")).toEqual({ kind: "custom" });
     expect(ensureCodexJotmoConfigToml('[mcp_servers]\njotmo = { url = "https://openapi.jotmo.cc/mcp" }\n', "https://openapi.jotmo.cc/mcp")).toEqual({ kind: "custom" });
     expect(ensureCodexJotmoConfigToml('[mcp_servers.jotmo.http_headers]\nX-Test = "1"\n', "https://openapi.jotmo.cc/mcp")).toEqual({ kind: "custom" });
     expect(ensureCodexJotmoConfigToml('bad = """\nunclosed\n', "https://openapi.jotmo.cc/mcp")).toEqual({ kind: "custom" });
+    expect(ensureCodexJotmoConfigToml('items = [\n  "a",\n', "https://openapi.jotmo.cc/mcp")).toEqual({ kind: "custom" });
+    // Valid multiline array before appending [mcp_servers.jotmo] succeeds cleanly
+    const withArray = 'items = [\n  "a",\n  "b"\n]\n';
+    expect(ensureCodexJotmoConfigToml(withArray, "https://openapi.jotmo.cc/mcp")).toEqual({
+      kind: "updated",
+      content: `${withArray}\n[mcp_servers.jotmo]\nurl = "https://openapi.jotmo.cc/mcp"\n`
+    });
 
     const validAuthUrl = "https://openapi.jotmo.cc/oauth/authorize?response_type=code&client_id=abc&code_challenge=xyz123&code_challenge_method=S256&redirect_uri=http%3A%2F%2F127.0.0.1%3A58705%2Fcallback%2FMNccidWrc8Lp";
     expect(validateCodexAuthorizeUrl(validAuthUrl, "prod")).toEqual({
@@ -256,10 +298,11 @@ describe("DesktopExternalAiBridge", () => {
     expect(fetchedUrls).toHaveLength(0);
     child.stdout.emit("data", `${fullAuthUrl.slice(splitAt)}\n`);
 
-    await expect(connectPromise).resolves.toEqual({
+    await expect(connectPromise).resolves.toMatchObject({
       status: "awaiting-approval",
       requestId,
-      callbackPrefix: "http://127.0.0.1:54321/callback/nonce123"
+      callbackPrefix: "http://127.0.0.1:54321/callback/nonce123",
+      sessionId: expect.any(String)
     });
     expect(fetchedUrls).toEqual([fullAuthUrl]);
 
@@ -286,8 +329,9 @@ describe("DesktopExternalAiBridge", () => {
     const fallbackPromise = bridge.connectCodex(true);
     unsupportedChild.stderr.emit("data", "error: unexpected argument '--no-browser' found");
     unsupportedChild.emit("exit", 2);
-    await expect(fallbackPromise).resolves.toEqual({ status: "launched" });
-    bridge.dispose();
+    const fallbackOutcome = await fallbackPromise;
+    expect(fallbackOutcome).toMatchObject({ status: "launched", sessionId: expect.any(String) });
+    expect(bridge.cancelCodexConnect(true, fallbackOutcome.status === "launched" ? fallbackOutcome.sessionId : undefined)).toBe(true);
     expect(fallbackChild.killed).toBe(true);
   });
 });
