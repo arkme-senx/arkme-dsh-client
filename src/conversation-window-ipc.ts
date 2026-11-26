@@ -15,6 +15,15 @@ export function installConversationWindowIpc(options: {
  onDraftSaveError?(error: unknown): void;
 }) {
  const sameOrigin = (url: string) => { try { return new URL(url).origin === options.origin(); } catch { return false; } };
+ const isWindowLive = (window: BrowserWindow | null | undefined): window is BrowserWindow =>
+  Boolean(window && !window.isDestroyed()
+   && window.webContents.isDestroyed?.() !== true
+   && window.webContents.isCrashed?.() !== true
+   && window.webContents.mainFrame != null);
+ const safeSend = (window: BrowserWindow | null | undefined, channel: string, ...args: unknown[]): boolean => {
+  if (!isWindowLive(window)) return false;
+  try { window.webContents.send(channel, ...args); return true; } catch { return false; }
+ };
  const closePrepared = new Set<number>();
  const manager = new ConversationWindows({scope: options.scope,
   persistence: account => {
@@ -23,7 +32,7 @@ export function installConversationWindowIpc(options: {
    if (!root) throw new Error('Conversation draft Profile is unavailable');
    return new ConversationDraftStorage(root, account);
   },
-  notify: event => { const main = options.main(); if (main && !main.isDestroyed()) main.webContents.send(prefix + 'event', event); },
+  notify: event => { safeSend(options.main(), prefix + 'event', event); },
   create: target => {
    const main = options.main(); if (!main || main.isDestroyed() || !sameOrigin(main.webContents.getURL())) throw new Error('Arkme 尚未就绪');
    const url = new URL(main.webContents.getURL()); url.search = '?arkmeConversation=1'; url.hash = '';
@@ -60,7 +69,7 @@ export function installConversationWindowIpc(options: {
    window.webContents.on('render-process-gone', () => window.destroy());
    return { id: window.webContents.id, show: () => window.show(), focus: () => window.focus(), restore: () => window.restore(),
     isMinimized: () => window.isMinimized(), close: () => window.close(), destroy: () => window.destroy(), load: () => window.loadURL(url.href),
-    send: (event, value) => { if (!window.isDestroyed()) window.webContents.send(prefix + event, value); },
+    send: (event, value) => { safeSend(window, prefix + event, value); },
     on: (event, listener) => { window.on(event, listener); }};
   }});
  const sender = (event: Electron.IpcMainInvokeEvent): number | undefined => {
@@ -129,13 +138,28 @@ export function installConversationWindowIpc(options: {
  });
  let closing: Promise<void> | undefined;
  const prepareToClose = (): Promise<void> => closing ??= (async () => {
-  const windows = BrowserWindow.getAllWindows().filter(window => !window.isDestroyed()
+  const windows = BrowserWindow.getAllWindows().filter(window => isWindowLive(window)
    && flushReady.has(window.webContents.id) && sameOrigin(window.webContents.getURL())
    && (window === options.main() || manager.isActive(window.webContents.id)));
   const requestId = randomUUID();
   await new Promise<void>((resolve, reject) => {
    const waiting = new Set(windows.map(window => window.webContents.id));
-   const finish = (error?: Error) => { clearTimeout(timer); ipcMain.removeListener(prefix + 'flushed', acknowledged); error ? reject(error) : resolve(); };
+   const detachGoneListeners: Array<() => void> = [];
+   let settled = false;
+   const finish = (error?: Error) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    ipcMain.removeListener(prefix + 'flushed', acknowledged);
+    for (const detach of detachGoneListeners) detach();
+    detachGoneListeners.length = 0;
+    error ? reject(error) : resolve();
+   };
+   const retire = (id: number) => {
+    flushReady.delete(id);
+    waiting.delete(id);
+    if (waiting.size === 0) finish();
+   };
    const acknowledged = (event: Electron.IpcMainEvent, id: unknown, ok: unknown) => {
     if (id !== requestId || !waiting.has(event.sender.id) || !event.senderFrame || event.senderFrame !== event.sender.mainFrame || !sameOrigin(event.senderFrame.url)) return;
     if (ok !== true) { finish(new Error('草稿保存失败，请保留窗口并重试')); return; }
@@ -143,8 +167,29 @@ export function installConversationWindowIpc(options: {
    };
    const timer = setTimeout(() => finish(new Error('草稿尚未保存，请稍后重试退出')), 5000);
    ipcMain.on(prefix + 'flushed', acknowledged);
-   if (waiting.size === 0) finish();
-   for (const window of windows) window.webContents.send(prefix + 'flush', requestId);
+   for (const window of windows) {
+    const contents = window.webContents;
+    const id = contents.id;
+    const onGone = () => { retire(id); };
+    const onNav = (_event: unknown, _url: unknown, inPlace: unknown, mainFrame: unknown) => {
+     if (mainFrame && !inPlace) retire(id);
+    };
+    contents.on('render-process-gone', onGone);
+    contents.on('destroyed', onGone);
+    contents.on('did-start-navigation', onNav);
+    detachGoneListeners.push(() => {
+     try {
+      contents.removeListener('render-process-gone', onGone);
+      contents.removeListener('destroyed', onGone);
+      contents.removeListener('did-start-navigation', onNav);
+     } catch {}
+    });
+   }
+   if (waiting.size === 0) { finish(); return; }
+   for (const window of windows) {
+    if (settled) break;
+    if (!safeSend(window, prefix + 'flush', requestId)) retire(window.webContents.id);
+   }
   });
   await manager.flush();
  })().catch(error => { throw new ConversationDraftSaveError(error); }).finally(() => { closing = undefined; });

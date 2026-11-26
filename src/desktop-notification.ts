@@ -74,15 +74,16 @@ export interface DesktopNotificationRequest {
   eventAtMillis: number;
 }
 
-export interface DesktopNotificationActivation {
+export interface DesktopChatNotificationActivation {
   kind: "chat-source";
   sourceRef: string;
   sourceKey?: string;
 }
 
-export interface DesktopNotificationActivationV2 extends DesktopNotificationActivation {
-  activationId: string;
-}
+export type DesktopNotificationActivation = DesktopChatNotificationActivation
+  | { kind: "workbuddy-grant"; accountScope: string; grantId: string };
+
+export type DesktopNotificationActivationV2 = DesktopNotificationActivation & { activationId: string };
 
 export interface DesktopNotificationConsumerV2 {
   consumerId: string;
@@ -106,7 +107,7 @@ interface PendingDesktopNotificationActivationV2 {
 
 export interface DesktopNotificationSubmission {
   idempotencyKey: string;
-  kind: "chat.message";
+  kind: "chat.message" | "workbuddy.connected";
   occurredAtMillis: number;
   expiresAtMillis: number;
   presentation: {
@@ -203,8 +204,12 @@ export class DesktopNotificationCoordinator {
   }
 
   show(senderUrl: string, candidate: unknown): { shown: boolean } {
+    if (!this.isCurrentHarnessPage(senderUrl)) return { shown: false };
+    if (objectRecord(candidate)?.kind === "workbuddy.connected") {
+      return { shown: this.submit(candidate).accepted };
+    }
     const request = notificationRequest(candidate);
-    if (!this.isCurrentHarnessPage(senderUrl) || request === undefined) return { shown: false };
+    if (request === undefined) return { shown: false };
     const result = this.submit({
       idempotencyKey: request.eventUid,
       kind: "chat.message",
@@ -348,7 +353,7 @@ export class DesktopNotificationCoordinator {
       eventUid: result.activationId,
       consumerGeneration: consumer.generation,
       outcome: result.outcome,
-      hasSourceKey: completed?.delivery.sourceKey !== undefined
+      hasSourceKey: completed?.delivery.kind === "chat-source" && completed.delivery.sourceKey !== undefined
     });
     return true;
   }
@@ -434,9 +439,10 @@ export class DesktopNotificationCoordinator {
       && this.harnessReady
       && this.pendingActivations.length > 0
     ) {
-      const pending = this.pendingActivations[0];
+      const index = this.pendingActivations.findIndex(item => item.delivery.kind === "chat-source");
+      const pending = this.pendingActivations[index];
       if (pending === undefined || !this.deliverV1(pending.delivery)) return;
-      this.pendingActivations.shift();
+      this.pendingActivations.splice(index, 1);
     }
   }
 
@@ -459,7 +465,7 @@ export class DesktopNotificationCoordinator {
           ? {}
           : { consumerGeneration: this.activationConsumerV2.generation }),
         outcome: "superseded",
-        hasSourceKey: pending.delivery.sourceKey !== undefined
+        hasSourceKey: pending.delivery.kind === "chat-source" && pending.delivery.sourceKey !== undefined
       });
     }
   }
@@ -469,6 +475,7 @@ export class DesktopNotificationCoordinator {
   }
 
   private deliverV1(activation: DesktopNotificationActivation): boolean {
+    if (activation.kind !== "chat-source") return false;
     const window = this.options.getWindow();
     if (window === null || window.isDestroyed()) return false;
     window.send(DESKTOP_NOTIFICATION_ACTIVATED_CHANNEL, activation.sourceRef);
@@ -492,7 +499,7 @@ export class DesktopNotificationCoordinator {
       this.options.diagnostic?.("activation_v2_sent", {
         eventUid: activation.activationId,
         consumerGeneration: consumer.generation,
-        hasSourceKey: activation.sourceKey !== undefined
+        hasSourceKey: activation.kind === "chat-source" && activation.sourceKey !== undefined
       });
       return true;
     } catch {
@@ -544,8 +551,6 @@ export function parseDesktopNotificationSubmission(candidate: unknown): DesktopN
   const value = candidate as Record<string, unknown>;
   const presentation = objectRecord(value.presentation);
   const activation = objectRecord(value.activation);
-  const activationHasSourceKey = activation !== undefined
-    && Object.prototype.hasOwnProperty.call(activation, "sourceKey");
   if (
     !hasExactKeys(value, [
       "idempotencyKey",
@@ -556,7 +561,7 @@ export function parseDesktopNotificationSubmission(candidate: unknown): DesktopN
       "activation"
     ])
     || !boundedNonBlankString(value.idempotencyKey, 128)
-    || value.kind !== "chat.message"
+    || (value.kind !== "chat.message" && value.kind !== "workbuddy.connected")
     || !positiveSafeInteger(value.occurredAtMillis)
     || !positiveSafeInteger(value.expiresAtMillis)
     || value.expiresAtMillis < value.occurredAtMillis
@@ -567,27 +572,40 @@ export function parseDesktopNotificationSubmission(candidate: unknown): DesktopN
     || sanitizeNativeNotificationText(presentation.title, 256, true).length === 0
     || sanitizeNativeNotificationText(presentation.body, 1_024, false).length === 0
     || activation === undefined
-    || (!hasExactKeys(activation, ["kind", "sourceRef"])
-      && !hasExactKeys(activation, ["kind", "sourceRef", "sourceKey"]))
-    || activation.kind !== "chat-source"
-    || !boundedString(activation.sourceRef, 4_096)
-    || (activationHasSourceKey && !boundedNonBlankString(activation.sourceKey, 512))
   ) return undefined;
+  const target = value.kind === "workbuddy.connected"
+    ? parseWorkBuddyGrantActivation(activation)
+    : parseChatNotificationActivation(activation);
+  if (target === undefined || (target.kind === "workbuddy-grant"
+    && (value.idempotencyKey !== `workbuddy:${target.grantId}`
+      || value.expiresAtMillis - value.occurredAtMillis > 60_000))) return undefined;
   return {
     idempotencyKey: value.idempotencyKey,
-    kind: "chat.message",
+    kind: value.kind,
     occurredAtMillis: value.occurredAtMillis,
     expiresAtMillis: value.expiresAtMillis,
     presentation: {
       title: presentation.title,
       body: presentation.body
     },
-    activation: {
-      kind: "chat-source",
-      sourceRef: activation.sourceRef,
-      ...(activationHasSourceKey ? { sourceKey: activation.sourceKey as string } : {})
-    }
+    activation: target
   };
+}
+
+function parseWorkBuddyGrantActivation(value: Record<string, unknown>): DesktopNotificationActivation | undefined {
+  if (!hasExactKeys(value, ["kind", "accountScope", "grantId"]) || value.kind !== "workbuddy-grant"
+    || typeof value.accountScope !== "string" || !/^(prod|test):[1-9][0-9]{0,19}$/.test(value.accountScope)
+    || typeof value.grantId !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(value.grantId)) return undefined;
+  return { kind: "workbuddy-grant", accountScope: value.accountScope, grantId: value.grantId };
+}
+
+function parseChatNotificationActivation(value: Record<string, unknown>): DesktopChatNotificationActivation | undefined {
+  const hasSourceKey = Object.prototype.hasOwnProperty.call(value, "sourceKey");
+  if (!hasExactKeys(value, hasSourceKey ? ["kind", "sourceRef", "sourceKey"] : ["kind", "sourceRef"])
+    || value.kind !== "chat-source" || !boundedString(value.sourceRef, 4_096)
+    || (hasSourceKey && !boundedNonBlankString(value.sourceKey, 512))) return undefined;
+  return { kind: "chat-source", sourceRef: value.sourceRef,
+    ...(hasSourceKey ? { sourceKey: value.sourceKey as string } : {}) };
 }
 
 export function sanitizeNativeNotificationText(

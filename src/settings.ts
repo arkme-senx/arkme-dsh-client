@@ -1,4 +1,5 @@
-import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { RuntimeEnvironment } from "./runtime/service-config.js";
 
@@ -67,4 +68,46 @@ function isPersistedSettings(value: unknown): value is PersistedSettings {
   if (typeof value !== "object" || value === null) return false;
   const candidate = value as Record<string, unknown>;
   return typeof candidate.lastWorkspace === "string" && path.isAbsolute(candidate.lastWorkspace);
+}
+
+export interface DesktopPreferences {
+  readonly dshLazyStartup: boolean;
+}
+
+const DEFAULT_DESKTOP_PREFERENCES: DesktopPreferences = Object.freeze({
+  dshLazyStartup: false
+});
+
+export function resolveDesktopPreferencesPath(userDataPath: string): string {
+  return path.join(path.resolve(userDataPath), "desktop-preferences.json");
+}
+
+export async function loadDesktopPreferences(preferencesPath: string): Promise<DesktopPreferences> {
+  try {
+    const raw = await readFile(preferencesPath, "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null) return DEFAULT_DESKTOP_PREFERENCES;
+    const candidate = parsed as Record<string, unknown>;
+    return {
+      dshLazyStartup: candidate.dshLazyStartup === true
+    };
+  } catch {
+    return DEFAULT_DESKTOP_PREFERENCES;
+  }
+}
+
+export async function saveDesktopPreferences(
+  preferencesPath: string,
+  preferences: DesktopPreferences
+): Promise<void> {
+  await mkdir(path.dirname(preferencesPath), { recursive: true });
+  const temporaryPath = `${preferencesPath}.${process.pid}.${randomUUID()}.tmp`;
+  const contents = `${JSON.stringify({ dshLazyStartup: preferences.dshLazyStartup === true }, null, 2)}\n`;
+  try {
+    await writeFile(temporaryPath, contents, { encoding: "utf8", mode: 0o600 });
+    await rename(temporaryPath, preferencesPath);
+  } catch (error) {
+    await rm(temporaryPath, { force: true }).catch(() => undefined);
+    throw error;
+  }
 }

@@ -62,6 +62,11 @@ export class DshAccountScopeStore {
 
   async configured(): Promise<boolean> { return await exists(this.registryPath); }
 
+  async hasPendingLegacyMigration(): Promise<boolean> {
+    const registry = await this.readRegistry();
+    return registry?.pendingLegacy !== undefined;
+  }
+
   async legacyLaunch(): Promise<DshAccountScopeLaunch> {
     const launch = this.paths(LEGACY_CONTAINER_REF, { kind: "legacy" });
     await Promise.all([
@@ -106,10 +111,11 @@ export class DshAccountScopeStore {
   }
 
   async accountContainers(): Promise<DshAccountScopeChoice[]> {
-    const current = await this.launch();
-    if (current.owner.kind !== "account") return [];
+    const registry = await this.readRegistry();
+    if (registry === undefined || registry.pendingLegacy !== undefined) return [];
+    const current = registry.containers[registry.activeContainerRef];
+    if (current?.owner.kind !== "account") return [];
     const accountRef = current.owner.accountRef;
-    const registry = await this.requireRegistry();
     return Object.entries(registry.containers)
       .flatMap(([containerRef, container]) => container.owner.kind === "account"
         && container.owner.accountRef === accountRef
