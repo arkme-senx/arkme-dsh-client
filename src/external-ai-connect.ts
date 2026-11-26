@@ -744,6 +744,7 @@ export class DesktopExternalAiBridge {
   private readonly codexLifetimeMs: number;
   private readonly codexCompletionTimeoutMs: number;
   private activeCodexSession: ActiveCodexSession | null = null;
+  private codexAttemptSeq = 0;
 
   constructor(deps: ExternalAiRuntimeDeps) {
     this.environment = deps.environment;
@@ -829,6 +830,7 @@ export class DesktopExternalAiBridge {
     const binary = this.resolveBinary("codex");
     if (binary === null) return { status: "not-installed" };
 
+    const attemptSeq = ++this.codexAttemptSeq;
     this.stopActiveCodexChild();
     const mcpUrl = externalAiMcpUrl(this.environment, this.openApiBaseUrl);
 
@@ -852,14 +854,20 @@ export class DesktopExternalAiBridge {
           return { status: "failed", code: "cli-failed" };
         }
       }
-      const inAppOutcome = await this.connectCodexNativeConsent(binary, guard);
+      const inAppOutcome = await this.connectCodexNativeConsent(binary, guard, attemptSeq);
+      if (this.codexAttemptSeq !== attemptSeq) {
+        return { status: "unavailable" };
+      }
       if (inAppOutcome !== "unsupported-no-browser") {
         return inAppOutcome;
       }
       if (!evaluateTrust(guard)) return { status: "unavailable" };
     }
 
-    return await this.connectCodexExternalBrowser(binary, mcpUrl, guard);
+    if (this.codexAttemptSeq !== attemptSeq || !evaluateTrust(guard)) {
+      return { status: "unavailable" };
+    }
+    return await this.connectCodexExternalBrowser(binary, mcpUrl, guard, attemptSeq);
   }
 
   async waitCodexCompletion(
@@ -912,12 +920,16 @@ export class DesktopExternalAiBridge {
   cancelCodexConnect(trusted: ExternalAiTrustCheck, rawId?: unknown): boolean {
     if (!evaluateTrust(trusted)) return false;
     const session = this.activeCodexSession;
-    if (!session) return true;
+    if (!session) {
+      if (rawId === undefined) this.codexAttemptSeq += 1;
+      return true;
+    }
     if (rawId !== undefined) {
       if (typeof rawId !== "string" || (session.requestId !== rawId && session.sessionId !== rawId)) {
         return false;
       }
     }
+    this.codexAttemptSeq += 1;
     this.stopActiveCodexChild();
     return true;
   }
@@ -949,8 +961,12 @@ export class DesktopExternalAiBridge {
 
   private async connectCodexNativeConsent(
     binary: string,
-    guard: ExternalAiLiveTrustGuard
+    guard: ExternalAiLiveTrustGuard,
+    attemptSeq: number
   ): Promise<ExternalAiConnectOutcome | "unsupported-no-browser"> {
+    if (this.codexAttemptSeq !== attemptSeq || !evaluateTrust(guard)) {
+      return { status: "unavailable" };
+    }
     let child: ChildProcess;
     try {
       child = this.spawnCommand(binary, ["mcp", "login", "--no-browser", "jotmo"], this.childEnv());
@@ -1040,8 +1056,8 @@ export class DesktopExternalAiBridge {
             this.codexAuthUrlTimeoutMs,
             session.abortController.signal
           );
-          if (this.activeCodexSession !== session || session.exited) {
-            finish(evaluateTrust(guard) ? { status: "failed", code: "cli-failed" } : { status: "unavailable" });
+          if (this.codexAttemptSeq !== attemptSeq || this.activeCodexSession !== session || session.exited) {
+            finish(this.codexAttemptSeq === attemptSeq && evaluateTrust(guard) ? { status: "failed", code: "cli-failed" } : { status: "unavailable" });
             return;
           }
           if (!evaluateTrust(guard)) {
@@ -1132,6 +1148,10 @@ export class DesktopExternalAiBridge {
         }
         markExited(code);
         if (!settled) {
+          if (this.codexAttemptSeq !== attemptSeq) {
+            finish({ status: "unavailable" });
+            return;
+          }
           if (code !== 0 && /unexpected argument ['"`]?--no-browser/i.test(output)) {
             finish("unsupported-no-browser");
             return;
@@ -1145,8 +1165,12 @@ export class DesktopExternalAiBridge {
   private async connectCodexExternalBrowser(
     binary: string,
     mcpUrl: string,
-    guard: ExternalAiLiveTrustGuard
+    guard: ExternalAiLiveTrustGuard,
+    attemptSeq: number
   ): Promise<ExternalAiConnectOutcome> {
+    if (this.codexAttemptSeq !== attemptSeq || !evaluateTrust(guard)) {
+      return { status: "unavailable" };
+    }
     let child: ChildProcess;
     try {
       child = this.spawnCommand(binary, ["mcp", "add", "jotmo", "--url", mcpUrl], this.childEnv());
@@ -1217,6 +1241,10 @@ export class DesktopExternalAiBridge {
           session.stopWatchingTrust = null;
           this.activeCodexSession = null;
         }
+        if (this.codexAttemptSeq !== attemptSeq) {
+          finish({ status: "unavailable" });
+          return;
+        }
         if (code === 0) {
           if (evaluateTrust(guard)) {
             this.onAppFocusRequested?.();
@@ -1240,6 +1268,7 @@ export class DesktopExternalAiBridge {
   }
 
   dispose(): void {
+    this.codexAttemptSeq += 1;
     this.stopActiveCodexChild();
   }
 

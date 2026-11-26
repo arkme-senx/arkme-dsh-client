@@ -333,5 +333,31 @@ describe("DesktopExternalAiBridge", () => {
     expect(fallbackOutcome).toMatchObject({ status: "launched", sessionId: expect.any(String) });
     expect(bridge.cancelCodexConnect(true, fallbackOutcome.status === "launched" ? fallbackOutcome.sessionId : undefined)).toBe(true);
     expect(fallbackChild.killed).toBe(true);
+
+    // R3-F04: Delayed exit of a superseded --no-browser attempt MUST NOT spawn fallback or overwrite newer activeCodexSession
+    const callsBeforeInterleave = spawnDetachedCommand.mock.calls.length;
+    const staleChild = new FakeChildProcess();
+    const newerChild = new FakeChildProcess();
+    const unexpectedFallbackChild = new FakeChildProcess();
+    spawnDetachedCommand
+      .mockReturnValueOnce(staleChild as unknown as ChildProcess)
+      .mockReturnValueOnce(newerChild as unknown as ChildProcess)
+      .mockReturnValueOnce(unexpectedFallbackChild as unknown as ChildProcess);
+
+    const staleAttemptPromise = bridge.connectCodex(true);
+    // Start a newer attempt BEFORE staleChild finishes exiting
+    const newerAttemptPromise = bridge.connectCodex(true);
+    // Stale child emits --no-browser unsupported error and exits late
+    staleChild.stderr.emit("data", "error: unexpected argument '--no-browser' found");
+    staleChild.emit("exit", 2);
+    await expect(staleAttemptPromise).resolves.toEqual({ status: "unavailable" });
+    // Newer child completes handshake and remains the sole active session
+    newerChild.stdout.emit("data", `${fullAuthUrl}\n`);
+    await expect(newerAttemptPromise).resolves.toMatchObject({ status: "awaiting-approval", requestId });
+    expect(bridge.cancelCodexConnect(true, requestId)).toBe(true);
+    expect(newerChild.killed).toBe(true);
+    expect(unexpectedFallbackChild.killed).toBe(false);
+    // Only staleChild + newerChild were spawned (no 3rd fallback spawn!)
+    expect(spawnDetachedCommand).toHaveBeenCalledTimes(callsBeforeInterleave + 2);
   });
 });
