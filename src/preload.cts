@@ -505,6 +505,7 @@ contextBridge.exposeInMainWorld("arkmeExternalAi", Object.freeze({
     codexCli: boolean;
     claudeCodeCli: boolean;
     antigravityApp: boolean;
+    codexMcpUrl: string;
   }>,
   connectCodex: () => ipcRenderer.invoke("arkme-external-ai:connect-codex") as Promise<
     | { status: "awaiting-approval"; requestId: string; callbackPrefix: string }

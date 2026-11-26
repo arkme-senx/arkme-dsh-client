@@ -2520,7 +2520,10 @@ async function initializeHarnessRuntime(
       } else {
         harnessAuthSession = authenticated;
         authenticated.signal.addEventListener("abort", () => {
-          if (harnessAuthSession === authenticated) harnessAuthSession = null;
+          if (harnessAuthSession === authenticated) {
+            harnessAuthSession = null;
+            externalAiBridge.dispose();
+          }
         }, { once: true });
       }
     },
@@ -3012,22 +3015,53 @@ const externalAiBridge = new DesktopExternalAiBridge({
   onAppFocusRequested: bringArkmeToFront
 });
 const isTrustedExternalAiSender = (event: Electron.IpcMainInvokeEvent): boolean => (
-  isCurrentAppUpdateSender(event) && accountScopeReady && activeAccountScope?.owner.kind === "account"
-    && desktopDeviceLock?.protected !== true
+  isCurrentAppUpdateSender(event)
+  && accountScopeReady
+  && activeAccountScope?.owner.kind === "account"
+  && harnessAuthSession !== null
+  && !harnessAuthSession.signal.aborted
+  && !event.sender.isDestroyed()
+  && event.senderFrame !== null
+  && event.senderFrame === event.sender.mainFrame
+  && desktopDeviceLock?.protected !== true
 );
-const makeExternalAiTrustGuard = (event: Electron.IpcMainInvokeEvent): (() => boolean) => {
-  if (!isTrustedExternalAiSender(event)) return () => false;
-  const expectedDshHome = activeAccountScope?.dshHome;
-  const expectedAccountRef = activeAccountScope?.owner.kind === "account" ? activeAccountScope.owner.accountRef : undefined;
+const makeExternalAiTrustGuard = (event: Electron.IpcMainInvokeEvent) => {
+  if (!isTrustedExternalAiSender(event)) return { isValid: () => false };
+  const expectedScope = activeAccountScope;
   const expectedOrigin = activeHarnessOrigin;
-  return () => (
-    accountScopeReady
-    && desktopDeviceLock?.protected !== true
-    && activeHarnessOrigin === expectedOrigin
-    && activeAccountScope?.dshHome === expectedDshHome
-    && activeAccountScope?.owner.kind === "account"
-    && activeAccountScope.owner.accountRef === expectedAccountRef
-  );
+  const expectedAuthSession = harnessAuthSession;
+  const expectedFrame = event.senderFrame;
+  const sender = event.sender;
+  return {
+    isValid: () => (
+      accountScopeReady
+      && desktopDeviceLock?.protected !== true
+      && activeHarnessOrigin === expectedOrigin
+      && activeAccountScope === expectedScope
+      && expectedScope?.owner.kind === "account"
+      && expectedAuthSession !== null
+      && harnessAuthSession === expectedAuthSession
+      && !expectedAuthSession.signal.aborted
+      && !sender.isDestroyed()
+      && sender.mainFrame === expectedFrame
+      && isCurrentAppUpdateSender(event)
+    ),
+    ...(expectedAuthSession ? { signal: expectedAuthSession.signal } : {}),
+    watchInvalidation: (onInvalidated: () => void) => {
+      const navigation = (_navEvent: Electron.Event, _url: string, inPlace: boolean, mainFrame: boolean) => {
+        if (mainFrame && !inPlace) onInvalidated();
+      };
+      const destroyed = () => onInvalidated();
+      sender.on("did-start-navigation", navigation);
+      sender.once("destroyed", destroyed);
+      return () => {
+        if (!sender.isDestroyed()) {
+          sender.removeListener("did-start-navigation", navigation);
+          sender.removeListener("destroyed", destroyed);
+        }
+      };
+    }
+  };
 };
 ipcMain.handle("arkme-workbuddy:open-connector", event => openWorkBuddyConnector(
   isTrustedExternalAiSender(event),

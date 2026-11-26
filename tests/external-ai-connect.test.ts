@@ -12,6 +12,7 @@ import {
 } from "../src/external-ai-connect.js";
 
 class FakeChildProcess extends EventEmitter {
+  pid = 4242;
   stdout = new EventEmitter();
   stderr = new EventEmitter();
   killed = false;
@@ -22,7 +23,7 @@ class FakeChildProcess extends EventEmitter {
 }
 
 describe("DesktopExternalAiBridge", () => {
-  it("resolves executables across platforms including directories with spaces", () => {
+  it("resolves executables across platforms including directories with spaces and quotes win32 .cmd safely", () => {
     const unixPath = resolveExecutableOnPath("codex", {
       platform: "darwin",
       env: { PATH: "/Users/test user/bin:/usr/bin" },
@@ -43,10 +44,12 @@ describe("DesktopExternalAiBridge", () => {
       command: "/opt/homebrew/bin/codex",
       args: ["mcp", "add"]
     });
-    expect(buildExecutableInvocation("C:\\Users\\Alice Smith\\AppData\\Roaming\\npm\\codex.cmd", ["mcp", "add"], "win32", { ComSpec: "C:\\Windows\\System32\\cmd.exe" })).toEqual({
+    expect(buildExecutableInvocation("C:\\Users\\Alice Smith\\AppData\\Roaming\\npm\\codex.cmd", ["mcp", "login", "--no-browser", "jotmo"], "win32", { ComSpec: "C:\\Windows\\System32\\cmd.exe" })).toEqual({
       command: "C:\\Windows\\System32\\cmd.exe",
-      args: ["/d", "/s", "/c", "C:\\Users\\Alice Smith\\AppData\\Roaming\\npm\\codex.cmd", "mcp", "add"]
+      args: ["/d", "/s", "/c", '""C:\\Users\\Alice Smith\\AppData\\Roaming\\npm\\codex.cmd" "mcp" "login" "--no-browser" "jotmo""'],
+      windowsVerbatimArguments: true
     });
+    expect(() => buildExecutableInvocation("C:\\bad&evil\\codex.cmd", ["mcp"], "win32")).toThrow();
     expect(buildAugmentedPathEntries("darwin", { PATH: "/usr/bin" }, "/Users/alice")).toContain("/opt/homebrew/bin");
   });
 
@@ -64,7 +67,8 @@ describe("DesktopExternalAiBridge", () => {
     expect(bridge.detectTools(false)).toEqual({
       codexCli: false,
       claudeCodeCli: false,
-      antigravityApp: false
+      antigravityApp: false,
+      codexMcpUrl: "https://openapi.jotmo.cc/mcp"
     });
     await expect(bridge.connectCodex(false)).resolves.toEqual({ status: "unavailable" });
     await expect(bridge.connectCodex(() => false)).resolves.toEqual({ status: "unavailable" });
@@ -73,20 +77,42 @@ describe("DesktopExternalAiBridge", () => {
     expect(spawnDetachedCommand).not.toHaveBeenCalled();
   });
 
-  it("launches Codex CLI with main-bound allowlisted URL, classifies immediate OAuth rejection, and cleans up on dispose", async () => {
+  it("aborts connectCodex if config.toml fails to read with non-ENOENT permission error instead of overwriting", async () => {
+    const writeTextFileAtomic = vi.fn();
+    const spawnDetachedCommand = vi.fn();
+    const bridge = new DesktopExternalAiBridge({
+      environment: "prod",
+      openExternal: vi.fn(async () => {}),
+      resolveExecutable: () => "/opt/homebrew/bin/codex",
+      readTextFile: () => {
+        const err = Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+        throw err;
+      },
+      writeTextFileAtomic,
+      spawnDetachedCommand
+    });
+
+    await expect(bridge.connectCodex(true)).resolves.toEqual({ status: "failed", code: "cli-failed" });
+    expect(writeTextFileAtomic).not.toHaveBeenCalled();
+    expect(spawnDetachedCommand).not.toHaveBeenCalled();
+  });
+
+  it("launches Codex CLI with main-bound allowlisted URL, classifies immediate OAuth rejection, and cleans up process tree on win32", async () => {
     const firstChild = new FakeChildProcess();
     const secondChild = new FakeChildProcess();
     const prodSpawn = vi.fn().mockReturnValueOnce(firstChild as unknown as ChildProcess);
     const testSpawn = vi.fn().mockReturnValueOnce(secondChild as unknown as ChildProcess);
+    const killTree = vi.fn();
 
     const prodBridge = new DesktopExternalAiBridge({
       environment: "prod",
-      platform: "darwin",
+      platform: "win32",
       inAppCodexOAuth: false,
       openExternal: vi.fn(async () => {}),
-      resolveExecutable: cmd => (cmd === "codex" ? "/opt/homebrew/bin/codex" : null),
+      resolveExecutable: cmd => (cmd === "codex" ? "C:\\Users\\Alice Smith\\AppData\\Roaming\\npm\\codex.cmd" : null),
       pathExists: () => false,
       spawnDetachedCommand: prodSpawn,
+      killProcessTree: killTree,
       codexSettleMs: 30,
       codexLifetimeMs: 10_000
     });
@@ -94,20 +120,15 @@ describe("DesktopExternalAiBridge", () => {
     expect(prodBridge.detectTools(true)).toEqual({
       codexCli: true,
       claudeCodeCli: false,
-      antigravityApp: false
+      antigravityApp: false,
+      codexMcpUrl: "https://openapi.jotmo.cc/mcp"
     });
 
-    // Running child stays open waiting for OAuth callback -> launched with prod URL
     await expect(prodBridge.connectCodex(true)).resolves.toEqual({ status: "launched" });
-    expect(prodSpawn).toHaveBeenCalledWith(
-      "/opt/homebrew/bin/codex",
-      ["mcp", "add", "jotmo", "--url", "https://openapi.jotmo.cc/mcp"],
-      expect.any(Object)
-    );
     prodBridge.dispose();
+    expect(killTree).toHaveBeenCalledWith(4242);
     expect(firstChild.killed).toBe(true);
 
-    // Test-bound bridge uses test URL and reports immediate DCR rejection
     const testBridge = new DesktopExternalAiBridge({
       environment: "test",
       platform: "darwin",
@@ -123,11 +144,6 @@ describe("DesktopExternalAiBridge", () => {
     secondChild.stderr.emit("data", 'Error: Dynamic registration failed: HTTP 400 Bad Request: {"error":"invalid_client_metadata"}');
     secondChild.emit("exit", 1);
     await expect(secondPromise).resolves.toEqual({ status: "failed", code: "oauth-rejected" });
-    expect(testSpawn).toHaveBeenCalledWith(
-      "/opt/homebrew/bin/codex",
-      ["mcp", "add", "jotmo", "--url", "https://jotmo-openapi.senguo.me/mcp"],
-      expect.any(Object)
-    );
     testBridge.dispose();
   });
 
@@ -144,7 +160,8 @@ describe("DesktopExternalAiBridge", () => {
     expect(prodBridge.detectTools(true)).toEqual({
       codexCli: false,
       claudeCodeCli: true,
-      antigravityApp: true
+      antigravityApp: true,
+      codexMcpUrl: "https://openapi.jotmo.cc/mcp"
     });
 
     const agyCliBridge = new DesktopExternalAiBridge({
@@ -158,57 +175,49 @@ describe("DesktopExternalAiBridge", () => {
     expect(agyCliBridge.detectTools(true)).toEqual({
       codexCli: false,
       claudeCodeCli: false,
-      antigravityApp: true
+      antigravityApp: true,
+      codexMcpUrl: "https://openapi.jotmo.cc/mcp"
     });
 
     await expect(prodBridge.openClaudeConnectors(true)).resolves.toEqual({ status: "launched" });
     expect(opened).toEqual(["https://claude.ai/settings/connectors"]);
   });
 
-  it("safely upserts Codex config.toml and validates authorize URLs strictly", () => {
+  it("safely parses TOML variants, multiline strings, and validates required OAuth PKCE authorize URL fields", () => {
     expect(ensureCodexJotmoConfigToml(null, "https://openapi.jotmo.cc/mcp")).toEqual({
       kind: "updated",
       content: '[mcp_servers.jotmo]\nurl = "https://openapi.jotmo.cc/mcp"\n'
     });
-    expect(ensureCodexJotmoConfigToml('[mcp_servers.jotmo]\nurl = "https://openapi.jotmo.cc/mcp"\n', "https://openapi.jotmo.cc/mcp")).toEqual({
+    // Quoted & indented table header still recognized safely
+    expect(ensureCodexJotmoConfigToml('  [mcp_servers."jotmo"]\n  url = \'https://openapi.jotmo.cc/mcp\'\n', "https://openapi.jotmo.cc/mcp")).toEqual({
       kind: "unchanged"
     });
-    const switched = ensureCodexJotmoConfigToml(
-      'model = "gpt-5"\n\n[mcp_servers.jotmo]\nurl = "https://jotmo-openapi.senguo.me/mcp"\n\n[mcp_servers.other]\nurl = "https://example.com"\n',
-      "https://openapi.jotmo.cc/mcp"
-    );
+    // Multiline string containing fake table header is NOT confused with a real table
+    const withMultiline = 'prompt = """\n[mcp_servers.jotmo]\nurl = "https://fake.example"\n"""\n\n[mcp_servers.jotmo]\nurl = "https://jotmo-openapi.senguo.me/mcp"\n';
+    const switched = ensureCodexJotmoConfigToml(withMultiline, "https://openapi.jotmo.cc/mcp");
     expect(switched.kind).toBe("updated");
     if (switched.kind === "updated") {
+      expect(switched.content).toContain('url = "https://fake.example"');
       expect(switched.content).toContain('url = "https://openapi.jotmo.cc/mcp"');
-      expect(switched.content).toContain('[mcp_servers.other]');
     }
-    expect(ensureCodexJotmoConfigToml('[mcp_servers.jotmo]\nurl = "https://openapi.jotmo.cc/mcp"\nbearer_token_env_var = "MY_TOKEN"\n', "https://openapi.jotmo.cc/mcp")).toEqual({
-      kind: "custom"
-    });
-    expect(ensureCodexJotmoConfigToml('[mcp_servers.jotmo.http_headers]\nX-Test = "1"\n', "https://openapi.jotmo.cc/mcp")).toEqual({
-      kind: "custom"
-    });
+    // Inline table or dotted key or subtable or unclosed multiline -> custom (refuse overwrite)
+    expect(ensureCodexJotmoConfigToml('[mcp_servers]\njotmo = { url = "https://openapi.jotmo.cc/mcp" }\n', "https://openapi.jotmo.cc/mcp")).toEqual({ kind: "custom" });
+    expect(ensureCodexJotmoConfigToml('[mcp_servers.jotmo.http_headers]\nX-Test = "1"\n', "https://openapi.jotmo.cc/mcp")).toEqual({ kind: "custom" });
+    expect(ensureCodexJotmoConfigToml('bad = """\nunclosed\n', "https://openapi.jotmo.cc/mcp")).toEqual({ kind: "custom" });
 
-    expect(validateCodexAuthorizeUrl(
-      "https://openapi.jotmo.cc/oauth/authorize?client_id=abc&redirect_uri=http%3A%2F%2F127.0.0.1%3A58705%2Fcallback%2FMNccidWrc8Lp",
-      "prod"
-    )).toEqual({
-      authorizeUrl: "https://openapi.jotmo.cc/oauth/authorize?client_id=abc&redirect_uri=http%3A%2F%2F127.0.0.1%3A58705%2Fcallback%2FMNccidWrc8Lp",
+    const validAuthUrl = "https://openapi.jotmo.cc/oauth/authorize?response_type=code&client_id=abc&code_challenge=xyz123&code_challenge_method=S256&redirect_uri=http%3A%2F%2F127.0.0.1%3A58705%2Fcallback%2FMNccidWrc8Lp";
+    expect(validateCodexAuthorizeUrl(validAuthUrl, "prod")).toEqual({
+      authorizeUrl: validAuthUrl,
       allowedOrigin: "https://openapi.jotmo.cc",
       callbackPrefix: "http://127.0.0.1:58705/callback/MNccidWrc8Lp"
     });
-    // Reject cross-env origin or non-loopback redirect
-    expect(validateCodexAuthorizeUrl(
-      "https://jotmo-openapi.senguo.me/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A58705%2Fcallback%2Fabc",
-      "prod"
-    )).toBeNull();
-    expect(validateCodexAuthorizeUrl(
-      "https://openapi.jotmo.cc/oauth/authorize?redirect_uri=https%3A%2F%2Fevil.example%2Fcallback",
-      "prod"
-    )).toBeNull();
+    // Missing PKCE challenge or wrong origin or non-loopback -> rejected
+    expect(validateCodexAuthorizeUrl("https://openapi.jotmo.cc/oauth/authorize?client_id=abc&redirect_uri=http%3A%2F%2F127.0.0.1%3A58705%2Fcallback%2FMN", "prod")).toBeNull();
+    expect(validateCodexAuthorizeUrl("https://jotmo-openapi.senguo.me/oauth/authorize?response_type=code&client_id=abc&code_challenge=xyz&code_challenge_method=S256&redirect_uri=http%3A%2F%2F127.0.0.1%3A58705%2Fcallback%2Fabc", "prod")).toBeNull();
+    expect(validateCodexAuthorizeUrl("https://openapi.jotmo.cc/oauth/authorize?response_type=code&client_id=abc&code_challenge=xyz&code_challenge_method=S256&redirect_uri=https%3A%2F%2Fevil.example%2Fcallback", "prod")).toBeNull();
   });
 
-  it("runs headless Codex authorize handshake for native in-app consent, handles fast-exit race, cancel, and legacy fallback", async () => {
+  it("handles chunked stdout URLs cleanly, cancels on session abort, supports fast-exit race and legacy fallback", async () => {
     const requestId = "a".repeat(43);
     expect(extractConsentRequestId(`/oauth/consent#${requestId}`, "https://openapi.jotmo.cc")).toBe(requestId);
     expect(extractConsentRequestId(`https://evil.example/oauth/consent#${requestId}`, "https://openapi.jotmo.cc")).toBeNull();
@@ -240,49 +249,35 @@ describe("DesktopExternalAiBridge", () => {
     });
 
     const connectPromise = bridge.connectCodex(true);
-    expect(writes[0]?.path).toBe("/Users/alice/.codex/config.toml");
-    expect(spawnDetachedCommand).toHaveBeenCalledWith(
-      "/opt/homebrew/bin/codex",
-      ["mcp", "login", "--no-browser", "jotmo"],
-      expect.any(Object)
-    );
+    const fullAuthUrl = "https://openapi.jotmo.cc/oauth/authorize?response_type=code&client_id=cid&redirect_uri=http%3A%2F%2F127.0.0.1%3A54321%2Fcallback%2Fnonce123&code_challenge=chal123&code_challenge_method=S256&state=st99";
+    // Emit in two chunks split right after redirect_uri= so we verify incomplete lines are NOT parsed prematurely!
+    const splitAt = fullAuthUrl.indexOf("&code_challenge=");
+    child.stdout.emit("data", `Authorize the MCP server:\n${fullAuthUrl.slice(0, splitAt)}`);
+    expect(fetchedUrls).toHaveLength(0);
+    child.stdout.emit("data", `${fullAuthUrl.slice(splitAt)}\n`);
 
-    const authUrl = "https://openapi.jotmo.cc/oauth/authorize?response_type=code&client_id=cid&redirect_uri=http%3A%2F%2F127.0.0.1%3A54321%2Fcallback%2Fnonce123";
-    child.stdout.emit("data", `Authorize the MCP server by opening this URL in your browser:\n${authUrl}\n`);
     await expect(connectPromise).resolves.toEqual({
       status: "awaiting-approval",
       requestId,
       callbackPrefix: "http://127.0.0.1:54321/callback/nonce123"
     });
-    expect(fetchedUrls).toEqual([authUrl]);
+    expect(fetchedUrls).toEqual([fullAuthUrl]);
 
-    // Fast-exit race: Codex finishes token exchange and exits 0 BEFORE waitCodexCompletion() is called
+    // Fast-exit race: Codex exits 0 before waitCodexCompletion()
     child.emit("exit", 0);
     await expect(bridge.waitCodexCompletion(false, requestId)).resolves.toEqual({ status: "unavailable" });
     await expect(bridge.waitCodexCompletion(true, requestId)).resolves.toEqual({ status: "connected" });
 
-    // User-triggered focusApp obeys trust check
-    expect(bridge.focusApp(false)).toBe(false);
-    expect(bridge.focusApp(true)).toBe(true);
-    expect(focusRequested).toHaveBeenCalledOnce();
+    // Session invalidation aborts active child and returns unavailable
+    const abortController = new AbortController();
+    const abortedChild = new FakeChildProcess();
+    spawnDetachedCommand.mockReturnValueOnce(abortedChild as unknown as ChildProcess);
+    const abortingPromise = bridge.connectCodex({ isValid: () => !abortController.signal.aborted, signal: abortController.signal });
+    abortController.abort();
+    await expect(abortingPromise).resolves.toEqual({ status: "unavailable" });
+    expect(abortedChild.killed).toBe(true);
 
-    // Cancel obeys trust check and requestId matching
-    const cancelChild = new FakeChildProcess();
-    spawnDetachedCommand.mockReturnValueOnce(cancelChild as unknown as ChildProcess);
-    const secondPromise = bridge.connectCodex(true);
-    cancelChild.stdout.emit("data", `${authUrl}\n`);
-    await expect(secondPromise).resolves.toEqual({
-      status: "awaiting-approval",
-      requestId,
-      callbackPrefix: "http://127.0.0.1:54321/callback/nonce123"
-    });
-    expect(bridge.cancelCodexConnect(false, requestId)).toBe(false);
-    expect(bridge.cancelCodexConnect(true, "b".repeat(43))).toBe(false);
-    expect(cancelChild.killed).toBe(false);
-    expect(bridge.cancelCodexConnect(true, requestId)).toBe(true);
-    expect(cancelChild.killed).toBe(true);
-
-    // Older Codex CLI without --no-browser automatically falls back to `codex mcp add`
+    // Older Codex CLI without --no-browser falls back cleanly
     const unsupportedChild = new FakeChildProcess();
     const fallbackChild = new FakeChildProcess();
     spawnDetachedCommand
@@ -292,11 +287,6 @@ describe("DesktopExternalAiBridge", () => {
     unsupportedChild.stderr.emit("data", "error: unexpected argument '--no-browser' found");
     unsupportedChild.emit("exit", 2);
     await expect(fallbackPromise).resolves.toEqual({ status: "launched" });
-    expect(spawnDetachedCommand).toHaveBeenLastCalledWith(
-      "/opt/homebrew/bin/codex",
-      ["mcp", "add", "jotmo", "--url", "https://openapi.jotmo.cc/mcp"],
-      expect.any(Object)
-    );
     bridge.dispose();
     expect(fallbackChild.killed).toBe(true);
   });

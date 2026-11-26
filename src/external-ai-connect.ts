@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,6 +9,7 @@ export interface ExternalAiLocalToolsSnapshot {
   codexCli: boolean;
   claudeCodeCli: boolean;
   antigravityApp: boolean;
+  codexMcpUrl: string;
 }
 
 export type ExternalAiConnectOutcome =
@@ -23,7 +24,13 @@ export type ExternalAiCodexWaitOutcome =
   | { status: "failed"; code: "oauth-rejected" | "cli-failed" }
   | { status: "unavailable" };
 
-export type ExternalAiTrustCheck = boolean | (() => boolean);
+export interface ExternalAiLiveTrustGuard {
+  isValid: () => boolean;
+  signal?: AbortSignal;
+  watchInvalidation?: (onInvalidated: () => void) => () => void;
+}
+
+export type ExternalAiTrustCheck = boolean | (() => boolean) | ExternalAiLiveTrustGuard;
 
 const MCP_URLS: Record<ExternalAiEnvironment, string> = {
   prod: "https://openapi.jotmo.cc/mcp",
@@ -37,6 +44,7 @@ const CODEX_LOGIN_LIFETIME_MS = 300_000;
 const CODEX_COMPLETION_TIMEOUT_MS = 15_000;
 const CODEX_EXITED_SESSION_RETAIN_MS = 60_000;
 const MAX_STDERR_BYTES = 2_048;
+const MAX_STDOUT_LINE_BUFFER_BYTES = 16_384;
 const GRANT_ID_RE = /^[A-Za-z0-9_-]{43}$/;
 
 export interface ExternalAiAuthorizeRedirectResponse {
@@ -63,48 +71,307 @@ export type CodexConfigTomlResult =
   | { kind: "updated"; content: string }
   | { kind: "custom" };
 
-export function ensureCodexJotmoConfigToml(rawToml: string | null, targetUrl: string): CodexConfigTomlResult {
+function stripTomlLineComment(line: string): string {
+  let inDouble = false;
+  let inSingle = false;
+  let escaped = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (inDouble) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === "\"") inDouble = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === "\"") inDouble = true;
+    else if (ch === "'") inSingle = true;
+    else if (ch === "#") return line.slice(0, i);
+  }
+  return line;
+}
+
+function updateMultilineDelimiter(line: string, active: "\"\"\"" | "'''" | null): "\"\"\"" | "'''" | null {
+  let state = active;
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (state === "\"\"\"") {
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        escaped = true;
+        continue;
+      }
+      if (line.startsWith("\"\"\"", i)) {
+        state = null;
+        i += 2;
+      }
+      continue;
+    }
+    if (state === "'''") {
+      if (line.startsWith("'''", i)) {
+        state = null;
+        i += 2;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === "\"") inDouble = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === "#") break;
+    if (line.startsWith("\"\"\"", i)) {
+      state = "\"\"\"";
+      i += 2;
+      continue;
+    }
+    if (line.startsWith("'''", i)) {
+      state = "'''";
+      i += 2;
+      continue;
+    }
+    if (ch === "\"") inDouble = true;
+    else if (ch === "'") inSingle = true;
+  }
+  return state;
+}
+
+function parseTomlDottedKey(rawKey: string): string[] | null {
+  const segments: string[] = [];
+  let i = 0;
+  const len = rawKey.length;
+  const skipWs = () => {
+    while (i < len && (rawKey[i] === " " || rawKey[i] === "\t")) i++;
+  };
+  skipWs();
+  if (i >= len) return null;
+
+  while (i < len) {
+    skipWs();
+    const ch = rawKey[i];
+    if (ch === "\"") {
+      i++;
+      let value = "";
+      let closed = false;
+      while (i < len) {
+        const c = rawKey[i]!;
+        if (c === "\\") {
+          i++;
+          if (i >= len) return null;
+          const esc = rawKey[i]!;
+          if (esc === "\"" || esc === "\\") value += esc;
+          else return null;
+          i++;
+        } else if (c === "\"") {
+          i++;
+          closed = true;
+          break;
+        } else {
+          value += c;
+          i++;
+        }
+      }
+      if (!closed) return null;
+      segments.push(value);
+    } else if (ch === "'") {
+      i++;
+      const start = i;
+      while (i < len && rawKey[i] !== "'") i++;
+      if (i >= len) return null;
+      segments.push(rawKey.slice(start, i));
+      i++;
+    } else {
+      const start = i;
+      while (i < len && /[A-Za-z0-9_-]/.test(rawKey[i]!)) i++;
+      if (i === start) return null;
+      segments.push(rawKey.slice(start, i));
+    }
+    skipWs();
+    if (i >= len) break;
+    if (rawKey[i] !== ".") return null;
+    i++;
+  }
+  return segments.length > 0 ? segments : null;
+}
+
+function parseTomlTableHeader(line: string): { isArray: boolean; path: string[] } | null {
+  const withoutComment = stripTomlLineComment(line).trim();
+  if (!withoutComment.startsWith("[")) return null;
+  if (withoutComment.startsWith("[[")) {
+    if (!withoutComment.endsWith("]]")) return null;
+    const inner = withoutComment.slice(2, -2);
+    const parsed = parseTomlDottedKey(inner);
+    return parsed ? { isArray: true, path: parsed } : null;
+  }
+  if (!withoutComment.endsWith("]")) return null;
+  const inner = withoutComment.slice(1, -1);
+  const parsed = parseTomlDottedKey(inner);
+  return parsed ? { isArray: false, path: parsed } : null;
+}
+
+function parseTomlSimpleStringValue(rawValue: string): string | null {
+  const trimmed = stripTomlLineComment(rawValue).trim();
+  if (trimmed.startsWith("\"\"\"") || trimmed.startsWith("'''")) return null;
+  if (trimmed.startsWith("\"") && trimmed.endsWith("\"") && trimmed.length >= 2) {
+    const inner = trimmed.slice(1, -1);
+    if (inner.includes("\\") || inner.includes("\"")) return null;
+    return inner;
+  }
+  if (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2) {
+    const inner = trimmed.slice(1, -1);
+    if (inner.includes("'")) return null;
+    return inner;
+  }
+  return null;
+}
+
+function parseTomlKeyAssignment(line: string): { key: string[]; rawValue: string } | null {
+  const stripped = stripTomlLineComment(line).trim();
+  if (stripped === "" || stripped.startsWith("[")) return null;
+  let inDouble = false;
+  let inSingle = false;
+  let escaped = false;
+  let eqIndex = -1;
+  for (let i = 0; i < stripped.length; i++) {
+    const ch = stripped[i]!;
+    if (inDouble) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === "\"") inDouble = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === "\"") inDouble = true;
+    else if (ch === "'") inSingle = true;
+    else if (ch === "=") {
+      eqIndex = i;
+      break;
+    }
+  }
+  if (eqIndex <= 0) return null;
+  const key = parseTomlDottedKey(stripped.slice(0, eqIndex));
+  if (!key) return null;
+  return { key, rawValue: stripped.slice(eqIndex + 1).trim() };
+}
+
+export function ensureCodexJotmoConfigToml(
+  rawToml: string | null,
+  targetUrl: string,
+  allowedOfficialUrls: readonly string[] = Object.values(MCP_URLS)
+): CodexConfigTomlResult {
   const newline = rawToml !== null && rawToml.includes("\r\n") ? "\r\n" : "\n";
   const normalized = (rawToml ?? "").replace(/\r\n/g, "\n");
-  if (/^\[mcp_servers\.jotmo\.[^\]]+\]/m.test(normalized)) {
-    return { kind: "custom" };
+  const lines = normalized === "" ? [] : normalized.split("\n");
+  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+
+  let multiline: "\"\"\"" | "'''" | null = null;
+  let currentTable: string[] = [];
+  const jotmoSections: Array<{ startLine: number; endLine: number; headerLine: string }> = [];
+  let openJotmoIndex = -1;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (multiline !== null) {
+      multiline = updateMultilineDelimiter(line, multiline);
+      continue;
+    }
+
+    const trimmed = line.trim();
+    if (trimmed === "" || trimmed.startsWith("#")) continue;
+
+    if (trimmed.startsWith("[")) {
+      const header = parseTomlTableHeader(line);
+      if (header === null) return { kind: "custom" };
+      if (openJotmoIndex !== -1) {
+        jotmoSections[openJotmoIndex]!.endLine = i;
+        openJotmoIndex = -1;
+      }
+      currentTable = header.path;
+      const isJotmoRoot = header.path.length === 2 && header.path[0] === "mcp_servers" && header.path[1] === "jotmo";
+      const isJotmoChild = header.path.length > 2 && header.path[0] === "mcp_servers" && header.path[1] === "jotmo";
+      if (isJotmoChild || (isJotmoRoot && header.isArray)) {
+        return { kind: "custom" };
+      }
+      if (isJotmoRoot) {
+        jotmoSections.push({ startLine: i, endLine: lines.length, headerLine: line });
+        openJotmoIndex = jotmoSections.length - 1;
+      }
+      continue;
+    }
+
+    const assignment = parseTomlKeyAssignment(line);
+    if (assignment === null) return { kind: "custom" };
+    const fullPath = [...currentTable, ...assignment.key];
+    // Reject inline/dotted jotmo declarations outside a dedicated [mcp_servers.jotmo] table.
+    if (openJotmoIndex === -1 && fullPath.length >= 2 && fullPath[0] === "mcp_servers" && fullPath[1] === "jotmo") {
+      return { kind: "custom" };
+    }
+    multiline = updateMultilineDelimiter(line, null);
   }
-  const sectionPattern = /^\[mcp_servers\.jotmo\][ \t]*(?:#[^\n]*)?(?:\n|$)([\s\S]*?)(?=^\[|(?![\s\S]))/m;
-  const match = sectionPattern.exec(normalized);
-  if (match === null) {
+
+  // Malformed TOML with an unclosed multiline string must never be modified.
+  if (multiline !== null) return { kind: "custom" };
+  if (openJotmoIndex !== -1) {
+    jotmoSections[openJotmoIndex]!.endLine = lines.length;
+  }
+
+  if (jotmoSections.length === 0) {
     const trimmedEnd = normalized.trimEnd();
     const block = `[mcp_servers.jotmo]\nurl = "${targetUrl}"\n`;
     const next = trimmedEnd === "" ? block : `${trimmedEnd}\n\n${block}`;
     return { kind: "updated", content: newline === "\r\n" ? next.replace(/\n/g, "\r\n") : next };
   }
+  if (jotmoSections.length > 1) return { kind: "custom" };
 
-  const body = match[1] ?? "";
-  const contentLines = body
-    .split("\n")
-    .map(line => line.trim())
-    .filter(line => line !== "" && !line.startsWith("#"));
-  if (contentLines.length !== 1) return { kind: "custom" };
-  const urlMatch = /^url\s*=\s*"([^"\r\n]+)"(?:\s*#.*)?$/.exec(contentLines[0] ?? "");
-  if (urlMatch === null) return { kind: "custom" };
+  const section = jotmoSections[0]!;
+  let urlLineIndex = -1;
+  let existingUrl: string | null = null;
+  for (let i = section.startLine + 1; i < section.endLine; i++) {
+    const line = lines[i]!;
+    const trimmed = line.trim();
+    if (trimmed === "" || trimmed.startsWith("#")) continue;
+    const assignment = parseTomlKeyAssignment(line);
+    if (assignment === null || assignment.key.length !== 1 || assignment.key[0] !== "url") {
+      return { kind: "custom" };
+    }
+    if (urlLineIndex !== -1) return { kind: "custom" };
+    const parsedUrl = parseTomlSimpleStringValue(assignment.rawValue);
+    if (parsedUrl === null) return { kind: "custom" };
+    urlLineIndex = i;
+    existingUrl = parsedUrl.trim();
+  }
 
-  const existingUrl = urlMatch[1]!.trim();
+  if (urlLineIndex === -1 || existingUrl === null) return { kind: "custom" };
   if (existingUrl === targetUrl) return { kind: "unchanged" };
-  if (!Object.values(MCP_URLS).includes(existingUrl)) return { kind: "custom" };
+  if (!allowedOfficialUrls.includes(existingUrl)) return { kind: "custom" };
 
-  const replacement = `[mcp_servers.jotmo]\nurl = "${targetUrl}"\n\n`;
-  const start = match.index;
-  const end = match.index + match[0].length;
-  const before = normalized.slice(0, start);
-  const after = normalized.slice(end);
-  const merged = after === ""
-    ? `${before}[mcp_servers.jotmo]\nurl = "${targetUrl}"\n`
-    : `${before}${replacement}${after.replace(/^\n+/, "")}`;
+  const nextLines = [...lines];
+  nextLines[urlLineIndex] = `url = "${targetUrl}"`;
+  const merged = `${nextLines.join("\n")}\n`;
   return { kind: "updated", content: newline === "\r\n" ? merged.replace(/\n/g, "\r\n") : merged };
 }
 
 export function validateCodexAuthorizeUrl(
   rawUrl: string,
-  environment: ExternalAiEnvironment
+  environment: ExternalAiEnvironment,
+  openApiBaseUrl?: string
 ): { authorizeUrl: string; allowedOrigin: string; callbackPrefix: string } | null {
   let parsed: URL;
   try {
@@ -112,10 +379,16 @@ export function validateCodexAuthorizeUrl(
   } catch {
     return null;
   }
-  const expectedOrigin = new URL(externalAiMcpUrl(environment)).origin;
+  const expectedOrigin = new URL(externalAiMcpUrl(environment, openApiBaseUrl)).origin;
   if (parsed.origin !== expectedOrigin || parsed.pathname !== "/oauth/authorize") {
     return null;
   }
+  if (parsed.searchParams.get("response_type") !== "code") return null;
+  const clientId = parsed.searchParams.get("client_id")?.trim() ?? "";
+  const challenge = parsed.searchParams.get("code_challenge")?.trim() ?? "";
+  const challengeMethod = parsed.searchParams.get("code_challenge_method")?.trim() ?? "";
+  if (clientId === "" || challenge === "" || challengeMethod !== "S256") return null;
+
   const rawRedirect = parsed.searchParams.get("redirect_uri");
   if (!rawRedirect) return null;
   let redirect: URL;
@@ -126,7 +399,17 @@ export function validateCodexAuthorizeUrl(
   }
   const host = redirect.hostname;
   const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
-  if (redirect.protocol !== "http:" || !isLoopback || redirect.port === "" || !redirect.pathname.startsWith("/callback")) {
+  if (
+    redirect.protocol !== "http:"
+    || !isLoopback
+    || redirect.port === ""
+    || !/^\d+$/.test(redirect.port)
+    || redirect.username !== ""
+    || redirect.password !== ""
+    || redirect.search !== ""
+    || redirect.hash !== ""
+    || !redirect.pathname.startsWith("/callback")
+  ) {
     return null;
   }
   return {
@@ -140,7 +423,18 @@ export function parseExternalAiEnvironment(value: unknown): ExternalAiEnvironmen
   return value === "prod" || value === "test" ? value : null;
 }
 
-export function externalAiMcpUrl(environment: ExternalAiEnvironment): string {
+export function externalAiMcpUrl(environment: ExternalAiEnvironment, openApiBaseUrl?: string): string {
+  const custom = openApiBaseUrl?.trim();
+  if (custom) {
+    try {
+      const parsed = new URL(custom);
+      if (parsed.protocol === "https:" && parsed.username === "" && parsed.password === "") {
+        return new URL("/mcp", parsed.origin).href;
+      }
+    } catch {
+      // Fall back to canonical environment URL.
+    }
+  }
   return MCP_URLS[environment];
 }
 
@@ -229,16 +523,26 @@ export function resolveExecutableOnPath(
   return null;
 }
 
+function quoteWin32CmdToken(token: string): string {
+  // Reject characters that cmd.exe treats as command separators or variable expansion even inside quotes.
+  if (/[\r\n"&|<>^%!]/.test(token)) {
+    throw new Error("Unsafe Windows command token");
+  }
+  return `"${token}"`;
+}
+
 export function buildExecutableInvocation(
   binaryPath: string,
   args: readonly string[],
   platform: NodeJS.Platform = process.platform,
   env: NodeJS.ProcessEnv = process.env
-): { command: string; args: string[] } {
+): { command: string; args: string[]; windowsVerbatimArguments?: boolean } {
   if (platform === "win32" && /\.(cmd|bat)$/i.test(binaryPath)) {
+    const commandLine = [quoteWin32CmdToken(binaryPath), ...args.map(quoteWin32CmdToken)].join(" ");
     return {
       command: env.ComSpec || "cmd.exe",
-      args: ["/d", "/s", "/c", binaryPath, ...args]
+      args: ["/d", "/s", "/c", `"${commandLine}"`],
+      windowsVerbatimArguments: true
     };
   }
   return { command: binaryPath, args: [...args] };
@@ -246,12 +550,18 @@ export function buildExecutableInvocation(
 
 export interface ExternalAiRuntimeDeps {
   environment: ExternalAiEnvironment;
+  openApiBaseUrl?: string;
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
   openExternal: (url: string) => Promise<void>;
   inAppCodexOAuth?: boolean;
-  fetchAuthorizeRedirect?: (authorizeUrl: string, timeoutMs: number) => Promise<ExternalAiAuthorizeRedirectResponse>;
+  fetchAuthorizeRedirect?: (
+    authorizeUrl: string,
+    timeoutMs: number,
+    signal?: AbortSignal
+  ) => Promise<ExternalAiAuthorizeRedirectResponse>;
+  killProcessTree?: (pid: number) => void;
   onAppFocusRequested?: () => void;
   resolveExecutable?: (command: string) => string | null;
   pathExists?: (targetPath: string) => boolean;
@@ -266,12 +576,15 @@ export interface ExternalAiRuntimeDeps {
 
 async function defaultFetchAuthorizeRedirect(
   authorizeUrl: string,
-  timeoutMs: number
+  timeoutMs: number,
+  signal?: AbortSignal
 ): Promise<ExternalAiAuthorizeRedirectResponse> {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
   const response = await fetch(authorizeUrl, {
     method: "GET",
     redirect: "manual",
-    signal: AbortSignal.timeout(timeoutMs)
+    signal: combined
   });
   await response.body?.cancel().catch(() => undefined);
   return {
@@ -291,8 +604,20 @@ function defaultSpawnCommand(
     env,
     shell: false,
     stdio: ["pipe", "pipe", "pipe"],
-    windowsHide: true
+    windowsHide: true,
+    ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {})
   });
+}
+
+function defaultKillWin32ProcessTree(pid: number): void {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return;
+  try {
+    execFile("taskkill.exe", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {
+      // Best-effort process tree cleanup.
+    });
+  } catch {
+    // Ignore cleanup errors if taskkill is unavailable.
+  }
 }
 
 function classifyCodexFailure(output: string): "oauth-rejected" | "cli-failed" {
@@ -301,15 +626,25 @@ function classifyCodexFailure(output: string): "oauth-rejected" | "cli-failed" {
     : "cli-failed";
 }
 
-function evaluateTrust(trusted: ExternalAiTrustCheck): boolean {
-  return typeof trusted === "function" ? trusted() : trusted;
+function normalizeTrust(trusted: ExternalAiTrustCheck): ExternalAiLiveTrustGuard {
+  if (typeof trusted === "boolean") return { isValid: () => trusted };
+  if (typeof trusted === "function") return { isValid: trusted };
+  return trusted;
 }
 
-function defaultReadTextFile(filePath: string): string | null {
+function evaluateTrust(trusted: ExternalAiTrustCheck): boolean {
+  const guard = normalizeTrust(trusted);
+  return guard.isValid() && guard.signal?.aborted !== true;
+}
+
+export function defaultReadTextFile(filePath: string): string | null {
   try {
     return fs.readFileSync(filePath, "utf8");
-  } catch {
-    return null;
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && (error as { code?: unknown }).code === "ENOENT") {
+      return null;
+    }
+    throw error;
   }
 }
 
@@ -319,6 +654,9 @@ function defaultWriteTextFileAtomic(filePath: string, content: string): void {
   const tempPath = path.join(dir, `.${path.basename(filePath)}.tmp.${process.pid}.${Date.now()}`);
   try {
     fs.writeFileSync(tempPath, content, { encoding: "utf8", mode: 0o600 });
+    if (process.platform !== "win32") {
+      fs.chmodSync(tempPath, 0o600);
+    }
     fs.renameSync(tempPath, filePath);
   } catch (error) {
     try { fs.unlinkSync(tempPath); } catch { /* ignore cleanup failure */ }
@@ -330,6 +668,8 @@ interface ActiveCodexSession {
   child: ChildProcess;
   timer: ReturnType<typeof setTimeout>;
   retainTimer: ReturnType<typeof setTimeout> | null;
+  abortController: AbortController;
+  stopWatchingTrust: (() => void) | null;
   requestId: string | null;
   exited: boolean;
   exitPromise: Promise<{ code: number | null; output: string }>;
@@ -337,12 +677,18 @@ interface ActiveCodexSession {
 
 export class DesktopExternalAiBridge {
   private readonly environment: ExternalAiEnvironment;
+  private readonly openApiBaseUrl: string | undefined;
   private readonly platform: NodeJS.Platform;
   private readonly baseEnv: NodeJS.ProcessEnv;
   private readonly homeDir: string;
   private readonly openExternal: (url: string) => Promise<void>;
   private readonly inAppCodexOAuth: boolean;
-  private readonly fetchAuthorizeRedirect: (authorizeUrl: string, timeoutMs: number) => Promise<ExternalAiAuthorizeRedirectResponse>;
+  private readonly fetchAuthorizeRedirect: (
+    authorizeUrl: string,
+    timeoutMs: number,
+    signal?: AbortSignal
+  ) => Promise<ExternalAiAuthorizeRedirectResponse>;
+  private readonly killProcessTree: ((pid: number) => void) | undefined;
   private readonly onAppFocusRequested: (() => void) | undefined;
   private readonly resolveBinary: (command: string) => string | null;
   private readonly pathExists: (targetPath: string) => boolean;
@@ -357,12 +703,14 @@ export class DesktopExternalAiBridge {
 
   constructor(deps: ExternalAiRuntimeDeps) {
     this.environment = deps.environment;
+    this.openApiBaseUrl = deps.openApiBaseUrl;
     this.platform = deps.platform ?? process.platform;
     this.baseEnv = deps.env ?? process.env;
     this.homeDir = deps.homeDir ?? os.homedir();
     this.openExternal = deps.openExternal;
     this.inAppCodexOAuth = deps.inAppCodexOAuth ?? true;
     this.fetchAuthorizeRedirect = deps.fetchAuthorizeRedirect ?? defaultFetchAuthorizeRedirect;
+    this.killProcessTree = deps.killProcessTree ?? (this.platform === "win32" ? defaultKillWin32ProcessTree : undefined);
     this.onAppFocusRequested = deps.onAppFocusRequested;
     this.resolveBinary = deps.resolveExecutable ?? ((command: string) => resolveExecutableOnPath(command, {
       platform: this.platform,
@@ -413,13 +761,15 @@ export class DesktopExternalAiBridge {
   }
 
   detectTools(trusted: ExternalAiTrustCheck): ExternalAiLocalToolsSnapshot {
+    const codexMcpUrl = externalAiMcpUrl(this.environment, this.openApiBaseUrl);
     if (!evaluateTrust(trusted)) {
-      return { codexCli: false, claudeCodeCli: false, antigravityApp: false };
+      return { codexCli: false, claudeCodeCli: false, antigravityApp: false, codexMcpUrl };
     }
     return {
       codexCli: this.resolveBinary("codex") !== null,
       claudeCodeCli: this.resolveBinary("claude") !== null,
-      antigravityApp: this.hasAntigravity()
+      antigravityApp: this.hasAntigravity(),
+      codexMcpUrl
     };
   }
 
@@ -430,16 +780,24 @@ export class DesktopExternalAiBridge {
   }
 
   async connectCodex(trusted: ExternalAiTrustCheck): Promise<ExternalAiConnectOutcome> {
-    if (!evaluateTrust(trusted)) return { status: "unavailable" };
+    const guard = normalizeTrust(trusted);
+    if (!evaluateTrust(guard)) return { status: "unavailable" };
     const binary = this.resolveBinary("codex");
     if (binary === null) return { status: "not-installed" };
 
     this.stopActiveCodexChild();
-    const mcpUrl = externalAiMcpUrl(this.environment);
+    const mcpUrl = externalAiMcpUrl(this.environment, this.openApiBaseUrl);
 
     if (this.inAppCodexOAuth) {
       const configPath = this.codexConfigPath();
-      const tomlState = ensureCodexJotmoConfigToml(this.readTextFile(configPath), mcpUrl);
+      let existingRaw: string | null;
+      try {
+        existingRaw = this.readTextFile(configPath);
+      } catch {
+        return { status: "failed", code: "cli-failed" };
+      }
+      const allowedUrls = [...new Set([mcpUrl, ...Object.values(MCP_URLS)])];
+      const tomlState = ensureCodexJotmoConfigToml(existingRaw, mcpUrl, allowedUrls);
       if (tomlState.kind === "custom") {
         return { status: "failed", code: "already-exists" };
       }
@@ -450,21 +808,22 @@ export class DesktopExternalAiBridge {
           return { status: "failed", code: "cli-failed" };
         }
       }
-      const inAppOutcome = await this.connectCodexNativeConsent(binary, trusted);
+      const inAppOutcome = await this.connectCodexNativeConsent(binary, guard);
       if (inAppOutcome !== "unsupported-no-browser") {
         return inAppOutcome;
       }
-      if (!evaluateTrust(trusted)) return { status: "unavailable" };
+      if (!evaluateTrust(guard)) return { status: "unavailable" };
     }
 
-    return await this.connectCodexExternalBrowser(binary, mcpUrl, trusted);
+    return await this.connectCodexExternalBrowser(binary, mcpUrl, guard);
   }
 
   async waitCodexCompletion(
     trusted: ExternalAiTrustCheck,
     rawRequestId: unknown
   ): Promise<ExternalAiCodexWaitOutcome> {
-    if (!evaluateTrust(trusted)) return { status: "unavailable" };
+    const guard = normalizeTrust(trusted);
+    if (!evaluateTrust(guard)) return { status: "unavailable" };
     if (typeof rawRequestId !== "string" || !GRANT_ID_RE.test(rawRequestId)) {
       return { status: "failed", code: "cli-failed" };
     }
@@ -474,19 +833,29 @@ export class DesktopExternalAiBridge {
     }
 
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
     const result = await Promise.race([
       session.exitPromise.then(exit => ({ kind: "exited" as const, ...exit })),
       new Promise<{ kind: "timeout" }>(resolve => {
         timeoutHandle = setTimeout(() => resolve({ kind: "timeout" }), this.codexCompletionTimeoutMs);
         timeoutHandle.unref?.();
+      }),
+      new Promise<{ kind: "aborted" }>(resolve => {
+        if (guard.signal?.aborted) {
+          resolve({ kind: "aborted" });
+          return;
+        }
+        onAbort = () => resolve({ kind: "aborted" });
+        guard.signal?.addEventListener("abort", onAbort, { once: true });
       })
     ]);
     if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+    if (onAbort !== undefined) guard.signal?.removeEventListener("abort", onAbort);
 
     if (this.activeCodexSession === session) {
       this.stopActiveCodexChild();
     }
-    if (!evaluateTrust(trusted)) return { status: "unavailable" };
+    if (result.kind === "aborted" || !evaluateTrust(guard)) return { status: "unavailable" };
     if (result.kind === "exited" && result.code === 0) {
       return { status: "connected" };
     }
@@ -509,11 +878,41 @@ export class DesktopExternalAiBridge {
     return true;
   }
 
+  private bindSessionTrustInvalidation(session: ActiveCodexSession, guard: ExternalAiLiveTrustGuard, onInvalidated?: () => void): void {
+    const cleanups: Array<() => void> = [];
+    const invalidate = () => {
+      if (this.activeCodexSession === session) {
+        this.stopActiveCodexChild();
+      }
+      onInvalidated?.();
+    };
+    if (guard.signal) {
+      if (guard.signal.aborted) {
+        invalidate();
+        return;
+      }
+      guard.signal.addEventListener("abort", invalidate, { once: true });
+      cleanups.push(() => guard.signal?.removeEventListener("abort", invalidate));
+    }
+    if (guard.watchInvalidation) {
+      const stopWatch = guard.watchInvalidation(invalidate);
+      cleanups.push(stopWatch);
+    }
+    session.stopWatchingTrust = () => {
+      for (const cleanup of cleanups.splice(0)) cleanup();
+    };
+  }
+
   private async connectCodexNativeConsent(
     binary: string,
-    trusted: ExternalAiTrustCheck
+    guard: ExternalAiLiveTrustGuard
   ): Promise<ExternalAiConnectOutcome | "unsupported-no-browser"> {
-    const child = this.spawnCommand(binary, ["mcp", "login", "--no-browser", "jotmo"], this.childEnv());
+    let child: ChildProcess;
+    try {
+      child = this.spawnCommand(binary, ["mcp", "login", "--no-browser", "jotmo"], this.childEnv());
+    } catch {
+      return { status: "failed", code: "cli-failed" };
+    }
     let output = "";
     let stdoutBuffer = "";
     let resolveExit!: (result: { code: number | null; output: string }) => void;
@@ -531,6 +930,8 @@ export class DesktopExternalAiBridge {
       child,
       timer: lifetimeTimer,
       retainTimer: null,
+      abortController: new AbortController(),
+      stopWatchingTrust: null,
       requestId: null,
       exited: false,
       exitPromise
@@ -544,12 +945,16 @@ export class DesktopExternalAiBridge {
       resolveExit({ code, output });
       if (this.activeCodexSession === session) {
         if (session.requestId === null) {
+          session.stopWatchingTrust?.();
+          session.stopWatchingTrust = null;
           this.activeCodexSession = null;
         } else {
-          // Retain the exited session briefly so waitCodexCompletion() can still read exit code 0
-          // even if Codex completes token exchange before the renderer invokes waitCodexCompletion().
+          // Retain exited session briefly so waitCodexCompletion() still observes exit code 0
+          // even when Codex completes token exchange before renderer invokes waitCodexCompletion().
           session.retainTimer = setTimeout(() => {
             if (this.activeCodexSession === session) {
+              session.stopWatchingTrust?.();
+              session.stopWatchingTrust = null;
               this.activeCodexSession = null;
             }
           }, CODEX_EXITED_SESSION_RETAIN_MS);
@@ -568,6 +973,11 @@ export class DesktopExternalAiBridge {
         resolve(outcome);
       };
 
+      this.bindSessionTrustInvalidation(session, guard, () => {
+        finish({ status: "unavailable" });
+      });
+      if (settled) return;
+
       const urlTimer = setTimeout(() => {
         if (this.activeCodexSession === session) this.stopActiveCodexChild();
         finish({ status: "failed", code: "cli-failed" });
@@ -580,12 +990,16 @@ export class DesktopExternalAiBridge {
         callbackPrefix: string;
       }) => {
         try {
-          const response = await this.fetchAuthorizeRedirect(validated.authorizeUrl, this.codexAuthUrlTimeoutMs);
+          const response = await this.fetchAuthorizeRedirect(
+            validated.authorizeUrl,
+            this.codexAuthUrlTimeoutMs,
+            session.abortController.signal
+          );
           if (this.activeCodexSession !== session || session.exited) {
-            finish({ status: "failed", code: "cli-failed" });
+            finish(evaluateTrust(guard) ? { status: "failed", code: "cli-failed" } : { status: "unavailable" });
             return;
           }
-          if (!evaluateTrust(trusted)) {
+          if (!evaluateTrust(guard)) {
             this.stopActiveCodexChild();
             finish({ status: "unavailable" });
             return;
@@ -609,19 +1023,19 @@ export class DesktopExternalAiBridge {
           });
         } catch {
           if (this.activeCodexSession === session) this.stopActiveCodexChild();
-          finish({ status: "failed", code: "cli-failed" });
+          finish(evaluateTrust(guard) ? { status: "failed", code: "cli-failed" } : { status: "unavailable" });
         }
       };
 
-      const inspectLine = (line: string) => {
+      const inspectCompleteLine = (line: string) => {
         if (settled || urlCaptured) return;
         const trimmed = line.trim();
         if (!trimmed.startsWith("https://") && !trimmed.startsWith("http://")) return;
-        const validated = validateCodexAuthorizeUrl(trimmed, this.environment);
+        const validated = validateCodexAuthorizeUrl(trimmed, this.environment, this.openApiBaseUrl);
         if (validated === null) return;
         urlCaptured = true;
         clearTimeout(urlTimer);
-        if (!evaluateTrust(trusted)) {
+        if (!evaluateTrust(guard)) {
           if (this.activeCodexSession === session) this.stopActiveCodexChild();
           finish({ status: "unavailable" });
           return;
@@ -634,15 +1048,23 @@ export class DesktopExternalAiBridge {
         if (output.length < MAX_STDERR_BYTES) {
           output += text.slice(0, MAX_STDERR_BYTES - output.length);
         }
+        if (urlCaptured) return;
         stdoutBuffer += text;
         let idx = stdoutBuffer.indexOf("\n");
         while (idx !== -1) {
-          inspectLine(stdoutBuffer.slice(0, idx));
+          inspectCompleteLine(stdoutBuffer.slice(0, idx));
           stdoutBuffer = stdoutBuffer.slice(idx + 1);
           idx = stdoutBuffer.indexOf("\n");
         }
-        if (!urlCaptured && stdoutBuffer.length > 0 && /redirect_uri=/.test(stdoutBuffer)) {
-          inspectLine(stdoutBuffer);
+        if (stdoutBuffer.length > MAX_STDOUT_LINE_BUFFER_BYTES) {
+          stdoutBuffer = stdoutBuffer.slice(-MAX_STDOUT_LINE_BUFFER_BYTES);
+        }
+      });
+
+      child.stdout?.once("end", () => {
+        if (!urlCaptured && stdoutBuffer.length > 0) {
+          inspectCompleteLine(stdoutBuffer);
+          stdoutBuffer = "";
         }
       });
 
@@ -658,6 +1080,10 @@ export class DesktopExternalAiBridge {
       });
 
       child.once("exit", code => {
+        if (!urlCaptured && stdoutBuffer.length > 0) {
+          inspectCompleteLine(stdoutBuffer);
+          stdoutBuffer = "";
+        }
         markExited(code);
         if (!settled) {
           if (code !== 0 && /unexpected argument ['"`]?--no-browser/i.test(output)) {
@@ -673,9 +1099,14 @@ export class DesktopExternalAiBridge {
   private async connectCodexExternalBrowser(
     binary: string,
     mcpUrl: string,
-    trusted: ExternalAiTrustCheck
+    guard: ExternalAiLiveTrustGuard
   ): Promise<ExternalAiConnectOutcome> {
-    const child = this.spawnCommand(binary, ["mcp", "add", "jotmo", "--url", mcpUrl], this.childEnv());
+    let child: ChildProcess;
+    try {
+      child = this.spawnCommand(binary, ["mcp", "add", "jotmo", "--url", mcpUrl], this.childEnv());
+    } catch {
+      return { status: "failed", code: "cli-failed" };
+    }
 
     let output = "";
     const collect = (chunk: Buffer | string) => {
@@ -699,6 +1130,8 @@ export class DesktopExternalAiBridge {
       child,
       timer: lifetimeTimer,
       retainTimer: null,
+      abortController: new AbortController(),
+      stopWatchingTrust: null,
       requestId: null,
       exited: false,
       exitPromise
@@ -713,6 +1146,12 @@ export class DesktopExternalAiBridge {
         clearTimeout(settleTimer);
         resolve(outcome);
       };
+
+      this.bindSessionTrustInvalidation(session, guard, () => {
+        finish({ status: "unavailable" });
+      });
+      if (settled) return;
+
       const settleTimer = setTimeout(() => finish({ status: "launched" }), this.codexSettleMs);
       settleTimer.unref?.();
 
@@ -727,10 +1166,12 @@ export class DesktopExternalAiBridge {
         resolveExit({ code, output });
         if (this.activeCodexSession === session) {
           clearTimeout(session.timer);
+          session.stopWatchingTrust?.();
+          session.stopWatchingTrust = null;
           this.activeCodexSession = null;
         }
         if (code === 0) {
-          if (evaluateTrust(trusted)) {
+          if (evaluateTrust(guard)) {
             this.onAppFocusRequested?.();
           }
           finish({ status: "launched" });
@@ -761,7 +1202,15 @@ export class DesktopExternalAiBridge {
     this.activeCodexSession = null;
     clearTimeout(active.timer);
     if (active.retainTimer !== null) clearTimeout(active.retainTimer);
+    active.stopWatchingTrust?.();
+    active.stopWatchingTrust = null;
+    if (!active.abortController.signal.aborted) {
+      active.abortController.abort();
+    }
     if (!active.exited) {
+      if (this.killProcessTree && typeof active.child.pid === "number") {
+        this.killProcessTree(active.child.pid);
+      }
       try {
         active.child.kill();
       } catch {
