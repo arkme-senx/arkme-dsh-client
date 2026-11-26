@@ -294,6 +294,9 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
       dshEngineStartPromise: null,
       dshWarmupScheduler: new DeferredDshWarmupScheduler(),
       standaloneCoreRecoveryTimer: null,
+      standaloneCoreRecoveryState: "idle",
+      standaloneCoreRecoveryGeneration: 0,
+      mainRendererRecoveryTimer: null,
       activeLaunchRuntime: { arkmePluginPath: "/tmp/plugin", release: undefined },
       activeAccountScope: { dshHome: "/tmp/dsh-test", settingsPath: "/tmp/settings.json", logPath: "/tmp/dsh.log", runtimeScopeRef: "web:1", owner: { kind: "account", accountRef: "a" } },
       desktopDshEngineState: { upright: true, status: "idle", lazy: false },
@@ -554,6 +557,9 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
       dshEngineStartPromise: null,
       dshWarmupScheduler: new DeferredDshWarmupScheduler(),
       standaloneCoreRecoveryTimer: null,
+      standaloneCoreRecoveryState: "idle",
+      standaloneCoreRecoveryGeneration: 0,
+      mainRendererRecoveryTimer: null,
       standaloneCoreCrashRecovery: new StandaloneCoreCrashRecoveryPolicy(),
       dshProfileRecoveredScope: null,
       activeLaunchRuntime: { release: undefined },
@@ -690,6 +696,9 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
       dshEngineStartPromise: null,
       dshWarmupScheduler: new DeferredDshWarmupScheduler(),
       standaloneCoreRecoveryTimer: null,
+      standaloneCoreRecoveryState: "idle",
+      standaloneCoreRecoveryGeneration: 0,
+      mainRendererRecoveryTimer: null,
       standaloneCoreCrashRecovery: new StandaloneCoreCrashRecoveryPolicy(),
       dshProfileRecoveredScope: null,
       accountScopeStore: null,
@@ -840,6 +849,9 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
           dshEngineStartPromise: null,
           dshWarmupScheduler: new DeferredDshWarmupScheduler(),
           standaloneCoreRecoveryTimer: null,
+          standaloneCoreRecoveryState: "idle",
+          standaloneCoreRecoveryGeneration: 0,
+          mainRendererRecoveryTimer: null,
           controller: { stop: vi.fn(async () => undefined) },
           dshBackgroundAuthSession: null,
           standaloneAuthAbort: null,
@@ -2446,6 +2458,9 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         dshEngineStartPromise: null,
         dshWarmupScheduler: new DeferredDshWarmupScheduler(),
         standaloneCoreRecoveryTimer: null,
+        standaloneCoreRecoveryState: "idle",
+        standaloneCoreRecoveryGeneration: 0,
+        mainRendererRecoveryTimer: null,
         activeLaunchRuntime: { arkmePluginPath: "/tmp/plugin-v2-upright" },
         activeAccountScope: { dshHome: "/tmp/dsh", settingsPath: "/tmp/s.json", logPath: "/tmp/l.log", runtimeScopeRef: "web:1" },
         desktopDshEngineState: { upright: true, status: "idle", lazy: false },
@@ -2527,5 +2542,244 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         expect((r8Ctx.desktopDshEngineState as { status: string }).status).toBe("ready");
       }
     }
+  });
+
+  it("guards broken stdio EIO/EPIPE, blocks safeSendToWindow on gone renderers, and auto-recovers white-screened main renderer", async () => {
+    const mainSource = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+    const stdioSlice = mainSource.slice(
+      mainSource.indexOf("function isBrokenStdioStreamError("),
+      mainSource.indexOf("installBrokenStdioErrorGuard();")
+    );
+    const sendSlice = mainSource.slice(
+      mainSource.indexOf("function safeSendToWindow("),
+      mainSource.indexOf("function setDesktopDshEngineState(")
+    );
+    const recoverySlice = mainSource.slice(
+      mainSource.indexOf("function scheduleMainRendererRecovery("),
+      mainSource.indexOf("async function startUprightStandaloneCore(")
+    );
+    const compiled = ts.transpileModule(`${stdioSlice}\n${sendSlice}\n${recoverySlice}`, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
+    }).outputText;
+
+    const sendSpy = vi.fn();
+    let crashed = false;
+    let frame: object | null = {};
+    const loadUrlSpy = vi.fn(async () => undefined);
+    const renderFailureSpy = vi.fn(async () => undefined);
+    const startCoreSpy = vi.fn(async () => undefined);
+    const prepareToCloseSpy = vi.fn(async () => undefined);
+    const armReadinessSpy = vi.fn();
+    const queued: Array<() => Promise<void>> = [];
+    const timers: Array<() => void> = [];
+
+    const mockWindow = {
+      isDestroyed: () => false,
+      webContents: {
+        isDestroyed: () => false,
+        isCrashed: () => crashed,
+        get mainFrame() { return frame; },
+        send: sendSpy
+      },
+      loadURL: loadUrlSpy
+    };
+
+    const ctx: Record<string, unknown> = {
+      appExitRequested: false,
+      uprightShellMode: true,
+      runtimeFailureVisible: false,
+      mainWindow: mockWindow,
+      mainRendererGone: false,
+      mainRendererGoneGeneration: 0,
+      mainRendererRecoveryTimer: null,
+      mainRendererRecoveryTimerGeneration: null,
+      standaloneCoreRecoveryState: "idle",
+      standaloneCoreRecoveryGeneration: 0,
+      standaloneCoreCrashRecovery: new StandaloneCoreCrashRecoveryPolicy(3, 60_000, [10, 20, 30]),
+      mainRendererCrashRecovery: new StandaloneCoreCrashRecoveryPolicy(3, 60_000, [10, 20, 30]),
+      standaloneCoreRecoveryTimer: null,
+      standaloneCoreSupervisor: { info: { url: "http://127.0.0.1:41234/", origin: "http://127.0.0.1:41234", port: 41234, pid: 1 } },
+      standaloneCorePluginPath: "/tmp/plugin",
+      standaloneAuthAbort: new AbortController(),
+      activeLaunchRuntime: { arkmePluginPath: "/tmp/plugin" },
+      activeAccountScope: { dshHome: "/tmp/dsh" },
+      activeHarnessOrigin: "http://127.0.0.1:41234",
+      lastHarnessReadyState: null,
+      harnessAuthSession: null,
+      app: { getPath: () => "/tmp/user-data" },
+      accountScopeLaunchPaths: () => ({ dshHome: "/tmp/dsh" }),
+      hasStandaloneCoreBundle: () => true,
+      conversationWindows: { prepareToClose: prepareToCloseSpy },
+      armStandaloneShellReadiness: armReadinessSpy,
+      startUprightStandaloneCore: startCoreSpy,
+      cancelAndStopBackgroundDshEngine: vi.fn(async () => undefined),
+      bootstrap: vi.fn(async () => undefined),
+      renderState: vi.fn(async () => undefined),
+      renderFailure: renderFailureSpy,
+      logDiagnostic: vi.fn(),
+      enqueueAction: (fn: () => Promise<void>) => { queued.push(fn); },
+      setTimeout: (fn: () => void) => { timers.push(fn); return timers.length as unknown as ReturnType<typeof setTimeout>; },
+      clearTimeout: vi.fn()
+    };
+    vm.runInNewContext(compiled, ctx);
+
+    // 1) Broken stdio error classification
+    const isBroken = ctx.isBrokenStdioStreamError as (e: unknown) => boolean;
+    for (const code of ["EIO", "EPIPE", "EBADF", "ERR_STREAM_DESTROYED", "ERR_STREAM_WRITE_AFTER_END"]) {
+      expect(isBroken(Object.assign(new Error("write failed"), { code }))).toBe(true);
+    }
+    expect(isBroken(Object.assign(new Error("missing"), { code: "ENOENT" }))).toBe(false);
+    expect(isBroken(new Error("generic"))).toBe(false);
+    expect(isBroken(null)).toBe(false);
+
+    // 2) safeSendToWindow blocks sends to dead/gone/crashed/no-mainFrame renderers
+    const safeSend = ctx.safeSendToWindow as (w: unknown, ch: string, ...args: unknown[]) => boolean;
+    expect(safeSend(mockWindow, "ch", 1)).toBe(true);
+    expect(sendSpy).toHaveBeenCalledWith("ch", 1);
+
+    sendSpy.mockClear();
+    ctx.mainRendererGone = true; // e.g. clean-exit where isCrashed() is still false!
+    expect(safeSend(mockWindow, "ch", 2)).toBe(false);
+    expect(sendSpy).not.toHaveBeenCalled();
+
+    ctx.mainRendererGone = false;
+    crashed = true;
+    expect(safeSend(mockWindow, "ch", 3)).toBe(false);
+    crashed = false;
+    frame = null;
+    expect(safeSend(mockWindow, "ch", 4)).toBe(false);
+    frame = {};
+    sendSpy.mockImplementationOnce(() => { throw new Error("disposed"); });
+    expect(safeSend(mockWindow, "ch", 5)).toBe(false);
+
+    // 3) recoverMainRenderer reloads upright core URL and clears mainRendererGone
+    ctx.mainRendererGone = true;
+    ctx.mainRendererGoneGeneration = 1;
+    (ctx.scheduleMainRendererRecovery as (d: { reason?: string; exitCode?: number }) => void)({ reason: "clean-exit", exitCode: 1 });
+    expect(timers).toHaveLength(1);
+    timers.shift()!();
+    expect(queued).toHaveLength(1);
+    await queued.shift()!();
+    expect(armReadinessSpy).toHaveBeenCalledTimes(1);
+    expect(loadUrlSpy).toHaveBeenCalledWith("http://127.0.0.1:41234/");
+    expect(ctx.mainRendererGone).toBe(false);
+
+    // 4) If render-process-gone fires AGAIN mid-loadURL, mainRendererGone stays true!
+    ctx.mainRendererGone = true;
+    ctx.mainRendererGoneGeneration = 2;
+    loadUrlSpy.mockImplementationOnce(async () => {
+      ctx.mainRendererGone = true;
+      ctx.mainRendererGoneGeneration = 3;
+    });
+    await (ctx.recoverMainRenderer as () => Promise<void>)();
+    expect(ctx.mainRendererGone).toBe(true);
+
+    // 5) When core recovery is scheduled, queued, or running, recoverMainRenderer defers cleanly (Codex R1 F2).
+    ctx.standaloneCoreSupervisor = null;
+    for (const coreState of ["scheduled", "queued", "running"] as const) {
+      ctx.standaloneCoreRecoveryState = coreState;
+      ctx.runtimeFailureVisible = false;
+      await (ctx.recoverMainRenderer as () => Promise<void>)();
+      expect(startCoreSpy, `coreState=${coreState}`).not.toHaveBeenCalled();
+      expect(renderFailureSpy, `coreState=${coreState}`).not.toHaveBeenCalled();
+    }
+
+    // 6) When core recovery is exhausted (even BEFORE onExit's queued renderFailure sets runtimeFailureVisible=true),
+    // recoverMainRenderer MUST NOT bypass the core crash budget (Codex R1 F2).
+    ctx.standaloneCoreRecoveryState = "exhausted";
+    ctx.runtimeFailureVisible = false;
+    await (ctx.recoverMainRenderer as () => Promise<void>)();
+    expect(startCoreSpy).not.toHaveBeenCalled();
+    expect(renderFailureSpy).not.toHaveBeenCalled();
+
+    // Once failure page was visible and crashed again while core is exhausted, re-render failure (still never restart core).
+    ctx.runtimeFailureVisible = true;
+    await (ctx.recoverMainRenderer as () => Promise<void>)();
+    expect(startCoreSpy).not.toHaveBeenCalled();
+    expect(renderFailureSpy).toHaveBeenCalledTimes(1);
+
+    // 7) recoverUprightStandaloneCore ALWAYS invokes prepareToClose (so live child windows flush while dead main is skipped by IPC barrier)
+    // and renders failure on start error (Codex R2 F2).
+    ctx.standaloneCoreRecoveryState = "idle";
+    ctx.runtimeFailureVisible = false;
+    ctx.mainRendererGone = true;
+    startCoreSpy.mockRejectedValueOnce(new Error("core spawn failed"));
+    await (ctx.recoverUprightStandaloneCore as () => Promise<void>)();
+    expect(prepareToCloseSpy).toHaveBeenCalledTimes(1);
+    expect(renderFailureSpy).toHaveBeenCalledTimes(2);
+    expect(ctx.standaloneCoreRecoveryState).toBe("idle");
+
+    // 8) Legacy mode auto-recovery without lastHarnessReadyState calls bootstrap(false) — NEVER resets crash budget (Codex R1 F1).
+    const bootstrapSpy = ctx.bootstrap as ReturnType<typeof vi.fn>;
+    bootstrapSpy.mockClear();
+    ctx.uprightShellMode = false;
+    ctx.lastHarnessReadyState = null;
+    ctx.harnessAuthSession = null;
+    ctx.mainRendererCrashRecovery = new StandaloneCoreCrashRecoveryPolicy(3, 60_000, [10, 20, 30]);
+    for (let i = 1; i <= 3; i++) {
+      ctx.mainRendererGone = true;
+      ctx.mainRendererGoneGeneration = 10 + i;
+      (ctx.scheduleMainRendererRecovery as (d: { reason?: string; exitCode?: number }) => void)({ reason: "crashed", exitCode: 1 });
+      expect(timers).toHaveLength(1);
+      timers.shift()!();
+      expect(queued).toHaveLength(1);
+      await queued.shift()!();
+      expect(bootstrapSpy).toHaveBeenLastCalledWith(false);
+    }
+    // 4th crash within rolling window MUST exhaust budget and queue renderFailure, NOT reset to attempt=1!
+    ctx.mainRendererGone = true;
+    ctx.mainRendererGoneGeneration = 14;
+    renderFailureSpy.mockClear();
+    (ctx.scheduleMainRendererRecovery as (d: { reason?: string; exitCode?: number }) => void)({ reason: "crashed", exitCode: 1 });
+    expect(queued).toHaveLength(1);
+
+    // 9) Stale budget-exhausted renderFailure task MUST NOT clobber an already-recovered window (Codex R1 F3).
+    const staleExhaustedTask = queued.shift()!;
+    ctx.mainRendererGone = false; // e.g., an in-flight core recovery already reloaded the page!
+    await staleExhaustedTask();
+    expect(renderFailureSpy).not.toHaveBeenCalled();
+
+    // And when the crash is STILL active and unrecovered (same window + same generation), it DOES render failure!
+    ctx.mainRendererGone = true;
+    ctx.mainRendererGoneGeneration = 15;
+    (ctx.scheduleMainRendererRecovery as (d: { reason?: string; exitCode?: number }) => void)({ reason: "crashed", exitCode: 1 });
+    await queued.shift()!();
+    expect(renderFailureSpy).toHaveBeenCalledTimes(1);
+
+    // 10) Second crash with a newer generation during the first crash's backoff timer cancels the stale timer
+    // and schedules recovery for the NEW generation so the window is never left white-screened (Codex R2 F1).
+    ctx.uprightShellMode = true;
+    ctx.runtimeFailureVisible = false;
+    ctx.standaloneCoreSupervisor = { info: { url: "http://127.0.0.1:41234/", origin: "http://127.0.0.1:41234", port: 41234, pid: 1 } };
+    ctx.standaloneCorePluginPath = "/tmp/plugin";
+    ctx.standaloneAuthAbort = new AbortController();
+    ctx.mainRendererCrashRecovery = new StandaloneCoreCrashRecoveryPolicy(3, 60_000, [10, 20, 30]);
+    const clearTimeoutSpy = ctx.clearTimeout as ReturnType<typeof vi.fn>;
+    clearTimeoutSpy.mockClear();
+    loadUrlSpy.mockClear();
+    timers.length = 0;
+    queued.length = 0;
+
+    // Crash #1 schedules timer #1 for generation 20.
+    ctx.mainRendererGone = true;
+    ctx.mainRendererGoneGeneration = 20;
+    (ctx.scheduleMainRendererRecovery as (d: { reason?: string; exitCode?: number }) => void)({ reason: "killed", exitCode: 9 });
+    expect(timers).toHaveLength(1);
+    const staleTimerId = ctx.mainRendererRecoveryTimer;
+
+    // Deep-link navigation during backoff spawns a renderer that immediately crashes again -> generation 21.
+    ctx.mainRendererGone = true;
+    ctx.mainRendererGoneGeneration = 21;
+    (ctx.scheduleMainRendererRecovery as (d: { reason?: string; exitCode?: number }) => void)({ reason: "crashed", exitCode: 1 });
+    expect(clearTimeoutSpy).toHaveBeenCalledWith(staleTimerId);
+    expect(timers).toHaveLength(2);
+
+    // Discard cancelled timer #1; run timer #2 -> MUST recover generation 21 and clear mainRendererGone!
+    timers.shift();
+    timers.shift()!();
+    expect(queued).toHaveLength(1);
+    await queued.shift()!();
+    expect(loadUrlSpy).toHaveBeenCalledWith("http://127.0.0.1:41234/");
+    expect(ctx.mainRendererGone).toBe(false);
   });
 });

@@ -58,6 +58,70 @@ it('retires a crashed editor without waiting for its missing flush callback',asy
  contents.emit('render-process-gone',{}, {reason:'crashed'});
  await manager.prepareToClose();expect(contents.send).not.toHaveBeenCalled();
 });
+it('resolves an in-flight prepareToClose immediately when render-process-gone or destroyed fires mid-flush',async()=>{
+ const {contents,manager,ready}=setup();
+ ready(true);
+ const closing=manager.prepareToClose();
+ expect(contents.send).toHaveBeenCalledWith('arkme-conversation:flush',expect.any(String));
+ contents.emit('render-process-gone',{},{reason:'clean-exit',exitCode:1});
+ await expect(closing).resolves.toBeUndefined();
+ expect(ipcMain.listenerCount('arkme-conversation:flushed')).toBe(0);
+ expect(contents.listenerCount('render-process-gone')).toBe(1);
+ expect(contents.listenerCount('destroyed')).toBe(1);
+ expect(contents.listenerCount('did-start-navigation')).toBe(1);
+
+ // Also verify mid-flush destroyed event resolves without waiting for 5s timeout.
+ ready(true);
+ const closing2=manager.prepareToClose();
+ contents.emit('destroyed');
+ await expect(closing2).resolves.toBeUndefined();
+ expect(ipcMain.listenerCount('arkme-conversation:flushed')).toBe(0);
+});
+it('skips webContents.send when mainFrame is null or webContents is crashed or send throws',async()=>{
+ const {contents,manager,ready}=setup();
+ ready(true);
+ (contents as any).mainFrame=null;
+ await expect(manager.prepareToClose()).resolves.toBeUndefined();
+ expect(contents.send).not.toHaveBeenCalled();
+
+ const frame={url:'http://127.0.0.1:1111/'};
+ (contents as any).mainFrame=frame;
+ (contents as any).isCrashed=()=>true;
+ await expect(manager.prepareToClose()).resolves.toBeUndefined();
+ expect(contents.send).not.toHaveBeenCalled();
+
+ (contents as any).isCrashed=()=>false;
+ contents.send.mockImplementationOnce(()=>{throw new Error('disposed frame');});
+ await expect(manager.prepareToClose()).resolves.toBeUndefined();
+ expect(ipcMain.listenerCount('arkme-conversation:flushed')).toBe(0);
+});
+it('skips a dead main renderer while still flushing a live independent conversation window',async()=>{
+ const mainFrame={url:'http://127.0.0.1:1111/'};
+ const mainContents=Object.assign(new EventEmitter(),{id:7,mainFrame,getURL:()=>mainFrame.url,send:vi.fn()});
+ const main={webContents:mainContents,isDestroyed:()=>false};
+ const childFrame={url:'http://127.0.0.1:1111/?arkmeConversation=1'};
+ const childContents=Object.assign(new EventEmitter(),{id:8,mainFrame:childFrame,getURL:()=>childFrame.url,send:vi.fn()});
+ const child={webContents:childContents,isDestroyed:()=>false};
+ vi.mocked(BrowserWindow.getAllWindows).mockReturnValue([main as any,child as any]);
+ const manager=installConversationWindowIpc({main:()=>main as any,origin:()=> 'http://127.0.0.1:1111',scope:()=> 'profile',preload:()=> 'unused'});
+ // Mark main ready, then crash main with clean-exit (isCrashed stays false).
+ ipcMain.emit('arkme-conversation:flush-ready',{sender:mainContents,senderFrame:mainFrame},true);
+ mainContents.emit('render-process-gone',{},{reason:'clean-exit',exitCode:1});
+ // Register child as an active conversation window by faking manager.isActive via spy? Even cleaner: check main is skipped while another ready window is waited on!
+ const origIsActive=manager.isActive.bind(manager);
+ vi.spyOn(manager,'isActive').mockImplementation(id=>id===8||origIsActive(id));
+ ipcMain.emit('arkme-conversation:flush-ready',{sender:childContents,senderFrame:childFrame},true);
+
+ let settled=false;
+ const closing=manager.prepareToClose().then(()=>{settled=true;});
+ expect(mainContents.send).not.toHaveBeenCalled();
+ expect(childContents.send).toHaveBeenCalledWith('arkme-conversation:flush',expect.any(String));
+ await Promise.resolve();
+ expect(settled).toBe(false);
+ ipcMain.emit('arkme-conversation:flushed',{sender:childContents,senderFrame:childFrame},childContents.send.mock.calls.at(-1)![1],true);
+ await closing;
+ expect(settled).toBe(true);
+});
 it('rejects unconfigured native persistence rather than acknowledging memory-only drafts',async()=>{
  const {event}=setup();
  // Reinstall with a runtime that has not selected its Profile directory yet.
