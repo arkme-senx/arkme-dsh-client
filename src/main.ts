@@ -117,6 +117,7 @@ import {
 } from "./deep-link.js";
 import { DesktopController } from "./desktop-controller.js";
 import { openExternalBrowser, showRecordingLinkError } from "./external-browser.js";
+import { DesktopExternalAiBridge } from "./external-ai-connect.js";
 import { openWorkBuddyConnector } from "./workbuddy-launch.js";
 import { resolveArkmePreloadPath } from "./desktop-capabilities.js";
 import { AppUpdateNoticeCoordinator, registerAppUpdateNoticeIpc, installAppUpdateNoticeStyles } from "./app-update-notice.js";
@@ -834,6 +835,7 @@ function registerApplicationLifecycle(): void {
     appQuitGuard?.handleBeforeQuit(event);
   });
   app.on("will-quit", () => {
+    externalAiBridge.dispose();
     desktopDeviceLock?.close();
     startupDiagnostics.shutdown();
     desktopLocationPermission?.dispose();
@@ -2518,7 +2520,10 @@ async function initializeHarnessRuntime(
       } else {
         harnessAuthSession = authenticated;
         authenticated.signal.addEventListener("abort", () => {
-          if (harnessAuthSession === authenticated) harnessAuthSession = null;
+          if (harnessAuthSession === authenticated) {
+            harnessAuthSession = null;
+            externalAiBridge.dispose();
+          }
         }, { once: true });
       }
     },
@@ -2997,10 +3002,90 @@ ipcMain.handle('arkme-video-clipboard:cancel', (event, requestId: unknown) => {
   if (!scope || !origin || !authenticated) return;
   videoClipboard?.cancel({ sender: event.senderFrame, scope: JSON.stringify([scope.dshHome, origin, videoClipboardSession(authenticated)]) }, requestId);
 });
+function bringArkmeToFront(): void {
+  if (process.platform === "darwin") {
+    app.focus({ steal: true });
+  }
+  focusMainWindow();
+}
+
+const externalAiBridge = new DesktopExternalAiBridge({
+  environment: runtimeEnvironment,
+  openExternal: url => shell.openExternal(url),
+  onAppFocusRequested: bringArkmeToFront
+});
+const isTrustedExternalAiSender = (event: Electron.IpcMainInvokeEvent): boolean => (
+  isCurrentAppUpdateSender(event)
+  && accountScopeReady
+  && activeAccountScope?.owner.kind === "account"
+  && harnessAuthSession !== null
+  && !harnessAuthSession.signal.aborted
+  && !event.sender.isDestroyed()
+  && event.senderFrame !== null
+  && event.senderFrame === event.sender.mainFrame
+  && desktopDeviceLock?.protected !== true
+);
+const makeExternalAiTrustGuard = (event: Electron.IpcMainInvokeEvent) => {
+  if (!isTrustedExternalAiSender(event)) return { isValid: () => false };
+  const expectedScope = activeAccountScope;
+  const expectedOrigin = activeHarnessOrigin;
+  const expectedAuthSession = harnessAuthSession;
+  const expectedFrame = event.senderFrame;
+  const sender = event.sender;
+  return {
+    isValid: () => (
+      accountScopeReady
+      && desktopDeviceLock?.protected !== true
+      && activeHarnessOrigin === expectedOrigin
+      && activeAccountScope === expectedScope
+      && expectedScope?.owner.kind === "account"
+      && expectedAuthSession !== null
+      && harnessAuthSession === expectedAuthSession
+      && !expectedAuthSession.signal.aborted
+      && !sender.isDestroyed()
+      && sender.mainFrame === expectedFrame
+      && isCurrentAppUpdateSender(event)
+    ),
+    ...(expectedAuthSession ? { signal: expectedAuthSession.signal } : {}),
+    watchInvalidation: (onInvalidated: () => void) => {
+      const navigation = (_navEvent: Electron.Event, _url: string, inPlace: boolean, mainFrame: boolean) => {
+        if (mainFrame && !inPlace) onInvalidated();
+      };
+      const destroyed = () => onInvalidated();
+      sender.on("did-start-navigation", navigation);
+      sender.once("destroyed", destroyed);
+      return () => {
+        if (!sender.isDestroyed()) {
+          sender.removeListener("did-start-navigation", navigation);
+          sender.removeListener("destroyed", destroyed);
+        }
+      };
+    }
+  };
+};
 ipcMain.handle("arkme-workbuddy:open-connector", event => openWorkBuddyConnector(
-  isCurrentAppUpdateSender(event) && accountScopeReady && activeAccountScope?.owner.kind === "account"
-    && desktopDeviceLock?.protected !== true,
+  isTrustedExternalAiSender(event),
   url => shell.openExternal(url)
+));
+ipcMain.handle("arkme-external-ai:detect-tools", event => externalAiBridge.detectTools(
+  isTrustedExternalAiSender(event)
+));
+ipcMain.handle("arkme-external-ai:connect-codex", event => externalAiBridge.connectCodex(
+  makeExternalAiTrustGuard(event)
+));
+ipcMain.handle("arkme-external-ai:wait-codex-completion", (event, requestId: unknown) => externalAiBridge.waitCodexCompletion(
+  makeExternalAiTrustGuard(event),
+  requestId
+));
+ipcMain.handle("arkme-external-ai:cancel-codex-connect", (event, requestId: unknown) => externalAiBridge.cancelCodexConnect(
+  isTrustedExternalAiSender(event),
+  requestId
+));
+ipcMain.handle("arkme-external-ai:open-claude-connectors", event => externalAiBridge.openClaudeConnectors(
+  makeExternalAiTrustGuard(event)
+));
+ipcMain.handle("arkme-external-ai:focus-app", event => externalAiBridge.focusApp(
+  isTrustedExternalAiSender(event)
 ));
 ipcMain.handle("arkme-desktop:directory-badge", (event, count: unknown) => (
   isCurrentAppUpdateSender(event) && nativeBadges.applyDirectoryCount(count).accepted
