@@ -2,10 +2,6 @@ packages:
   - .
   - runtime
 
-catalogs:
-  production:
-    '@senguoyun/dsh-arkme': git+ssh://git@github.com/arkme-senx/arkme-dsh-plugin.git#9497ad8f963ca18af9ce8a39664e8fe1faa20a0b
-
 verifyDepsBeforeRun: false
 
 # Shared hardlink metadata changes can trigger Harness hot reloads in another client.
@@ -27,8 +23,6 @@ allowBuilds:
   '@arkme/macos-notification-permission@file:native/macos-notification-permission': true
   '@deepseek-ai/dsh-subprocess-local': true
   '@google/genai': false
-  '@senguoyun/dsh-arkme@git+ssh://git@github.com/arkme-senx/arkme-dsh-plugin.git#9497ad8f963ca18af9ce8a39664e8fe1faa20a0b': true
-  '@senguoyun/dsh-arkme@https://codeload.github.com/arkme-senx/arkme-dsh-plugin/tar.gz/9497ad8f963ca18af9ce8a39664e8fe1faa20a0b': true
   electron: true
   electron-winstaller: false
   esbuild: true

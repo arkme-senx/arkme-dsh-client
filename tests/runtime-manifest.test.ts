@@ -3,7 +3,7 @@ import path from "node:path";
 import { describe, expect, test } from "vitest";
 
 describe("standalone Harness runtime", () => {
-  test("pins the selected Harness release, the production Arkme plugin, and its package manager", async () => {
+  test("pins the selected Harness release and its package manager without embedding the Arkme plugin", async () => {
     const manifestPath = path.join(process.cwd(), "runtime", "package.json");
     const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as {
       dependencies?: Record<string, string>;
@@ -31,7 +31,6 @@ describe("standalone Harness runtime", () => {
       "@deepseek-ai/dsh-system-prompt": "0.2.1-rc.2",
       "@deepseek-ai/dsh-tools": "0.2.1-rc.2",
       "@deepseek-ai/schemastery": "3.18.5",
-      "@senguoyun/dsh-arkme": "catalog:production",
       "ali-oss": "6.23.0",
       "js-yaml": "4.2.0",
       "pnpm": "11.19.0",

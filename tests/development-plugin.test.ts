@@ -22,13 +22,11 @@ describe("development plugin selection", () => {
   test("uses an explicit valid local plugin path", async () => {
     const projectRoot = await createProject();
     const localPlugin = await createPlugin(projectRoot, "plugin");
-    const installedPlugin = await createPlugin(projectRoot, "installed", "0.1.7");
 
     const selected = await resolveDevelopmentPlugin({
       projectRoot,
       workingDirectory: process.cwd(),
-      environment: { ARKME_PLUGIN_PATH: localPlugin },
-      resolveInstalledPlugin: () => installedPlugin
+      environment: { ARKME_PLUGIN_PATH: localPlugin }
     });
 
     expect(selected).toEqual({
@@ -47,32 +45,22 @@ describe("development plugin selection", () => {
     const selected = await resolveDevelopmentPlugin({
       projectRoot,
       workingDirectory: callerDirectory,
-      environment: { ARKME_PLUGIN_PATH: "plugin" },
-      resolveInstalledPlugin: () => {
-        throw new Error("installed fallback must not be used");
-      }
+      environment: { ARKME_PLUGIN_PATH: "plugin" }
     });
 
     expect(selected.path).toBe(localPlugin);
     expect(selected.source).toBe("local");
   });
 
-  test("rejects a missing explicit path without using the installed fallback", async () => {
+  test("rejects a missing explicit path", async () => {
     const projectRoot = await createProject();
-    let fallbackCalls = 0;
     const missingPath = path.join(projectRoot, "missing-plugin");
 
     await expect(resolveDevelopmentPlugin({
       projectRoot,
       workingDirectory: projectRoot,
-      environment: { ARKME_PLUGIN_PATH: "missing-plugin" },
-      resolveInstalledPlugin: () => {
-        fallbackCalls += 1;
-        return path.join(projectRoot, "installed");
-      }
+      environment: { ARKME_PLUGIN_PATH: "missing-plugin" }
     })).rejects.toThrow(`ARKME_PLUGIN_PATH points to an invalid plugin: ${missingPath}`);
-
-    expect(fallbackCalls).toBe(0);
   });
 
   test("uses the sibling plugin when no explicit path is set", async () => {
@@ -84,41 +72,28 @@ describe("development plugin selection", () => {
     const selected = await resolveDevelopmentPlugin({
       projectRoot,
       workingDirectory: projectRoot,
-      environment: {},
-      resolveInstalledPlugin: () => {
-        throw new Error("installed fallback must not be used");
-      }
+      environment: {}
     });
 
     expect(selected).toEqual({ path: siblingPlugin, source: "local", version: "0.1.8" });
   });
 
-  test("uses the installed production plugin when no sibling is available", async () => {
+  test("fails with clear instructions when neither ARKME_PLUGIN_PATH nor sibling checkout exists", async () => {
     const projectRoot = await createProject();
-    const installedPlugin = await createPlugin(projectRoot, "installed", "0.1.7");
 
-    const selected = await resolveDevelopmentPlugin({
+    await expect(resolveDevelopmentPlugin({
       projectRoot,
       workingDirectory: projectRoot,
-      environment: {},
-      resolveInstalledPlugin: () => installedPlugin
-    });
-
-    expect(selected).toEqual({
-      path: installedPlugin,
-      source: "production",
-      version: "0.1.7"
-    });
+      environment: {}
+    })).rejects.toThrow("Arkme plugin not found. Set ARKME_PLUGIN_PATH");
   });
 
-  test("refuses an installed production fallback for a packaged test application", async () => {
+  test("refuses test packaging when no local Arkme plugin is available", async () => {
     const projectRoot = await createProject();
-    const installedPlugin = await createPlugin(projectRoot, "installed", "0.1.7");
     await expect(resolveLocalTestPlugin({
       projectRoot,
       workingDirectory: projectRoot,
-      environment: {},
-      resolveInstalledPlugin: () => installedPlugin
+      environment: {}
     })).rejects.toThrow("Test packaging requires a local Arkme plugin");
   });
 
@@ -133,10 +108,7 @@ describe("development plugin selection", () => {
     await expect(resolveDevelopmentPlugin({
       projectRoot,
       workingDirectory: projectRoot,
-      environment: { ARKME_PLUGIN_PATH: localPlugin },
-      resolveInstalledPlugin: () => {
-        throw new Error("installed fallback must not be used");
-      }
+      environment: { ARKME_PLUGIN_PATH: localPlugin }
     })).rejects.toThrow(`Invalid Arkme plugin at ${localPlugin}`);
   });
 
@@ -147,10 +119,7 @@ describe("development plugin selection", () => {
     await expect(resolveDevelopmentPlugin({
       projectRoot,
       workingDirectory: projectRoot,
-      environment: { ARKME_PLUGIN_PATH: localPlugin },
-      resolveInstalledPlugin: () => {
-        throw new Error("installed fallback must not be used");
-      }
+      environment: { ARKME_PLUGIN_PATH: localPlugin }
     })).resolves.toEqual({ path: localPlugin, source: "local", version: "0.1.8" });
   });
 
@@ -164,9 +133,6 @@ describe("development plugin selection", () => {
       projectRoot,
       workingDirectory: projectRoot,
       environment: { ARKME_PLUGIN_PATH: localPlugin },
-      resolveInstalledPlugin: () => {
-        throw new Error("installed fallback must not be used");
-      },
       pnpmExecutable: "pnpm-test",
       electronExecutable: "electron-test",
       log: () => {},
@@ -180,52 +146,25 @@ describe("development plugin selection", () => {
 
     expect(calls).toEqual([]);
   });
-
-  test("rejects an installed plugin whose generated build output is incomplete", async () => {
-    const projectRoot = await createProject();
-    const installedPlugin = await createPlugin(projectRoot, "installed", "0.1.8", undefined, false);
-
-    await expect(resolveDevelopmentPlugin({
-      projectRoot,
-      workingDirectory: projectRoot,
-      environment: {},
-      resolveInstalledPlugin: () => installedPlugin
-    })).rejects.toThrow(`Invalid Arkme plugin at ${installedPlugin}`);
-  });
-
-  test.each([
-    "cordis.patch.yml",
-    "lib/index.js",
-    "lib/client.js"
-  ])("rejects an installed plugin whose %s is a directory", async (relativePath) => {
-    const projectRoot = await createProject();
-    const installedPlugin = await createPlugin(projectRoot, "installed", "0.1.7");
-    await replaceFileWithDirectory(path.join(installedPlugin, relativePath));
-
-    await expect(resolveDevelopmentPlugin({
-      projectRoot,
-      workingDirectory: projectRoot,
-      environment: {},
-      resolveInstalledPlugin: () => installedPlugin
-    })).rejects.toThrow(`required path is not a regular file: ${relativePath}`);
-  });
 });
 
 describe("development commands", () => {
   test("never launches Electron after a failed real-runtime compatibility check", async () => {
     const projectRoot = await createProject();
-    const installedPlugin = await createPlugin(projectRoot, "installed");
+    const localPlugin = await createPlugin(projectRoot, "plugin");
     const calls: string[] = [];
     await expect(runDevelopment({
-      projectRoot, workingDirectory: projectRoot, environment: {},
-      resolveInstalledPlugin: () => installedPlugin,
-      electronExecutable: "electron-test", log: () => {},
+      projectRoot,
+      workingDirectory: projectRoot,
+      environment: { ARKME_PLUGIN_PATH: localPlugin },
+      electronExecutable: "electron-test",
+      log: () => {},
       runCommand: async command => {
         calls.push(command.command);
         return { code: command.args.includes("--harness") ? 1 : 0, signal: null };
       }
-    })).rejects.toThrow('verify-electron-runtime.mjs');
-    expect(calls).not.toContain('electron-test');
+    })).rejects.toThrow("verify-electron-runtime.mjs");
+    expect(calls).not.toContain("electron-test");
   });
 
   test("builds the local plugin before compiling and launching Harness", () => {
@@ -270,22 +209,6 @@ describe("development commands", () => {
     });
   });
 
-  test("leaves child environments undefined when no custom environment is provided", () => {
-    const commands = buildDevelopmentCommands({
-      projectRoot: "/harness",
-      plugin: { path: "/installed/arkme", source: "production", version: "0.1.7" },
-      pnpmExecutable: "pnpm",
-      electronExecutable: "electron"
-    });
-
-    expect(commands.map((command) => command.environment)).toEqual([
-      undefined,
-      undefined,
-      undefined,
-      undefined
-    ]);
-  });
-
   test("inherits the parent environment when adding the local plugin path to Electron", () => {
     vi.stubEnv("HARNESS_PARENT_ENV_TEST", "inherited");
     try {
@@ -311,29 +234,6 @@ describe("development commands", () => {
     }
   });
 
-  test("omits the plugin build and preserves the custom environment for production fallback", () => {
-    const commands = buildDevelopmentCommands({
-      projectRoot: "/harness",
-      environment: { PATH: "/bin" },
-      plugin: { path: "/installed/arkme", source: "production", version: "0.1.7" },
-      pnpmExecutable: "pnpm",
-      electronExecutable: "electron"
-    });
-
-    expect(commands.map(({ command, args }) => [command, args])).toEqual([
-      ["pnpm", ["exec", "tsc", "-p", "tsconfig.build.json"]],
-      [process.execPath, ["scripts/verify-electron-runtime.mjs", "--harness"]],
-      [process.execPath, ["scripts/copy-static.mjs"]],
-      ["electron", ["."]]
-    ]);
-    expect(commands.map((command) => command.environment)).toEqual([
-      { PATH: "/bin" },
-      { PATH: "/bin" },
-      { PATH: "/bin" },
-      { PATH: "/bin" }
-    ]);
-  });
-
   test("runs the local workflow in order and rejects a failed command", async () => {
     const projectRoot = await createProject();
     const localPlugin = await createPlugin(projectRoot, "plugin", "0.1.8", undefined, false);
@@ -343,9 +243,6 @@ describe("development commands", () => {
       projectRoot,
       workingDirectory: projectRoot,
       environment: { ARKME_PLUGIN_PATH: localPlugin },
-      resolveInstalledPlugin: () => {
-        throw new Error("installed fallback must not be used");
-      },
       pnpmExecutable: "pnpm-test",
       electronExecutable: "electron-test",
       log: () => {},
@@ -378,9 +275,6 @@ describe("development commands", () => {
         projectRoot,
         workingDirectory: projectRoot,
         environment: { ARKME_PLUGIN_PATH: localPlugin },
-        resolveInstalledPlugin: () => {
-          throw new Error("installed fallback must not be used");
-        },
         pnpmExecutable: "pnpm-test",
         electronExecutable: "electron-test",
         runCommand: async () => ({ code: 0, signal: null })
@@ -394,39 +288,15 @@ describe("development commands", () => {
     }
   });
 
-  test("logs the selected production fallback plugin by default", async () => {
-    const projectRoot = await createProject();
-    const installedPlugin = await createPlugin(projectRoot, "installed", "0.1.7");
-    const consoleLog = vi.spyOn(console, "log").mockImplementation(() => {});
-    try {
-      await runDevelopment({
-        projectRoot,
-        workingDirectory: projectRoot,
-        environment: {},
-        resolveInstalledPlugin: () => installedPlugin,
-        pnpmExecutable: "pnpm-test",
-        electronExecutable: "electron-test",
-        runCommand: async () => ({ code: 0, signal: null })
-      });
-
-      expect(consoleLog).toHaveBeenCalledWith(
-        `Using production Arkme plugin 0.1.7 at ${installedPlugin}`
-      );
-    } finally {
-      consoleLog.mockRestore();
-    }
-  });
-
   test("stays silent when an empty logger is injected", async () => {
     const projectRoot = await createProject();
-    const installedPlugin = await createPlugin(projectRoot, "installed", "0.1.7");
+    const localPlugin = await createPlugin(projectRoot, "plugin");
     const consoleLog = vi.spyOn(console, "log").mockImplementation(() => {});
     try {
       await runDevelopment({
         projectRoot,
         workingDirectory: projectRoot,
-        environment: {},
-        resolveInstalledPlugin: () => installedPlugin,
+        environment: { ARKME_PLUGIN_PATH: localPlugin },
         pnpmExecutable: "pnpm-test",
         electronExecutable: "electron-test",
         log: () => {},
@@ -448,9 +318,6 @@ describe("development commands", () => {
       projectRoot,
       workingDirectory: projectRoot,
       environment: { ARKME_PLUGIN_PATH: localPlugin },
-      resolveInstalledPlugin: () => {
-        throw new Error("installed fallback must not be used");
-      },
       pnpmExecutable: "pnpm-test",
       electronExecutable: "electron-test",
       log: () => {},
@@ -477,9 +344,6 @@ describe("development commands", () => {
       projectRoot,
       workingDirectory: projectRoot,
       environment: { ARKME_PLUGIN_PATH: localPlugin },
-      resolveInstalledPlugin: () => {
-        throw new Error("installed fallback must not be used");
-      },
       pnpmExecutable: "pnpm-test",
       electronExecutable: "electron-test",
       log: () => {},
@@ -505,17 +369,20 @@ describe("development commands", () => {
 
   test("reports a failed command with its command, code, and signal", async () => {
     const projectRoot = await createProject();
-    const installedPlugin = await createPlugin(projectRoot, "installed");
+    const localPlugin = await createPlugin(projectRoot, "plugin");
 
     await expect(runDevelopment({
       projectRoot,
       workingDirectory: projectRoot,
-      environment: {},
-      resolveInstalledPlugin: () => installedPlugin,
+      environment: { ARKME_PLUGIN_PATH: localPlugin },
       pnpmExecutable: "pnpm-test",
       electronExecutable: "electron-test",
       log: () => {},
-      runCommand: async () => ({ code: 2, signal: "SIGTERM" })
+      runCommand: async (command) => (
+        command.args[0] === "exec"
+          ? { code: 2, signal: "SIGTERM" }
+          : { code: 0, signal: null }
+      )
     })).rejects.toThrow("Command failed: pnpm-test exec tsc -p tsconfig.build.json (code 2, signal SIGTERM)");
   });
 });

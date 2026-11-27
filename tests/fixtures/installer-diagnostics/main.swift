@@ -36,3 +36,8 @@ let scrubbed=InstallerDiagnostics.scrub(pathFixture.input,limit:12000)
 for value in pathFixture.keep {require(scrubbed.contains(value),"lost context: \(value) in \(scrubbed)")}
 for value in pathFixture.hide {require(!scrubbed.contains(value),"leaked: \(value)")}
 require(InstallerDiagnostics.scrub(scrubbed,limit:12000)==scrubbed,"not idempotent")
+
+let signature = "[signature-diagnostic] request=fixture outcome=timeout stage=codesign-verify-deep-strict"
+let longTimings = (0..<100).map { "[jiwo-timing] stage=fixture-\($0) " + String(repeating: "x", count: 300) }
+let diagnosticLog = InstallerDiagnostics.scrub(InstallerDiagnostics.reportLog([signature] + longTimings), limit: 12000)
+require(diagnosticLog.hasPrefix(signature), "timeout progress lost to timing truncation")
