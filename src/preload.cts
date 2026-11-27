@@ -505,6 +505,7 @@ contextBridge.exposeInMainWorld("arkmeExternalAi", Object.freeze({
     codexCli: boolean;
     claudeCodeCli: boolean;
     antigravityApp: boolean;
+    todayApp: boolean;
     codexMcpUrl: string;
   }>,
   connectCodex: () => ipcRenderer.invoke("arkme-external-ai:connect-codex") as Promise<
@@ -522,6 +523,11 @@ contextBridge.exposeInMainWorld("arkmeExternalAi", Object.freeze({
   cancelCodexConnect: (requestId?: string) => ipcRenderer.invoke("arkme-external-ai:cancel-codex-connect", requestId) as Promise<boolean>,
   openClaudeConnectors: () => ipcRenderer.invoke("arkme-external-ai:open-claude-connectors") as Promise<
     | { status: "launched" }
+    | { status: "unavailable" }
+  >,
+  openTodayConnector: () => ipcRenderer.invoke("arkme-external-ai:open-today-connector") as Promise<
+    | { status: "launched" }
+    | { status: "not-installed" }
     | { status: "unavailable" }
   >,
   focusApp: () => ipcRenderer.invoke("arkme-external-ai:focus-app") as Promise<boolean>

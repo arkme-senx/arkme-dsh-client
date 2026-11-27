@@ -3084,6 +3084,9 @@ ipcMain.handle("arkme-external-ai:cancel-codex-connect", (event, requestId: unkn
 ipcMain.handle("arkme-external-ai:open-claude-connectors", event => externalAiBridge.openClaudeConnectors(
   makeExternalAiTrustGuard(event)
 ));
+ipcMain.handle("arkme-external-ai:open-today-connector", event => externalAiBridge.openTodayConnector(
+  makeExternalAiTrustGuard(event)
+));
 ipcMain.handle("arkme-external-ai:focus-app", event => externalAiBridge.focusApp(
   isTrustedExternalAiSender(event)
 ));
