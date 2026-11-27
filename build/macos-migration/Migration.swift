@@ -6,6 +6,11 @@ final class MigrationTimer {
     private static let lock = NSLock()
     private static var storage: [String] = []
     static var records: [String] { lock.lock(); defer { lock.unlock() }; return storage }
+    static func diagnostic(_ line: String) {
+        lock.lock(); defer { lock.unlock() }
+        storage.append(line)
+        FileHandle.standardError.write(Data((line + "\n").utf8))
+    }
     private let start = DispatchTime.now().uptimeNanoseconds
     private let stage: String
     private let id = UUID().uuidString

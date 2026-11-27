@@ -36,6 +36,10 @@ test.skipIf(process.platform !== "darwin")("native installer compiles against ge
         "-module-cache-path", path.join(root, "modules"), "build/macos-migration/Migration.swift",
         "build/macos-migration/System.swift", "build/macos-migration/Diagnostics.swift", "build/macos-migration/main.swift", metadata],
       { timeout: 120_000, encoding: "utf8" });
+      execFileSync("/usr/bin/xcrun", ["swiftc", "-typecheck", "-target", `${arch}-apple-macos12.0`,
+        "-module-cache-path", path.join(root, "modules"), "build/macos-migration/Migration.swift",
+        "build/macos-migration/System.swift", "build/macos-migration/SignatureVerifierMain.swift"],
+      { timeout: 120_000, encoding: "utf8" });
     }
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -53,6 +57,7 @@ test.skipIf(process.platform !== "darwin")("native signature verification is lau
     const run = spawnSync(binary, [], { timeout: 30_000, encoding: "utf8" });
     expect(run.status, `${run.stdout}\n${run.stderr}`).toBe(0);
     expect(run.stdout).toContain("2 signature verification scenarios passed");
+    expect(run.stdout).toContain("signature progress diagnostics scenarios passed");
   } finally {
     await rm(root, { recursive: true, force: true });
   }
