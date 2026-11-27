@@ -248,6 +248,29 @@ describe("DesktopExternalAiBridge", () => {
     });
     expect(winTodayBridge.detectTools(true).todayApp).toBe(true);
     await expect(winTodayBridge.openTodayConnector(true)).resolves.toEqual({ status: "not-installed" });
+
+    // Non-PROD or custom OpenAPI environments must refuse launching the PROD-only Today built-in connector
+    const nonProdOpened: string[] = [];
+    const testTodayBridge = new DesktopExternalAiBridge({
+      environment: "test",
+      platform: "darwin",
+      homeDir: "/Users/alice",
+      openExternal: async url => { nonProdOpened.push(url); },
+      resolveExecutable: () => null,
+      pathExists: target => target === "/Applications/Today.app"
+    });
+    await expect(testTodayBridge.openTodayConnector(true)).resolves.toEqual({ status: "unavailable" });
+    const customOriginTodayBridge = new DesktopExternalAiBridge({
+      environment: "prod",
+      openApiBaseUrl: "https://custom-openapi.example.com",
+      platform: "darwin",
+      homeDir: "/Users/alice",
+      openExternal: async url => { nonProdOpened.push(url); },
+      resolveExecutable: () => null,
+      pathExists: target => target === "/Applications/Today.app"
+    });
+    await expect(customOriginTodayBridge.openTodayConnector(true)).resolves.toEqual({ status: "unavailable" });
+    expect(nonProdOpened).toEqual([]);
   });
 
   it("safely parses TOML variants, multiline strings, and validates required OAuth PKCE authorize URL fields", () => {
