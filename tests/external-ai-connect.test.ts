@@ -270,6 +270,16 @@ describe("DesktopExternalAiBridge", () => {
       pathExists: target => target === "/Applications/Today.app"
     });
     await expect(customOriginTodayBridge.openTodayConnector(true)).resolves.toEqual({ status: "unavailable" });
+    const mismatchedEnvTodayBridge = new DesktopExternalAiBridge({
+      environment: "test",
+      openApiBaseUrl: "https://openapi.jotmo.cc",
+      platform: "darwin",
+      homeDir: "/Users/alice",
+      openExternal: async url => { nonProdOpened.push(url); },
+      resolveExecutable: () => null,
+      pathExists: target => target === "/Applications/Today.app"
+    });
+    await expect(mismatchedEnvTodayBridge.openTodayConnector(true)).resolves.toEqual({ status: "unavailable" });
     expect(nonProdOpened).toEqual([]);
   });
 

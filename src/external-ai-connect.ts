@@ -1284,7 +1284,7 @@ export class DesktopExternalAiBridge {
 
   async openTodayConnector(trusted: ExternalAiTrustCheck): Promise<ExternalAiConnectOutcome> {
     if (!evaluateTrust(trusted)) return { status: "unavailable" };
-    if (externalAiMcpUrl(this.environment, this.openApiBaseUrl) !== MCP_URLS.prod) {
+    if (this.environment !== "prod" || externalAiMcpUrl(this.environment, this.openApiBaseUrl) !== MCP_URLS.prod) {
       return { status: "unavailable" };
     }
     try {
