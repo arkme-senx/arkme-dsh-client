@@ -146,3 +146,39 @@ try check(MigrationDiscovery.isCandidate(adhocProduction, target: target), "ad-h
 let script = identityRoot.appendingPathComponent("failure.applescript")
 try MigrationFailurePresentation.dialogScript.write(to: script, atomically: true, encoding: .utf8)
 try command("/usr/bin/osacompile", ["-o", identityRoot.appendingPathComponent("failure.scpt").path, script.path])
+
+// Progress survives without a final result (the timeout diagnostic blind spot).
+let progress = identityRoot.appendingPathComponent("progress.json")
+SignatureProgress.configure(progress, requestID: request.nonce)
+SignatureProgress.record("worker-ready", pid: 123)
+SignatureProgress.record("codesign-verify-deep-strict")
+let pending = SignatureProgress.read(progress, requestID: request.nonce)
+try check(pending.contains("worker-ready") && pending.contains("codesign-verify-deep-strict"), "in-flight stages must be readable before result exists")
+try check(SignatureProgress.read(progress, requestID: "wrong") == "progress=unavailable", "mismatched request must never be attributed")
+try check((try FileManager.default.attributesOfItem(atPath: progress.path)[.posixPermissions] as? NSNumber)?.intValue == 0o600, "progress must be private")
+do { try command("/bin/sh", ["-c", "exit 7"]) } catch {}
+try check(SignatureProgress.read(progress, requestID: request.nonce).contains("status=7"), "failed subprocess exit must survive")
+// Observe a real in-flight child before it returns, without a final result file.
+let finishedCommand = DispatchSemaphore(value: 0)
+DispatchQueue.global().async {
+    _ = try? command("/bin/sleep", ["1"])
+    finishedCommand.signal()
+}
+var observedRunning = false
+for _ in 0..<100 {
+    let value = SignatureProgress.read(progress, requestID: request.nonce)
+    if value.components(separatedBy: " | ").last?.contains("stage=command-started") == true {
+        observedRunning = true; break
+    }
+    usleep(5_000)
+}
+try check(observedRunning, "running subprocess must be visible before it completes")
+try check(finishedCommand.wait(timeout: .now() + 5) == .success, "fixture child did not finish")
+for _ in 0..<40 { SignatureProgress.record("fixture") }
+let snapshot = try JSONDecoder().decode(SignatureProgress.Snapshot.self, from: Data(contentsOf: progress))
+try check(snapshot.entries.count == 24, "progress must stay bounded")
+try Data("invalid".utf8).write(to: progress)
+try check(SignatureProgress.read(progress, requestID: request.nonce) == "progress=unavailable", "corrupt progress must not obscure original error")
+SignatureProgress.configure(identityRoot.appendingPathComponent("absent/progress"), requestID: request.nonce)
+SignatureProgress.record("unwritable") // Logging failure must not affect verification.
+print("signature progress diagnostics scenarios passed")

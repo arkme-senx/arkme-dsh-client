@@ -4,6 +4,39 @@ import Darwin
 import CoreFoundation
 import SystemConfiguration
 
+// Only fixed stage names and numeric process/status values are persisted. No paths or command output.
+enum SignatureProgress {
+    private static let lock = NSLock()
+    private static var destination: URL?
+    private static var nonce = ""
+    private static var started = DispatchTime.now().uptimeNanoseconds
+    private static var entries: [String] = []
+    static func configure(_ url: URL, requestID: String) {
+        lock.lock(); defer { lock.unlock() }
+        destination = url; nonce = requestID; entries = []; started = DispatchTime.now().uptimeNanoseconds
+    }
+    static func record(_ stage: String, pid: Int32 = 0, status: Int32 = 0) {
+        lock.lock(); defer { lock.unlock() }
+        guard let destination else { return }
+        let ms = (DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
+        entries.append("stage=\(stage) elapsed_ms=\(ms) pid=\(pid) status=\(status)")
+        entries = Array(entries.suffix(24))
+        // Diagnostics are best effort and must never change verification decisions.
+        if let data = try? JSONEncoder().encode(Snapshot(nonce: nonce, entries: entries)) {
+            try? data.write(to: destination, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
+        }
+    }
+    struct Snapshot: Codable { let nonce: String; let entries: [String] }
+    static func read(_ url: URL, requestID: String) -> String {
+        guard let data = try? Data(contentsOf: url), data.count <= 16384,
+              let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data), snapshot.nonce == requestID else {
+            return "progress=unavailable"
+        }
+        return snapshot.entries.joined(separator: " | ")
+    }
+}
+
 @discardableResult
 func command(_ executable: String, _ arguments: [String]) throws -> String {
         let timer = MigrationTimer("command \(URL(fileURLWithPath: executable).lastPathComponent)"); defer { timer.finish() }
@@ -15,9 +48,14 @@ func command(_ executable: String, _ arguments: [String]) throws -> String {
     let pipe = Pipe()
     process.standardOutput = pipe
     process.standardError = pipe
-    try process.run()
+    do { try process.run() } catch {
+        SignatureProgress.record("command-spawn-failed", status: Int32(clamping: (error as NSError).code))
+        throw error
+    }
+    SignatureProgress.record("command-started", pid: process.processIdentifier)
     let bytes = pipe.fileHandleForReading.readDataToEndOfFile()
     process.waitUntilExit()
+    SignatureProgress.record("command-exited", pid: process.processIdentifier, status: process.terminationStatus)
     guard process.terminationStatus == 0 else {
         throw MigrationError("\(URL(fileURLWithPath: executable).lastPathComponent) failed (\(process.terminationStatus)): \(String(decoding: bytes, as: UTF8.self).prefix(8192))")
     }
@@ -88,21 +126,35 @@ enum OneShotSignatureVerification {
         request.quitApplications = quitApplications
         let requestURL = root.appendingPathComponent("signature-\(request.nonce)-request.json")
         let resultURL = root.appendingPathComponent("signature-\(request.nonce)-result.json")
+        let progressURL = resultURL.appendingPathExtension("progress")
         let jobURL = root.appendingPathComponent("signature-\(request.nonce).plist")
         let job = try job(request: request, helper: helper, requestURL: requestURL, resultURL: resultURL)
         guard FileManager.default.isExecutableFile(atPath: helper.path) else { throw MigrationError("Signature verification helper is unavailable") }
         try persist(JSONEncoder().encode(request), at: requestURL)
         try persist(try propertyList(job), at: jobURL)
         var bootstrapped = false
+        let targetKind = application.lastPathComponent.hasPrefix(".jiwo-") ? "staged" : (application.path == "/Applications/即我.app" ? "installed" : "discovered")
+        let waitingStart = DispatchTime.now().uptimeNanoseconds
+        var bootstrapMs: UInt64 = 0
+        var polls = 0
+        var outcome = "error"
+        let pollLimit = quitApplications == nil ? 300 : 4200
         defer {
+            let elapsed = (DispatchTime.now().uptimeNanoseconds - waitingStart) / 1_000_000
+            // Capture before bootout removes the still-running worker.
+            let progress = SignatureProgress.read(progressURL, requestID: request.nonce)
+            MigrationTimer.diagnostic("[signature-diagnostic] request=\(request.nonce) target=\(targetKind) outcome=\(outcome) bootstrapped=\(bootstrapped) bootstrap_ms=\(bootstrapMs) result_present=\(FileManager.default.fileExists(atPath: resultURL.path)) polls=\(polls)/\(pollLimit) sleep_ms=100 elapsed_ms=\(elapsed) \(progress)")
             if bootstrapped { _ = try? command("/bin/launchctl", ["bootout", "system", jobURL.path]) }
             try? FileManager.default.removeItem(at: requestURL)
             try? FileManager.default.removeItem(at: resultURL)
             try? FileManager.default.removeItem(at: jobURL)
+            try? FileManager.default.removeItem(at: progressURL)
         }
         try command("/bin/launchctl", ["bootstrap", "system", jobURL.path])
         bootstrapped = true
-        for _ in 0..<(quitApplications == nil ? 300 : 4200) {
+        bootstrapMs = (DispatchTime.now().uptimeNanoseconds - waitingStart) / 1_000_000
+        for _ in 0..<pollLimit {
+            polls += 1
             if FileManager.default.fileExists(atPath: resultURL.path) {
                 let result = try JSONDecoder().decode(SignatureVerificationResult.self, from: Data(contentsOf: resultURL))
                 guard result.schema == 1, result.nonce == request.nonce, result.identity == request.identity else {
@@ -112,10 +164,12 @@ enum OneShotSignatureVerification {
                 for line in result.timings ?? [] { FileHandle.standardError.write(Data((line + "\n").utf8)) }
                 if let error = result.error { throw MigrationError("Application signature verification failed [\(application.path)]: \(error)") }
                 guard let info = result.application else { throw MigrationError("Signature verification returned no application identity") }
+                outcome = "success"
                 return info
             }
             usleep(100_000)
         }
+        outcome = "timeout"
         throw MigrationError("Signature verification service timed out")
     }
 }
@@ -173,7 +227,8 @@ enum DirectSignatureInspection {
     static func inspect(_ url: URL, requirement: String, verifySignature: Bool = true) throws -> AppIdentity {
         let timer = MigrationTimer("\(verifySignature ? "signature-check" : "metadata-check") \(url.path)"); defer { timer.finish() }
         let files = FileManager.default
-        if verifySignature { try command("/usr/bin/codesign", ["--verify", "--deep", "--strict", "-R", requirement, url.path]) }
+        if verifySignature { SignatureProgress.record("codesign-verify-deep-strict"); try command("/usr/bin/codesign", ["--verify", "--deep", "--strict", "-R", requirement, url.path]) }
+        SignatureProgress.record("codesign-metadata")
         let output = try command("/usr/bin/codesign", ["-dv", "--verbose=4", url.path])
         func field(_ key: String) -> String? {
             output.split(separator: "\n").first(where: { $0.hasPrefix(key + "=") }).map { String($0.dropFirst(key.count + 1)) }
@@ -181,6 +236,7 @@ enum DirectSignatureInspection {
         guard field("Signature") != "adhoc", let team = field("TeamIdentifier"), team != "not set" else {
             throw MigrationError("Application requires an Apple team signature")
         }
+        SignatureProgress.record("bundle-metadata")
         let infoURL = url.appendingPathComponent("Contents/Info.plist")
         guard let info = try PropertyListSerialization.propertyList(from: Data(contentsOf: infoURL), format: nil) as? [String: Any],
               let id = info["CFBundleIdentifier"] as? String, id == field("Identifier"),

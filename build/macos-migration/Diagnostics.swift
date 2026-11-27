@@ -130,11 +130,16 @@ enum InstallerDiagnostics {
             }
         }
     }
+    static func reportLog(_ records: [String]) -> String {
+        let signatures = records.filter { $0.hasPrefix("[signature-diagnostic]") }
+        let timings = records.filter { !$0.hasPrefix("[signature-diagnostic]") }
+        return (signatures.suffix(4) + timings.suffix(80)).joined(separator: "\n")
+    }
     static func complete(version: String, build: Int, stage: String, result: String, recovery: String, details: String, elapsed: Int, records: [String]) {
         let code = result == "success" ? "NONE" : (details.localizedCaseInsensitiveContains("cancel") || details.contains("取消") ? "CANCELLED" : (details.localizedCaseInsensitiveContains("signature") || details.contains("签名") ? "SIGNATURE_CHECK_FAILED" : "INSTALL_FAILED"))
         let report = InstallerDiagnostic(version: version, build: build, stage: stage,
             result: code == "CANCELLED" ? "cancelled" : result, error_code: code, recovery: recovery,
-            elapsed_ms: elapsed, details: details, log: details + "\n" + records.suffix(80).joined(separator: "\n"))
+            elapsed_ms: elapsed, details: details, log: details + "\n" + reportLog(records))
         // No diagnostic failure can change the installer's completion or rollback result.
         try? deliver(report, directory: URL(fileURLWithPath: "/Library/Application Support/cc.jiwo.installer/reports"), send: send)
     }

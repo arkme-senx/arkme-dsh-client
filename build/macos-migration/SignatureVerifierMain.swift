@@ -28,23 +28,30 @@ struct SignatureVerifierMain {
                   resultURL.lastPathComponent == "signature-\(request.nonce)-result.json" else {
                 throw MigrationError("Invalid signature verification request")
             }
+            SignatureProgress.configure(resultURL.appendingPathExtension("progress"), requestID: request.nonce)
+            SignatureProgress.record("worker-ready", pid: getpid())
             do {
+                SignatureProgress.record("identity-check")
                 let application = URL(fileURLWithPath: request.application)
                 guard try canonicalApplicationPath(application).path == application.path,
                       try FileIdentity(application) == request.identity else {
                     throw MigrationError("Application changed before signature verification")
                 }
                 let info = try DirectSignatureInspection.inspect(application, requirement: request.requirement)
+                SignatureProgress.record("inspection-completed")
                 if let paths = request.quitApplications {
+                    SignatureProgress.record("quit-applications")
                     let applications = try ExitVerification.verify(paths: paths, anchor: application, identity: info) { urls in
                         try ParallelInspection.inspect(urls) { try DirectSignatureInspection.inspect($0, requirement: request.requirement) }
                     }
                     guard try FileIdentity(application) == request.identity else { throw MigrationError("Application changed before exit request") }
                     try GracefulExit.request(applications)
                 }
+                SignatureProgress.record("result-write")
                 try writeSignatureResult(SignatureVerificationResult(schema: 1, nonce: request.nonce, identity: request.identity,
                                                                      application: info, error: nil), to: resultURL)
             } catch {
+                SignatureProgress.record("verification-failed", status: Int32(clamping: (error as NSError).code))
                 try writeSignatureResult(SignatureVerificationResult(schema: 1, nonce: request.nonce, identity: request.identity,
                                                                      application: nil, error: String(describing: error)), to: resultURL)
             }
