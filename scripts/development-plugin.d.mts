@@ -1,6 +1,6 @@
 export interface DevelopmentPlugin {
   path: string;
-  source: "local" | "production";
+  source: "local";
   version: string;
 }
 
@@ -15,15 +15,13 @@ export function resolveDevelopmentPlugin(options: {
   projectRoot: string;
   workingDirectory: string;
   environment: Record<string, string | undefined>;
-  resolveInstalledPlugin: () => string | Promise<string>;
 }): Promise<DevelopmentPlugin>;
 
 export function resolveLocalTestPlugin(options: {
   projectRoot: string;
   workingDirectory: string;
   environment: Record<string, string | undefined>;
-  resolveInstalledPlugin?: () => string | Promise<string>;
-}): Promise<DevelopmentPlugin & { source: "local" }>;
+}): Promise<DevelopmentPlugin>;
 
 export function buildDevelopmentCommands(options: {
   projectRoot: string;
@@ -38,7 +36,6 @@ export function runDevelopment(options: {
   workingDirectory: string;
   environment?: Record<string, string | undefined>;
   electronExecutable: string;
-  resolveInstalledPlugin?: () => string | Promise<string>;
   pnpmExecutable?: string;
   platform?: NodeJS.Platform;
   runCommand?: (command: DevelopmentCommand) => Promise<{

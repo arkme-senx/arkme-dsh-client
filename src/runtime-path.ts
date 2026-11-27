@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
@@ -88,9 +89,18 @@ export function developmentArkmePluginPath(
   if (configuredPath !== undefined && configuredPath !== "") {
     return path.resolve(configuredPath);
   }
-  const require = createRequire(fromModuleUrl);
-  const manifestPath = require.resolve("@senguoyun/dsh-arkme/package.json");
-  return path.dirname(manifestPath);
+  const siblingPlugin = path.resolve(
+    path.dirname(fileURLToPath(fromModuleUrl)),
+    "..",
+    "..",
+    "arkme-dsh-plugin"
+  );
+  if (existsSync(path.join(siblingPlugin, "package.json"))) {
+    return siblingPlugin;
+  }
+  throw new Error(
+    `ARKME_PLUGIN_PATH is required in development when no sibling plugin exists at ${siblingPlugin}`
+  );
 }
 
 export function resolveDshBinPath(

@@ -126,10 +126,7 @@ export async function runTestPackaging(options) {
   const plugin = await resolveLocalTestPlugin({
     projectRoot: options.projectRoot,
     workingDirectory: options.workingDirectory,
-    environment: options.environment ?? process.env,
-    resolveInstalledPlugin: options.resolveInstalledPlugin ?? (() => {
-      throw new Error("Test packaging requires a local Arkme plugin");
-    })
+    environment: options.environment ?? process.env
   });
   const pnpmExecutable = options.pnpmExecutable
     ?? (process.platform === "win32" ? "pnpm.cmd" : "pnpm");

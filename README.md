@@ -43,7 +43,6 @@ Harness 运行环境覆盖上述全部目标。桌面客户端内置的更新检
 - pnpm 11.19.0
 - Electron 使用 `package.json` / lockfile 固定的 **43.2.0（ABI 148）**，不要全局安装、单独升级/降级，或用 `ELECTRON_OVERRIDE_DIST_PATH` 指向其他版本。
 - macOS 开发与打包需要 Xcode Command Line Tools，用于构建系统通知权限查询模块
-- 已配置 GitHub SSH 访问；生产插件依赖通过 Git SSH 固定到经过审查的 Commit
 
 安装依赖并启动开发客户端：
 
@@ -52,11 +51,10 @@ pnpm install --frozen-lockfile
 pnpm dev
 ```
 
-开发启动器会按以下顺序选择 Arkme 插件：
+开发启动器会按以下顺序选择本地 Arkme 插件仓库：
 
 1. 使用 `ARKME_PLUGIN_PATH` 显式指定的本地仓库；
-2. 使用同级目录中的 `../arkme-dsh-plugin`；
-3. 如果前两者都不存在，使用已安装的固定版本依赖。
+2. 使用同级目录中的 `../arkme-dsh-plugin`。
 
 ```bash
 ARKME_PLUGIN_PATH=/absolute/path/to/arkme-dsh-plugin pnpm dev

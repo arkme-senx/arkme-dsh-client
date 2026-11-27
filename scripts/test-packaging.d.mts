@@ -5,7 +5,6 @@ export interface TestPackagingOptions {
   workingDirectory: string;
   environment?: Record<string, string | undefined>;
   pnpmExecutable?: string;
-  resolveInstalledPlugin?: () => string | Promise<string>;
   runCommand?: (command: DevelopmentCommand) => Promise<{
     code: number | null;
     signal: NodeJS.Signals | null;
