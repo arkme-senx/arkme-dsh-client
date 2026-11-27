@@ -68,11 +68,13 @@ describe("DesktopExternalAiBridge", () => {
       codexCli: false,
       claudeCodeCli: false,
       antigravityApp: false,
+      todayApp: false,
       codexMcpUrl: "https://openapi.jotmo.cc/mcp"
     });
     await expect(bridge.connectCodex(false)).resolves.toEqual({ status: "unavailable" });
     await expect(bridge.connectCodex(() => false)).resolves.toEqual({ status: "unavailable" });
     await expect(bridge.openClaudeConnectors(false)).resolves.toEqual({ status: "unavailable" });
+    await expect(bridge.openTodayConnector(false)).resolves.toEqual({ status: "unavailable" });
     expect(openExternal).not.toHaveBeenCalled();
     expect(spawnDetachedCommand).not.toHaveBeenCalled();
   });
@@ -122,6 +124,7 @@ describe("DesktopExternalAiBridge", () => {
       codexCli: true,
       claudeCodeCli: false,
       antigravityApp: false,
+      todayApp: false,
       codexMcpUrl: "https://openapi.jotmo.cc/mcp"
     });
 
@@ -193,6 +196,7 @@ describe("DesktopExternalAiBridge", () => {
       codexCli: false,
       claudeCodeCli: true,
       antigravityApp: true,
+      todayApp: false,
       codexMcpUrl: "https://openapi.jotmo.cc/mcp"
     });
 
@@ -208,11 +212,75 @@ describe("DesktopExternalAiBridge", () => {
       codexCli: false,
       claudeCodeCli: false,
       antigravityApp: true,
+      todayApp: false,
       codexMcpUrl: "https://openapi.jotmo.cc/mcp"
     });
 
     await expect(prodBridge.openClaudeConnectors(true)).resolves.toEqual({ status: "launched" });
     expect(opened).toEqual(["https://claude.ai/settings/connectors"]);
+
+    const todayBridge = new DesktopExternalAiBridge({
+      environment: "prod",
+      platform: "darwin",
+      homeDir: "/Users/alice",
+      openExternal: async url => { opened.push(url); },
+      resolveExecutable: () => null,
+      pathExists: target => target === "/Applications/Today.app"
+    });
+    expect(todayBridge.detectTools(true)).toEqual({
+      codexCli: false,
+      claudeCodeCli: false,
+      antigravityApp: false,
+      todayApp: true,
+      codexMcpUrl: "https://openapi.jotmo.cc/mcp"
+    });
+    await expect(todayBridge.openTodayConnector(true)).resolves.toEqual({ status: "launched" });
+    expect(opened).toEqual(["https://claude.ai/settings/connectors", "today://connectors/jiwo/credentials"]);
+
+    const winTodayBridge = new DesktopExternalAiBridge({
+      environment: "prod",
+      platform: "win32",
+      env: { LOCALAPPDATA: "C:\\Users\\Alice Smith\\AppData\\Local" },
+      homeDir: "C:\\Users\\Alice Smith",
+      openExternal: async () => { throw new Error("scheme not registered"); },
+      resolveExecutable: () => null,
+      pathExists: target => target === "C:\\Users\\Alice Smith\\AppData\\Local\\Programs\\Today\\Today.exe"
+    });
+    expect(winTodayBridge.detectTools(true).todayApp).toBe(true);
+    await expect(winTodayBridge.openTodayConnector(true)).resolves.toEqual({ status: "not-installed" });
+
+    // Non-PROD or custom OpenAPI environments must refuse launching the PROD-only Today built-in connector
+    const nonProdOpened: string[] = [];
+    const testTodayBridge = new DesktopExternalAiBridge({
+      environment: "test",
+      platform: "darwin",
+      homeDir: "/Users/alice",
+      openExternal: async url => { nonProdOpened.push(url); },
+      resolveExecutable: () => null,
+      pathExists: target => target === "/Applications/Today.app"
+    });
+    await expect(testTodayBridge.openTodayConnector(true)).resolves.toEqual({ status: "unavailable" });
+    const customOriginTodayBridge = new DesktopExternalAiBridge({
+      environment: "prod",
+      openApiBaseUrl: "https://custom-openapi.example.com",
+      platform: "darwin",
+      homeDir: "/Users/alice",
+      openExternal: async url => { nonProdOpened.push(url); },
+      resolveExecutable: () => null,
+      pathExists: target => target === "/Applications/Today.app"
+    });
+    await expect(customOriginTodayBridge.openTodayConnector(true)).resolves.toEqual({ status: "unavailable" });
+    const mismatchedEnvTodayBridge = new DesktopExternalAiBridge({
+      environment: "test",
+      openApiBaseUrl: "https://openapi.jotmo.cc",
+      platform: "darwin",
+      homeDir: "/Users/alice",
+      openExternal: async url => { nonProdOpened.push(url); },
+      resolveExecutable: () => null,
+      pathExists: target => target === "/Applications/Today.app"
+    });
+    await expect(mismatchedEnvTodayBridge.openTodayConnector(true)).resolves.toEqual({ status: "unavailable" });
+    expect(nonProdOpened).toEqual([]);
   });
 
   it("safely parses TOML variants, multiline strings, and validates required OAuth PKCE authorize URL fields", () => {

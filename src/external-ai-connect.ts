@@ -10,6 +10,7 @@ export interface ExternalAiLocalToolsSnapshot {
   codexCli: boolean;
   claudeCodeCli: boolean;
   antigravityApp: boolean;
+  todayApp: boolean;
   codexMcpUrl: string;
 }
 
@@ -39,6 +40,7 @@ const MCP_URLS: Record<ExternalAiEnvironment, string> = {
 };
 
 const CLAUDE_CONNECTORS_URL = "https://claude.ai/settings/connectors";
+const TODAY_CONNECTOR_URL = "today://connectors/jiwo/credentials";
 const CODEX_STARTUP_SETTLE_MS = 1_200;
 const CODEX_AUTH_URL_TIMEOUT_MS = 10_000;
 const CODEX_LOGIN_LIFETIME_MS = 300_000;
@@ -805,15 +807,28 @@ export class DesktopExternalAiBridge {
     return false;
   }
 
+  private hasTodayApp(): boolean {
+    if (this.platform === "darwin") {
+      return this.pathExists("/Applications/Today.app")
+        || this.pathExists(path.posix.join(this.homeDir, "Applications", "Today.app"));
+    }
+    if (this.platform === "win32" && this.baseEnv.LOCALAPPDATA) {
+      return this.pathExists(path.win32.join(this.baseEnv.LOCALAPPDATA, "Programs", "Today", "Today.exe"))
+        || this.pathExists(path.win32.join(this.baseEnv.LOCALAPPDATA, "Programs", "today", "Today.exe"));
+    }
+    return false;
+  }
+
   detectTools(trusted: ExternalAiTrustCheck): ExternalAiLocalToolsSnapshot {
     const codexMcpUrl = externalAiMcpUrl(this.environment, this.openApiBaseUrl);
     if (!evaluateTrust(trusted)) {
-      return { codexCli: false, claudeCodeCli: false, antigravityApp: false, codexMcpUrl };
+      return { codexCli: false, claudeCodeCli: false, antigravityApp: false, todayApp: false, codexMcpUrl };
     }
     return {
       codexCli: this.resolveBinary("codex") !== null,
       claudeCodeCli: this.resolveBinary("claude") !== null,
       antigravityApp: this.hasAntigravity(),
+      todayApp: this.hasTodayApp(),
       codexMcpUrl
     };
   }
@@ -1264,6 +1279,19 @@ export class DesktopExternalAiBridge {
       return { status: "launched" };
     } catch {
       return { status: "unavailable" };
+    }
+  }
+
+  async openTodayConnector(trusted: ExternalAiTrustCheck): Promise<ExternalAiConnectOutcome> {
+    if (!evaluateTrust(trusted)) return { status: "unavailable" };
+    if (this.environment !== "prod" || externalAiMcpUrl(this.environment, this.openApiBaseUrl) !== MCP_URLS.prod) {
+      return { status: "unavailable" };
+    }
+    try {
+      await this.openExternal(TODAY_CONNECTOR_URL);
+      return { status: "launched" };
+    } catch {
+      return { status: "not-installed" };
     }
   }
 
