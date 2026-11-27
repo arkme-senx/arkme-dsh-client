@@ -1,7 +1,8 @@
 import path from "node:path";
 import os from "node:os";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import {
   developmentPnpmBinDirectory,
   developmentArkmePluginPath,
@@ -178,18 +179,26 @@ describe("packagedDshBinPath", () => {
     )).resolves.toBe(pluginPath);
   });
 
-  test("resolves the installed plugin workspace in development without an override", async () => {
+  test("resolves the sibling plugin workspace in development without an override and fails clearly when missing", async () => {
     vi.stubEnv("ARKME_PLUGIN_PATH", "/tmp/ambient-arkme-plugin-must-be-ignored");
     try {
-      const result = developmentArkmePluginPath(import.meta.url, {});
-      const manifest = JSON.parse(
-        await readFile(path.join(result, "package.json"), "utf8")
-      ) as { name: string };
+      const root = await mkdtemp(path.join(os.tmpdir(), "arkme-dev-plugin-path-"));
+      temporaryDirectories.push(root);
+      const clientMain = path.join(root, "arkme-dsh-client", "dist", "main.js");
+      await mkdir(path.dirname(clientMain), { recursive: true });
 
-      expect(manifest).toMatchObject({
-        name: "@senguoyun/dsh-arkme"
-      });
-      await expect(access(path.join(result, "lib", "index.js"))).resolves.toBeUndefined();
+      expect(() => developmentArkmePluginPath(pathToFileURL(clientMain).href, {}))
+        .toThrow("ARKME_PLUGIN_PATH is required in development");
+
+      const siblingPlugin = path.join(root, "arkme-dsh-plugin");
+      await mkdir(siblingPlugin, { recursive: true });
+      await writeFile(path.join(siblingPlugin, "package.json"), JSON.stringify({
+        name: "@senguoyun/dsh-arkme",
+        version: "3.0.80"
+      }));
+
+      expect(developmentArkmePluginPath(pathToFileURL(clientMain).href, {}))
+        .toBe(siblingPlugin);
     } finally {
       vi.unstubAllEnvs();
     }

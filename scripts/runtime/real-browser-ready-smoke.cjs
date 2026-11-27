@@ -55,7 +55,10 @@ app.whenReady().then(async () => {
   const home = path.join(root, 'home');
   const workspace = path.join(root, 'workspace');
   await Promise.all([fsp.mkdir(home), fsp.mkdir(workspace)]);
-  await provisionArkmeWebProfile({ dshHome, pluginDir: path.join(runtime, 'node_modules/@senguoyun/dsh-arkme'), dshVersion: runtimeVersion });
+  const pluginDir = process.env.ARKME_PLUGIN_PATH
+    ? path.resolve(process.env.ARKME_PLUGIN_PATH)
+    : path.join(runtime, 'node_modules/@senguoyun/dsh-arkme');
+  await provisionArkmeWebProfile({ dshHome, pluginDir, dshVersion: runtimeVersion });
   await fsp.writeFile(path.join(dshHome, 'profiles/web/cordis.patch.yml'), '- id: arkme-self\n  config:\n    updateCheckEnabled: false\n');
   const browserSession = session.fromPartition('rc2-browser-smoke');
   const cookieInstaller = new HarnessCookieInstaller(browserSession.cookies);

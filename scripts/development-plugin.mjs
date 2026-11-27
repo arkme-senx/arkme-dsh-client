@@ -1,6 +1,5 @@
 import { spawn } from "node:child_process";
 import { access, lstat, readFile } from "node:fs/promises";
-import { createRequire } from "node:module";
 import path from "node:path";
 import { buildSpawnOptions } from "./runtime-rebuild.mjs";
 
@@ -10,7 +9,7 @@ const PLUGIN_SOURCE_INPUTS = ["cordis.patch.yml"];
 const PLUGIN_BUILD_OUTPUTS = ["lib/index.js", "lib/client.js"];
 
 /**
- * @param {{ projectRoot: string, workingDirectory: string, environment: Record<string, string | undefined>, resolveInstalledPlugin: () => string | Promise<string> }} options
+ * @param {{ projectRoot: string, workingDirectory: string, environment: Record<string, string | undefined> }} options
  */
 export async function resolveDevelopmentPlugin(options) {
   const configuredPath = options.environment.ARKME_PLUGIN_PATH?.trim();
@@ -35,39 +34,36 @@ export async function resolveDevelopmentPlugin(options) {
     };
   }
 
-  const pluginPath = await options.resolveInstalledPlugin();
-  return {
-    path: pluginPath,
-    source: "production",
-    version: await validateProductionPlugin(pluginPath)
-  };
+  throw new Error(
+    `Arkme plugin not found. Set ARKME_PLUGIN_PATH to a local arkme-dsh-plugin checkout or place it at ${siblingPlugin}`
+  );
 }
 
 export async function resolveLocalTestPlugin(options) {
-  const plugin = await resolveDevelopmentPlugin(options);
-  if (plugin.source !== "local") {
-    throw new Error("Test packaging requires a local Arkme plugin");
+  try {
+    return await resolveDevelopmentPlugin(options);
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("Arkme plugin not found.")) {
+      throw new Error("Test packaging requires a local Arkme plugin", { cause: error });
+    }
+    throw error;
   }
-  return plugin;
 }
 
 /**
- * @param {{ projectRoot: string, environment?: Record<string, string>, plugin: { path: string, source: "local" | "production", version: string }, pnpmExecutable: string, electronExecutable: string }} options
+ * @param {{ projectRoot: string, environment?: Record<string, string>, plugin: { path: string, source: "local", version: string }, pnpmExecutable: string, electronExecutable: string }} options
  */
 export function buildDevelopmentCommands(options) {
-  const commands = [];
   const environment = options.environment === undefined
     ? {}
     : { environment: options.environment };
-  if (options.plugin.source === "local") {
-    commands.push({
+  return [
+    {
       command: options.pnpmExecutable,
       args: ["run", "build"],
       cwd: options.plugin.path,
       ...environment
-    });
-  }
-  commands.push(
+    },
     {
       command: options.pnpmExecutable,
       args: ["exec", "tsc", "-p", "tsconfig.build.json"],
@@ -90,19 +86,16 @@ export function buildDevelopmentCommands(options) {
       command: options.electronExecutable,
       args: ["."],
       cwd: options.projectRoot,
-      ...(options.plugin.source === "local" ? {
-        environment: {
-          ...withoutUndefinedValues(options.environment ?? process.env),
-          ARKME_PLUGIN_PATH: options.plugin.path
-        }
-      } : environment)
+      environment: {
+        ...withoutUndefinedValues(options.environment ?? process.env),
+        ARKME_PLUGIN_PATH: options.plugin.path
+      }
     }
-  );
-  return commands;
+  ];
 }
 
 /**
- * @param {{ projectRoot: string, workingDirectory: string, environment?: Record<string, string | undefined>, resolveInstalledPlugin?: () => string | Promise<string>, pnpmExecutable?: string, electronExecutable: string, platform?: NodeJS.Platform, runCommand?: (command: { command: string, args: readonly string[], cwd: string, environment?: Record<string, string> }) => Promise<{ code: number | null, signal: NodeJS.Signals | null }>, log?: (message: string) => void }} options
+ * @param {{ projectRoot: string, workingDirectory: string, environment?: Record<string, string | undefined>, pnpmExecutable?: string, electronExecutable: string, platform?: NodeJS.Platform, runCommand?: (command: { command: string, args: readonly string[], cwd: string, environment?: Record<string, string> }) => Promise<{ code: number | null, signal: NodeJS.Signals | null }>, log?: (message: string) => void }} options
  */
 export async function runDevelopment(options) {
   const platform = options.platform ?? process.platform;
@@ -110,8 +103,7 @@ export async function runDevelopment(options) {
   const plugin = await resolveDevelopmentPlugin({
     projectRoot: options.projectRoot,
     workingDirectory: options.workingDirectory,
-    environment: resolutionEnvironment,
-    resolveInstalledPlugin: options.resolveInstalledPlugin ?? resolveInstalledPlugin
+    environment: resolutionEnvironment
   });
   const pnpmExecutable = options.pnpmExecutable ?? (platform === "win32" ? "pnpm.cmd" : "pnpm");
   const commands = buildDevelopmentCommands({
@@ -134,7 +126,7 @@ export async function runDevelopment(options) {
         `Command failed: ${command.command} ${command.args.join(" ")} (code ${String(result.code)}, signal ${String(result.signal)})`
       );
     }
-    if (plugin.source === "local" && index === 0) {
+    if (index === 0) {
       await validatePluginBuildOutputs(plugin.path);
     }
   }
@@ -145,12 +137,6 @@ async function validateLocalPlugin(pluginPath) {
   if (typeof manifest.scripts?.build !== "string" || manifest.scripts.build.trim() === "") {
     throw new Error(`Invalid Arkme plugin at ${pluginPath}`);
   }
-  return version;
-}
-
-async function validateProductionPlugin(pluginPath) {
-  const { version } = await validatePluginSource(pluginPath);
-  await validatePluginBuildOutputs(pluginPath);
   return version;
 }
 
@@ -203,11 +189,6 @@ async function pathExists(targetPath) {
   } catch {
     return false;
   }
-}
-
-function resolveInstalledPlugin() {
-  const require = createRequire(import.meta.url);
-  return path.dirname(require.resolve("@senguoyun/dsh-arkme/package.json"));
 }
 
 function withoutUndefinedValues(environment) {

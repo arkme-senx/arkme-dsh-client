@@ -71,7 +71,7 @@ describe("application manifest", () => {
     expect(manifest.scripts.dist).toContain("node scripts/build-macos-artifacts.mjs");
   });
 
-  test("uses the commit-pinned production catalog outside the vendor workspace", async () => {
+  test("keeps the desktop shell workspace decoupled from any pinned Arkme plugin dependency", async () => {
     const manifest = JSON.parse(
       await readFile(path.join(projectRoot, "package.json"), "utf8")
     ) as { devDependencies: Record<string, string>; dependencies: Record<string, string> };
@@ -79,17 +79,20 @@ describe("application manifest", () => {
       path.join(projectRoot, "pnpm-workspace.yaml"), "utf8"
     )) as {
       packages: string[];
-      catalogs: { production: Record<string, string> };
+      catalogs?: { production?: Record<string, string> };
+      allowBuilds?: Record<string, boolean>;
     };
 
-    expect(manifest.devDependencies["@senguoyun/dsh-arkme"]).toBe(
-      "catalog:production"
-    );
+    expect(manifest.dependencies["@senguoyun/dsh-arkme"]).toBeUndefined();
+    expect(manifest.devDependencies["@senguoyun/dsh-arkme"]).toBeUndefined();
     expect(manifest.dependencies.yaml).toBe("2.9.0");
     expect(workspaceManifest.packages).toEqual([".", "runtime"]);
-    expect(workspaceManifest.catalogs.production["@senguoyun/dsh-arkme"]).toBe(
-      "git+ssh://git@github.com/arkme-senx/arkme-dsh-plugin.git#9497ad8f963ca18af9ce8a39664e8fe1faa20a0b"
-    );
+    expect(workspaceManifest.catalogs?.production?.["@senguoyun/dsh-arkme"]).toBeUndefined();
+    expect(
+      Object.keys(workspaceManifest.allowBuilds ?? {}).some((key) =>
+        key === "@senguoyun/dsh-arkme" || key.startsWith("@senguoyun/dsh-arkme@")
+      )
+    ).toBe(false);
   });
 
   test("packages the production client as 即我 while keeping its internal package and executable names", async () => {

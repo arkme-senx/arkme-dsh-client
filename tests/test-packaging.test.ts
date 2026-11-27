@@ -174,9 +174,6 @@ describe("test application packaging", () => {
       workingDirectory: projectRoot,
       environment: {},
       pnpmExecutable: "pnpm-test",
-      resolveInstalledPlugin: () => {
-        throw new Error("production fallback must not be used");
-      },
       runCommand: async (command) => {
         commands.push(command);
         if (command.cwd === pluginPath) {
@@ -245,9 +242,6 @@ describe("test application packaging", () => {
       workingDirectory: projectRoot,
       environment: {},
       pnpmExecutable: "pnpm-test",
-      resolveInstalledPlugin: () => {
-        throw new Error("production fallback must not be used");
-      },
       runCommand: async (command) => {
         if (command.cwd === pluginPath) {
           await mkdir(path.join(pluginPath, "lib"));

@@ -39,13 +39,15 @@ const runtimeProbe = JSON.parse((await capture(abiProbe.command, abiProbe.args, 
 })).trim());
 assertElectronHarnessRuntime(runtimeProbe);
 
-const pluginEntry = path.join(runtimeRoot, "node_modules", "@senguoyun", "dsh-arkme", "lib", "index.js");
-await run(abiProbe.command, [
-  ...abiProbe.args.slice(0, -2),
-  "--input-type=module",
-  "--eval",
-  `await import(${JSON.stringify(pathToFileURL(pluginEntry).href)})`
-], projectRoot, { ...process.env, ELECTRON_RUN_AS_NODE: "1" });
+if (localCandidate) {
+  const pluginEntry = path.join(runtimeRoot, "node_modules", "@senguoyun", "dsh-arkme", "lib", "index.js");
+  await run(abiProbe.command, [
+    ...abiProbe.args.slice(0, -2),
+    "--input-type=module",
+    "--eval",
+    `await import(${JSON.stringify(pathToFileURL(pluginEntry).href)})`
+  ], projectRoot, { ...process.env, ELECTRON_RUN_AS_NODE: "1" });
+}
 
 const outputDirectory = path.resolve(
   process.env.ARKME_RUNTIME_OUTPUT_DIR

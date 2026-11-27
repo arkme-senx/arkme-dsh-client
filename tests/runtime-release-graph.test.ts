@@ -15,5 +15,6 @@ test('runtime lock is a single published rc2 graph with no retired client runtim
   expect(Object.keys(root.dependencies).some(name => name.startsWith('@deepseek-ai/'))).toBe(false);
   expect(root.devDependencies.electron).toBe('43.2.0');
   expect(runtime.dependencies.pnpm).toBe('11.19.0');
-  expect(lock.catalogs.production['@senguoyun/dsh-arkme']).toEqual({ specifier: 'git+ssh://git@github.com/arkme-senx/arkme-dsh-plugin.git#9497ad8f963ca18af9ce8a39664e8fe1faa20a0b', version: '3.0.18' });
+  expect(lock.catalogs?.production?.['@senguoyun/dsh-arkme']).toBeUndefined();
+  expect(Object.keys(lock.packages).some(name => name.startsWith('@senguoyun/dsh-arkme@'))).toBe(false);
 });
