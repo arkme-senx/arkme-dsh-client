@@ -148,7 +148,8 @@ async function createHarness(overrides: {
         : { managedRestartPlanExists: overrides.managedRestartPlanExists }),
       ...(overrides.runManagedRestartHelper === undefined
         ? {}
-        : { runManagedRestartHelper: overrides.runManagedRestartHelper })
+        : { runManagedRestartHelper: overrides.runManagedRestartHelper }),
+      resolveDshSpawnEnvironment: async (baseEnv) => ({ ...baseEnv })
     }
   );
   supervisor.onState((state) => states.push(state));
@@ -274,7 +275,9 @@ describe("HarnessProcessSupervisor", () => {
           ARKME_HARNESS_LOG_PATH: path.join(root, "logs", "harness.log"),
           DSH_PROFILE_FIRST_BUNDLES: "@senguoyun/dsh-arkme",
           DSH_INSTALLED_MODULE_BASE_PATH: "/runtime/@deepseek-ai/dsh/lib/bin.js",
-          PATH: `/runtime/node_modules/.bin${path.delimiter}/usr/bin`
+          PATH: process.platform === "win32"
+            ? `/runtime/node_modules/.bin${path.delimiter}/usr/bin`
+            : `/usr/bin${path.delimiter}/runtime/node_modules/.bin`
         })
       })
     );

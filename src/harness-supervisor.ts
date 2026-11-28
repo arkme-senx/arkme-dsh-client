@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/desktop-dsh-login-path-and-miniapp-ux.md (跨端对齐必读：仅在真正启动 DSH 子进程时补齐用户登录 Shell PATH，不触碰桌面冷启动)
 import {harnessFailureDiagnostic} from './harness-process-lifetime.js';
 import { activationFailurePackages } from "./web-boot-failure.js";
 import { incompatibleProfileCorePackages } from "./profile-core-compatibility.js";
@@ -15,6 +16,7 @@ import type { Readable } from "node:stream";
 import { promisify } from "node:util";
 import { allocateLoopbackPort } from "./port.js";
 import { prepareManagedRestartPlan } from "./managed-restart-plan.js";
+import { resolveHarnessLoginShellEnv } from "./login-shell-path.js";
 import {
   activateOptionalExtensionRecovery,
   areEnabledOptionalExtensions,
@@ -163,6 +165,11 @@ interface SupervisorDependencies {
     event: string,
     details: Record<string, unknown>
   ) => Promise<void>;
+  resolveDshSpawnEnvironment: (
+    baseEnv: NodeJS.ProcessEnv,
+    bundledBinPath: string,
+    signal: AbortSignal
+  ) => Promise<NodeJS.ProcessEnv>;
 }
 
 interface RunningHarness {
@@ -200,7 +207,8 @@ export function withBundledPackageManagerEnvironment(
   packageManagerBinPath: string,
   nodeExecPath: string,
   packageManagerCliPath: string,
-  delimiter = path.delimiter
+  delimiter = path.delimiter,
+  options?: { appendBundledBin?: boolean }
 ): NodeJS.ProcessEnv {
   const result = { ...environment };
   const pathKeys = Object.keys(result).filter((key) => key.toLowerCase() === "path");
@@ -210,9 +218,18 @@ export function withBundledPackageManagerEnvironment(
     ?? "PATH";
   const inheritedPath = result[pathKey] ?? "";
   for (const key of pathKeys) delete result[key];
-  result[pathKey] = inheritedPath === ""
-    ? packageManagerBinPath
-    : `${packageManagerBinPath}${delimiter}${inheritedPath}`;
+  if (options?.appendBundledBin === true) {
+    const normalizedBundled = packageManagerBinPath.replace(/\\/g, "/").replace(/\/+$/, "");
+    const existingEntries = inheritedPath
+      .split(delimiter)
+      .map((entry) => entry.trim())
+      .filter((entry) => entry !== "" && entry.replace(/\\/g, "/").replace(/\/+$/, "") !== normalizedBundled);
+    result[pathKey] = [...existingEntries, packageManagerBinPath].join(delimiter);
+  } else {
+    result[pathKey] = inheritedPath === ""
+      ? packageManagerBinPath
+      : `${packageManagerBinPath}${delimiter}${inheritedPath}`;
+  }
   result.ARKME_NODE_EXEC_PATH = nodeExecPath;
   result.ARKME_PNPM_CLI_PATH = packageManagerCliPath;
   // The packaged executable is Electron rather than a standalone Node binary.
@@ -579,11 +596,19 @@ export class HarnessProcessSupervisor {
     signal.throwIfAborted();
     const url = `http://127.0.0.1:${port}/`;
     const log = new RotatingLog(this.config.logPath);
-    const inheritedEnv = withBundledPackageManagerEnvironment(
+    const hydratedBaseEnv = await this.dependencies.resolveDshSpawnEnvironment(
       this.config.inheritedEnv ?? process.env,
       this.config.packageManagerBinPath,
+      signal
+    );
+    signal.throwIfAborted();
+    const inheritedEnv = withBundledPackageManagerEnvironment(
+      hydratedBaseEnv,
+      this.config.packageManagerBinPath,
       this.config.execPath,
-      this.config.packageManagerCliPath
+      this.config.packageManagerCliPath,
+      path.delimiter,
+      { appendBundledBin: process.platform !== "win32" }
     );
     const desktopBridgeSessionId = this.config.desktopCapabilityBridge === undefined
       ? undefined
@@ -1357,7 +1382,9 @@ const defaultDependencies: SupervisorDependencies = {
       encoding: "utf8",
       mode: 0o600
     });
-  }
+  },
+  resolveDshSpawnEnvironment: (baseEnv, bundledBinPath, signal) =>
+    resolveHarnessLoginShellEnv(baseEnv, { bundledBinPath, signal })
 };
 
 function isNoSuchProcessError(error: unknown): boolean {

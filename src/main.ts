@@ -2534,7 +2534,7 @@ async function initializeHarnessRuntime(
     packageManagerBinPath: runtime.packageManagerBinPath,
     packageManagerCliPath: runtime.packageManagerCliPath,
     inheritedEnv: {
-      ...packageManagerEnvironment,
+      ...startupEnvironment,
       ARKME_APP_VERSION: app.getVersion(),
       ...(desktopComputerName ? { ARKME_DESKTOP_COMPUTER_NAME: desktopComputerName } : {}),
       ...pluginHostEnvironment(masChannel, !app.isPackaged || packagedLocalTest ? paths.userDataPath : undefined),
