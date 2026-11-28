@@ -53,10 +53,13 @@ describe('fixed Mac artifact recovery', () => {
     expect(() => validateRecoveryGrant({object_key: key.replace('/prod/', '/test/'), url: 'https://d.jiwo.cc/' + key}, name)).toThrow();
     expect(() => validateRecoveryGrant({object_key: key, url: 'https://d.jiwo.cc/' + key}, '../arbitrary')).toThrow();
   });
-  it('keeps production credentials behind a master-only manual workflow', () => {
+  it('keeps production credentials behind a master-only explicit recovery trigger', () => {
     const flow = YAML.parse(readFileSync(new URL('../.github/workflows/recover-macos-318.yml', import.meta.url), 'utf8'));
-    expect(Object.keys(flow.on)).toEqual(['workflow_dispatch']);
+    expect(Object.keys(flow.on)).toEqual(['workflow_dispatch', 'push']);
+    expect(flow.on.push).toEqual({branches: ['master'], paths: ['.github/workflows/recover-macos-318.yml']});
     expect(flow.jobs.upload.if).toContain("github.ref == 'refs/heads/master'");
+    expect(flow.jobs.upload.if).toContain("github.event_name == 'workflow_dispatch'");
+    expect(flow.jobs.upload.if).toContain("contains(github.event.head_commit.message, 'Run-Mac318-Recovery: true')");
     expect(flow.jobs.upload.environment).toBe('prod');
     expect(flow.permissions).toEqual({contents: 'read', actions: 'read'});
     const credentials = flow.jobs.upload.steps.filter(step => step.env?.ARKME_CI_SECRET);
