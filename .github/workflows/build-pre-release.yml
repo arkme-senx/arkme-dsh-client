@@ -230,6 +230,28 @@ jobs:
           ARKME_BUILD_RESULT: ${{ job.status }}
           ARKME_RELEASE_RESULT: ${{ steps.release.outcome }}
         run: node scripts/ci/notify.mjs release
+  cleanup-artifacts:
+    needs: [reserve, publish]
+    if: >-
+      !cancelled() && needs.reserve.result == 'success' &&
+      (needs.publish.result == 'success' || needs.reserve.outputs.published == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: '${{ github.sha }}', persist-credentials: false}
+      - name: 清理已发布批次的 GitHub Artifacts（保留 OSS）
+        uses: actions/github-script@v7
+        env:
+          RELEASE_BATCH: ${{ needs.reserve.outputs.batch }}
+        with:
+          script: |
+            const cleanup = require('./scripts/ci/cleanup-artifacts.cjs');
+            await cleanup({github, context, core, batch: process.env.RELEASE_BATCH});
   sync-dev:
     needs: [reserve, publish]
     if: >-

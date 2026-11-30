@@ -81,3 +81,11 @@ JSON 日志包含平台/文件名、size_bytes、elapsed_ms、attempt、进度�
 `recover-macos-313.yml` 仅允许在 `master` 手动执行，沿用 `prod` 环境的审批和凭据。它固定读取 run `44147416141` 中成功签名、公证的 Mac artifact `14360210722`，核对来源、完整归档 SHA-256、原始平台元数据及全部文件 SHA-512，复用现有逐对象 STS、禁止覆盖的上传和 CDN 全量校验。任务不申请新版本，不重建包，不上传 Windows，不修改 stable 或 Runtime 兼容规则。产出 `macos-313-upload-receipt.json` 仅表示上传验证成功。
 
 激活前在现有管理页补录并验证 shell Code 313 的 macOS 双架构 Runtime 兼容范围，保留原版本和 stable ID 作为回滚依据；上传回执不代表已经上线。单独激活 Mac 313 后，原来的三平台 CI 批次不能假定可以继续原样发布：其版本比较可能拒绝已发布的同构建号，Windows 负责人应先核对线上版本，再确定后续版本和批次。本脚本固定为本次恢复，不接受任意来源或目标参数，完成后可删除。
+
+### 发布成功后清理 GitHub Artifacts
+
+`cleanup-artifacts` 在 OSS 上传、CDN 校验及后端发布全部成功后，删除当前 workflow run 内本批次的 macOS、Windows 构建包、publication 清单及各次尝试的 reservation 元数据。仅调用 GitHub Artifacts API，不删除 OSS、GitHub Releases、其他 run 或构建日志。已发布批次重跑时，即使跳过构建和发布，也会再次清理；404 视为已清理。
+
+失败或取消的发布保留 artifacts，继续按 30 天保留期支持恢复。清理失败输出警告，不影响已完成的发布或同步 dev；可重跑清理 job。历史 run 不由此自动清理。日志记录文件名、字节数和清理汇总；GitHub 存储配额显示可能延迟更新。
+
+清理逻辑本地测试：`node --test tests/ci-cleanup-artifacts.node-test.cjs`。
