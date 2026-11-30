@@ -1,7 +1,7 @@
 {
   "name": "arkme",
-  "version": "3.0.40",
-  "versionCode": 318,
+  "version": "3.0.41",
+  "versionCode": 319,
   "private": true,
   "author": "Jotmo",
   "description": "即我",
@@ -132,7 +132,7 @@
           ]
         }
       ],
-      "bundleVersion": "317",
+      "bundleVersion": "319",
       "minimumSystemVersion": "12.0",
       "appId": "com.senqisi.Jotmo"
     },
