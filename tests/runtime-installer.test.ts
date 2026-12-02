@@ -396,5 +396,44 @@ describe("Two-stage plugin-only + on-demand Harness installation", () => {
     });
     await validateInstalledElectronRuntime(manifest, releaseDir);
     await validateInstalledElectronPlugin(manifest, releaseDir);
+
+    // 3. Upgrade compatibility: legacy v3.0.41 install-receipt.json (11 base keys without standalone assets)
+    // MUST still pass validation on existing releases, while tampered hashes or truncated receipts still fail.
+    const receiptPath = path.join(releaseDir, "install-receipt.json");
+    const fullReceiptRaw = await readFile(receiptPath, "utf8");
+    const fullReceipt = JSON.parse(fullReceiptRaw) as { schemaVersion: number; releaseId: string; files: Record<string, string> };
+    const legacyFiles = Object.fromEntries(
+      Object.entries(fullReceipt.files).filter(([key]) => !key.includes("/lib/standalone-"))
+    );
+    expect(Object.keys(legacyFiles)).toHaveLength(11);
+    expect(Object.keys(fullReceipt.files).length).toBeGreaterThan(11);
+    await writeFile(receiptPath, `${JSON.stringify({ ...fullReceipt, files: legacyFiles }, null, 2)}\n`);
+    await validateInstalledElectronRuntime(manifest, releaseDir);
+
+    // Truncating even one key from the legacy 11-key receipt must still fail with INTEGRITY_RECEIPT_INVALID.
+    const truncatedLegacy = { ...legacyFiles };
+    delete truncatedLegacy["harness/runtime-metadata.json"];
+    await writeFile(receiptPath, `${JSON.stringify({ ...fullReceipt, files: truncatedLegacy }, null, 2)}\n`);
+    await expect(validateInstalledElectronRuntime(manifest, releaseDir)).rejects.toMatchObject({
+      code: "INTEGRITY_RECEIPT_INVALID"
+    });
+
+    // Tampering a covered base file on a legacy receipt must still fail with INTEGRITY_MISMATCH.
+    await writeFile(receiptPath, `${JSON.stringify({ ...fullReceipt, files: legacyFiles }, null, 2)}\n`);
+    const metadataPath = path.join(releaseDir, "harness", "runtime-metadata.json");
+    const originalMetadata = await readFile(metadataPath, "utf8");
+    await writeFile(metadataPath, `${originalMetadata}\n`);
+    await expect(validateInstalledElectronRuntime(manifest, releaseDir)).rejects.toMatchObject({
+      code: "INTEGRITY_MISMATCH"
+    });
+    await writeFile(metadataPath, originalMetadata);
+
+    // Restoring full receipt still detects standalone chunk tampering inside harness/.
+    await writeFile(receiptPath, fullReceiptRaw);
+    const harnessChunkPath = path.join(releaseDir, "harness", "node_modules", "@senguoyun", "dsh-arkme", "lib", "standalone-chunks", "app-abc.js");
+    await writeFile(harnessChunkPath, "tampered-harness-chunk");
+    await expect(validateInstalledElectronRuntime(manifest, releaseDir)).rejects.toMatchObject({
+      code: "INTEGRITY_MISMATCH"
+    });
   });
 });

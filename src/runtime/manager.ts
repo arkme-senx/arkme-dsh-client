@@ -1185,7 +1185,11 @@ export class ElectronRuntimeManager {
         this.stateNeedsPersistence = true;
       }
       try {
-        return parseRuntimeInstallState(document, this.options.environment);
+        const parsed = parseRuntimeInstallState(document, this.options.environment);
+        if (healLegacyReceiptFalseQuarantines(parsed)) {
+          this.stateNeedsPersistence = true;
+        }
+        return parsed;
       } catch (error) {
         if (!/environment mismatch/i.test(errorMessage(error))) throw error;
         this.discardExistingRuntime = true;
@@ -1207,6 +1211,35 @@ export class ElectronRuntimeManager {
     await this.writeState(state);
     this.stateNeedsPersistence = false;
   }
+}
+
+const LEGACY_FULL_RECEIPT_INVALID_MESSAGE = "Electron runtime installation integrity receipt is invalid";
+
+function isLegacyReceiptFalseQuarantine(entry: { code: string; reason: string }): boolean {
+  return entry.code === "INTEGRITY_RECEIPT_INVALID"
+    && entry.reason === LEGACY_FULL_RECEIPT_INVALID_MESSAGE;
+}
+
+/**
+ * Clears badReleases entries falsely quarantined by v3.0.42 when validating
+ * v3.0.41's 11-key install-receipt.json format, and preserves harnessProvisioned
+ * since only full runtime receipts emit LEGACY_FULL_RECEIPT_INVALID_MESSAGE.
+ */
+function healLegacyReceiptFalseQuarantines(state: RuntimeInstallState): boolean {
+  let changed = false;
+  const remainingBad = state.badReleases.filter(entry => !isLegacyReceiptFalseQuarantine(entry));
+  const clearedBad = remainingBad.length !== state.badReleases.length;
+  if (clearedBad) {
+    state.badReleases = remainingBad;
+    changed = true;
+  }
+  const hadLegacyReceiptFailure = clearedBad
+    || state.launchFailures.some(isLegacyReceiptFalseQuarantine);
+  if (hadLegacyReceiptFailure && state.harnessProvisioned !== true) {
+    state.harnessProvisioned = true;
+    changed = true;
+  }
+  return changed;
 }
 
 function errorMessage(error: unknown): string {
