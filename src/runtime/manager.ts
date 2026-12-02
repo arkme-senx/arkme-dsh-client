@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/on-demand-harness-install.md
 import { withStagingCleanup } from "./cleanup-diagnostics.js";
 import { randomUUID } from "node:crypto";
 import { access, lstat, mkdir, open, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
@@ -29,15 +30,23 @@ import {
   type RuntimeInstallState
 } from "./state.js";
 import type { RuntimeEnvironment } from "./service-config.js";
-import { validateInstalledElectronRuntime } from "./installer.js";
+import {
+  hasFullElectronRuntimeReceipt,
+  hasPluginOnlyReceipt,
+  PLUGIN_ONLY_DIRECTORY,
+  validateInstalledElectronPlugin,
+  validateInstalledElectronRuntime
+} from "./installer.js";
 
 export interface ResolvedElectronRuntime {
   releaseId: string;
   releasePath: string;
   manifest: ElectronRuntimeManifest;
   probation: boolean;
+  harnessInstalled: boolean;
   dshBinPath: string;
   pluginPath: string;
+  standalonePluginPath: string;
   packageManagerBinPath: string;
   packageManagerCliPath: string;
 }
@@ -47,6 +56,7 @@ export interface RuntimeInstallProgress {
   phase: "download" | "verify" | "install";
   harnessPercent: number;
   pluginPercent: number;
+  scope?: "full" | "plugin-only" | "harness-only";
 }
 
 export interface RuntimeCandidateFailure {
@@ -84,8 +94,21 @@ interface RuntimeManagerDependencies {
     stagingPath: string,
     progress?: (state: RuntimeInstallProgress) => void
   ) => Promise<void>;
+  installPluginOnly?: (
+    manifest: ElectronRuntimeManifest,
+    stagingPath: string,
+    progress?: (state: RuntimeInstallProgress) => void
+  ) => Promise<void>;
+  installHarnessIntoRelease?: (
+    manifest: ElectronRuntimeManifest,
+    releasePath: string,
+    stagingPath: string,
+    progress?: (state: RuntimeInstallProgress) => void,
+    signal?: AbortSignal
+  ) => Promise<void>;
   now?: () => Date;
   validateRelease?: (manifest: ElectronRuntimeManifest, releasePath: string) => Promise<void>;
+  validatePluginOnly?: (manifest: ElectronRuntimeManifest, releasePath: string) => Promise<void>;
 }
 
 interface RuntimeManagerOptions extends RuntimeManagerDependencies {
@@ -93,6 +116,7 @@ interface RuntimeManagerOptions extends RuntimeManagerDependencies {
   environment: RuntimeEnvironment;
   manifestContext: ElectronRuntimeContext;
   cacheEpoch?: number;
+  preferPluginOnlyInstall?: boolean;
   initialBaseline?: ElectronRuntimeManifest;
   readInitialBaseline?: () => Promise<ElectronRuntimeManifest | undefined>;
   profileRecoveryKey?: () => Promise<string>;
@@ -108,12 +132,15 @@ export class ElectronRuntimeManager {
   private readonly acquisitionPath: string;
   private readonly now: () => Date;
   private readonly validateRelease: (manifest: ElectronRuntimeManifest, releasePath: string) => Promise<void>;
+  private readonly validatePluginOnly: (manifest: ElectronRuntimeManifest, releasePath: string) => Promise<void>;
   private readonly legacyUnmarkedReleaseIds = new Set<string>();
   private discardExistingRuntime = false;
   private stateNeedsPersistence = false;
   private resetInFlight: Promise<ResolvedElectronRuntime> | undefined;
   private prepareForLaunchInFlight: Promise<ResolvedElectronRuntime> | undefined;
   private stageLatestInFlight: Promise<ElectronRuntimeStageLatestResult> | undefined;
+  private installHarnessInFlight: { releaseId: string; task: Promise<ResolvedElectronRuntime> } | undefined;
+  private stateCommitTail: Promise<void> = Promise.resolve();
   private lastManifestCheckStartedAtMillis?: number;
 
   constructor(private readonly options: RuntimeManagerOptions) {
@@ -124,6 +151,7 @@ export class ElectronRuntimeManager {
     this.acquisitionPath = path.join(options.root, "acquisition.json");
     this.now = options.now ?? (() => new Date());
     this.validateRelease = options.validateRelease ?? validateInstalledElectronRuntime;
+    this.validatePluginOnly = options.validatePluginOnly ?? validateInstalledElectronPlugin;
   }
 
   prepareForLaunch(
@@ -145,7 +173,10 @@ export class ElectronRuntimeManager {
     progress?: (state: RuntimeInstallProgress) => void,
     manualRetry = false
   ): Promise<ResolvedElectronRuntime> {
-    await this.ensureDirectories();
+    const canCleanStaging = this.stageLatestInFlight === undefined
+      && this.installHarnessInFlight === undefined
+      && this.resetInFlight === undefined;
+    await this.ensureDirectories({ cleanStaging: canCleanStaging });
     const state = await this.readState();
     await this.persistMigratedStateIfNeeded(state);
     if (state.candidateReleaseId !== undefined) {
@@ -156,18 +187,23 @@ export class ElectronRuntimeManager {
           if (state.activeReleaseId === undefined) {
             // A fresh epoch has no verified fallback. Give a fully local candidate
             // one trial per explicit bootstrap after the data transaction recovered.
-            await this.markProfileCandidateAttempted(state);
-            await this.writeState(state);
-            return candidate;
+            await this.runStateCommit(async () => {
+              if (candidate.harnessInstalled) state.harnessProvisioned = true;
+              await this.markProfileCandidateAttempted(state);
+              await this.writeState(state);
+            });
+            return await this.ensureProvisionedHarness(state, candidate, progress);
           }
-          rollbackRuntimeCandidate(state, {
-            phase: "harness-start",
-            scope: "unknown",
-            code: "CANDIDATE_START_INTERRUPTED",
-            reason: "The previous candidate launch ended before validation completed",
-            occurredAt: this.now().toISOString()
+          await this.runStateCommit(async () => {
+            rollbackRuntimeCandidate(state, {
+              phase: "harness-start",
+              scope: "unknown",
+              code: "CANDIDATE_START_INTERRUPTED",
+              reason: "The previous candidate launch ended before validation completed",
+              occurredAt: this.now().toISOString()
+            });
+            await this.writeState(state);
           });
-          await this.writeState(state);
         } catch (error) {
           const quarantined = await this.handleCandidateValidationFailure(state, candidateId, error);
           if (!quarantined && state.activeReleaseId === undefined) throw error;
@@ -175,9 +211,12 @@ export class ElectronRuntimeManager {
       } else {
         try {
           const candidate = await this.resolveRelease(candidateId, true);
-          await this.markProfileCandidateAttempted(state);
-          await this.writeState(state);
-          return candidate;
+          await this.runStateCommit(async () => {
+            if (candidate.harnessInstalled) state.harnessProvisioned = true;
+            await this.markProfileCandidateAttempted(state);
+            await this.writeState(state);
+          });
+          return await this.ensureProvisionedHarness(state, candidate, progress);
         } catch (error) {
           const quarantined = await this.handleCandidateValidationFailure(state, candidateId, error);
           if (!quarantined && state.activeReleaseId === undefined) throw error;
@@ -185,7 +224,17 @@ export class ElectronRuntimeManager {
       }
     }
     const active = await this.resolveActiveReleaseOrRecover(state);
-    if (active !== undefined) return active;
+    if (active !== undefined) {
+      if (active.harnessInstalled && state.harnessProvisioned !== true) {
+        await this.runStateCommit(async () => {
+          const latest = await this.readState();
+          latest.harnessProvisioned = true;
+          state.harnessProvisioned = true;
+          await this.writeState(latest);
+        });
+      }
+      return await this.ensureProvisionedHarness(state, active, progress);
+    }
 
     const acquisition = await this.readAcquisition();
     const failedAcquisition = acquisition === undefined ? undefined : state.deferredReleases.find(item =>
@@ -222,8 +271,9 @@ export class ElectronRuntimeManager {
     if (bad !== undefined) {
       throw new BadRuntimeReleaseBlockedError(manifest.releaseId, this.options.environment, bad.reason);
     }
+    const installMode = this.shouldInstallPluginOnly(state) ? "plugin-only" : "full";
     try {
-      await this.install(manifest, progress);
+      await this.install(manifest, progress, installMode);
     } catch (error) {
       if (isDeterministicRuntimeArtifactError(error)) {
         this.quarantineStateRelease(state, manifest.releaseId, error);
@@ -241,9 +291,12 @@ export class ElectronRuntimeManager {
       await this.writeState(state);
       throw error;
     }
-    beginRuntimeCandidate(state, manifest.releaseId);
-    await this.markProfileCandidateAttempted(state);
-    await this.writeState(state);
+    await this.runStateCommit(async () => {
+      if (installMode === "full") state.harnessProvisioned = true;
+      beginRuntimeCandidate(state, manifest.releaseId);
+      await this.markProfileCandidateAttempted(state);
+      await this.writeState(state);
+    });
     try {
       return await this.resolveRelease(manifest.releaseId, true);
     } catch (error) {
@@ -256,7 +309,9 @@ export class ElectronRuntimeManager {
   stageLatest(
     progress?: (state: RuntimeInstallProgress) => void
   ): Promise<ElectronRuntimeStageLatestResult> {
-    if (this.resetInFlight !== undefined) return Promise.resolve("deferred");
+    if (this.resetInFlight !== undefined || this.installHarnessInFlight !== undefined) {
+      return Promise.resolve("deferred");
+    }
     if (this.stageLatestInFlight !== undefined) return this.stageLatestInFlight;
     const task = this.performStageLatest(progress);
     this.stageLatestInFlight = task;
@@ -277,7 +332,9 @@ export class ElectronRuntimeManager {
         () => "throttled" as const
       );
     }
-    if (this.resetInFlight !== undefined) return Promise.resolve("deferred");
+    if (this.resetInFlight !== undefined || this.installHarnessInFlight !== undefined) {
+      return Promise.resolve("deferred");
+    }
     if (this.stageLatestInFlight !== undefined) return this.stageLatestInFlight;
     const nowMillis = this.now().getTime();
     if (this.lastManifestCheckStartedAtMillis !== undefined) {
@@ -308,6 +365,14 @@ export class ElectronRuntimeManager {
     // that trial settles, background checks must not validate or mutate it.
     if (state.candidateAttemptedAt !== undefined) return "staged";
     let baseline = await this.resolveRelease(state.activeReleaseId, false);
+    if (baseline.harnessInstalled && state.harnessProvisioned !== true) {
+      await this.runStateCommit(async () => {
+        const latest = await this.readState();
+        latest.harnessProvisioned = true;
+        state.harnessProvisioned = true;
+        await this.writeState(latest);
+      });
+    }
     if (state.candidateReleaseId !== undefined) {
       try {
         baseline = await this.resolveRelease(state.candidateReleaseId, true);
@@ -338,10 +403,138 @@ export class ElectronRuntimeManager {
     // snapshot may also predate a concurrent commit/rollback; never write it
     // back or install a second candidate. A later check uses the settled state.
     if (state.candidateReleaseId !== undefined) return "staged";
-    await this.install(candidate, progress);
-    beginRuntimeCandidate(state, candidate.releaseId);
-    await this.writeState(state);
-    return "staged";
+    const freshBeforeInstall = await this.readState();
+    if (freshBeforeInstall.candidateReleaseId !== undefined || freshBeforeInstall.activeReleaseId !== state.activeReleaseId) {
+      return "staged";
+    }
+    const installMode = this.shouldInstallPluginOnly(freshBeforeInstall, baseline) ? "plugin-only" : "full";
+    await this.install(candidate, progress, installMode);
+    return await this.runStateCommit(async () => {
+      const latestState = await this.readState();
+      if (latestState.activeReleaseId !== state.activeReleaseId || latestState.candidateReleaseId !== undefined) {
+        await this.cleanupUnreferencedCandidate(latestState, candidate.releaseId);
+        return "staged";
+      }
+      if (latestState.harnessProvisioned === true && installMode === "plugin-only") {
+        // Harness was provisioned concurrently while staging a plugin-only update.
+        // Preserve the monotonic harnessProvisioned flag and defer so the next
+        // check stages a full release containing Harness.
+        await this.cleanupUnreferencedCandidate(latestState, candidate.releaseId);
+        return "deferred";
+      }
+      beginRuntimeCandidate(latestState, candidate.releaseId);
+      await this.writeState(latestState);
+      return "staged";
+    });
+  }
+
+  ensureHarnessInstalled(
+    releaseId: string,
+    progress?: (state: RuntimeInstallProgress) => void,
+    signal?: AbortSignal
+  ): Promise<ResolvedElectronRuntime> {
+    if (this.resetInFlight !== undefined) {
+      return Promise.reject(new Error("Cannot install Harness while runtime reset is in progress"));
+    }
+    if (this.installHarnessInFlight?.releaseId === releaseId) {
+      return this.installHarnessInFlight.task;
+    }
+    const task = this.performEnsureHarnessInstalled(releaseId, progress, signal);
+    const entry = { releaseId, task };
+    this.installHarnessInFlight = entry;
+    const clear = () => {
+      if (this.installHarnessInFlight === entry) this.installHarnessInFlight = undefined;
+    };
+    void task.then(clear, clear);
+    return task;
+  }
+
+  private async performEnsureHarnessInstalled(
+    releaseId: string,
+    progress?: (state: RuntimeInstallProgress) => void,
+    signal?: AbortSignal
+  ): Promise<ResolvedElectronRuntime> {
+    await this.ensureDirectories();
+    const initialState = await this.readState();
+    const isCandidate = initialState.candidateReleaseId === releaseId;
+    const current = await this.resolveRelease(releaseId, isCandidate);
+    if (current.harnessInstalled) {
+      if (initialState.harnessProvisioned !== true) {
+        await this.runStateCommit(async () => {
+          const latest = await this.readState();
+          latest.harnessProvisioned = true;
+          await this.writeState(latest);
+        });
+      }
+      return current;
+    }
+    if (this.options.installHarnessIntoRelease === undefined) {
+      throw new Error("On-demand Harness installation is not configured");
+    }
+    signal?.throwIfAborted();
+    const stagingPath = path.join(this.stagingPath, `${releaseId}-harness-${randomUUID()}`);
+    await rm(stagingPath, { recursive: true, force: true });
+    await mkdir(stagingPath, { recursive: true });
+    await withStagingCleanup(async () => {
+      await this.options.installHarnessIntoRelease!(
+        current.manifest,
+        current.releasePath,
+        stagingPath,
+        progress,
+        signal
+      );
+    }, () => rm(stagingPath, { recursive: true, force: true }));
+    return await this.runStateCommit(async () => {
+      const latestState = await this.readState();
+      const updated = await this.resolveRelease(releaseId, latestState.candidateReleaseId === releaseId);
+      if (!updated.harnessInstalled) {
+        throw new RuntimeArtifactValidationError(
+          "HARNESS_INSTALL_INCOMPLETE",
+          `DeepSeek Harness installation did not complete for ${releaseId}`,
+          "verify"
+        );
+      }
+      latestState.harnessProvisioned = true;
+      if (latestState.candidateReleaseId !== undefined && latestState.candidateReleaseId !== releaseId) {
+        const stagedHasHarness = await this.resolveRelease(latestState.candidateReleaseId, true)
+          .then(staged => staged.harnessInstalled, () => false);
+        if (!stagedHasHarness) {
+          const staleCandidateId = latestState.candidateReleaseId;
+          delete latestState.candidateReleaseId;
+          delete latestState.candidateAttemptedAt;
+          await rm(path.join(this.releasesPath, staleCandidateId), { recursive: true, force: true }).catch(() => undefined);
+        }
+      }
+      await this.writeState(latestState);
+      return updated;
+    });
+  }
+
+  private async ensureProvisionedHarness(
+    state: RuntimeInstallState,
+    resolved: ResolvedElectronRuntime,
+    progress?: (state: RuntimeInstallProgress) => void
+  ): Promise<ResolvedElectronRuntime> {
+    if (
+      state.harnessProvisioned !== true
+      || resolved.harnessInstalled
+      || this.options.installHarnessIntoRelease === undefined
+    ) {
+      return resolved;
+    }
+    return await this.performEnsureHarnessInstalled(resolved.releaseId, progress);
+  }
+
+  private shouldInstallPluginOnly(
+    state: RuntimeInstallState,
+    baseline?: ResolvedElectronRuntime
+  ): boolean {
+    if (this.options.preferPluginOnlyInstall !== true || this.options.installPluginOnly === undefined) {
+      return false;
+    }
+    if (state.harnessProvisioned === true) return false;
+    if (baseline?.harnessInstalled === true) return false;
+    return true;
   }
 
   private async markProfileCandidateAttempted(state: RuntimeInstallState): Promise<void> {
@@ -364,7 +557,11 @@ export class ElectronRuntimeManager {
 
   /** Finish a durable data-commit decision before normal interrupted-candidate recovery. */
   async recoverCommittedCandidate(releaseId: string): Promise<void> {
-    if (this.prepareForLaunchInFlight !== undefined || this.stageLatestInFlight !== undefined) {
+    if (
+      this.prepareForLaunchInFlight !== undefined
+      || this.stageLatestInFlight !== undefined
+      || this.installHarnessInFlight !== undefined
+    ) {
       throw new Error("Cannot recover a committed runtime while another operation is running");
     }
     const state = await this.readState();
@@ -377,10 +574,43 @@ export class ElectronRuntimeManager {
     await this.completeCandidate();
   }
 
+  /**
+   * When dshLazyMode is active and Standalone Core of a full candidate release
+   * has already started cleanly, defer the Harness probation mark until the
+   * user actually starts Harness so closing the app without touching Harness
+   * does not falsely roll back the candidate.
+   */
+  async deferCandidateTrialUntilHarnessStart(releaseId: string): Promise<void> {
+    await this.runStateCommit(async () => {
+      const state = await this.readState();
+      if (state.candidateReleaseId !== releaseId) return;
+      if (state.candidateAttemptedAt === undefined) return;
+      delete state.candidateAttemptedAt;
+      await this.writeState(state);
+    });
+  }
+
+  /**
+   * Persist the candidate attempted timestamp immediately before actually
+   * spawning Harness for a lazy-deferred candidate trial.
+   */
+  async beginCandidateHarnessTrial(releaseId: string): Promise<void> {
+    await this.runStateCommit(async () => {
+      const state = await this.readState();
+      if (state.candidateReleaseId !== releaseId) return;
+      if (state.candidateAttemptedAt !== undefined) return;
+      await this.markProfileCandidateAttempted(state);
+      await this.writeState(state);
+    });
+  }
+
   async completeCandidate(): Promise<void> {
-    const state = await this.readState();
-    completeRuntimeCandidate(state);
-    await this.writeState(state);
+    const state = await this.runStateCommit(async () => {
+      const latest = await this.readState();
+      completeRuntimeCandidate(latest);
+      await this.writeState(latest);
+      return latest;
+    });
     try {
       if ((await this.readAcquisition())?.releaseId === state.activeReleaseId) {
         await rm(this.acquisitionPath, { force: true });
@@ -394,12 +624,15 @@ export class ElectronRuntimeManager {
   async rollbackCandidate(
     failure: RuntimeCandidateFailure
   ): Promise<ResolvedElectronRuntime | undefined> {
-    const state = await this.readState();
-    rollbackRuntimeCandidate(state, {
-      ...failure,
-      occurredAt: this.now().toISOString()
+    const state = await this.runStateCommit(async () => {
+      const latest = await this.readState();
+      rollbackRuntimeCandidate(latest, {
+        ...failure,
+        occurredAt: this.now().toISOString()
+      });
+      await this.writeState(latest);
+      return latest;
     });
-    await this.writeState(state);
     await this.pruneUnreferencedRuntimeData(state).catch(() => undefined);
     return state.activeReleaseId === undefined
       ? undefined
@@ -409,14 +642,17 @@ export class ElectronRuntimeManager {
   async quarantineCandidate(
     failure: { code: string; reason: string }
   ): Promise<ResolvedElectronRuntime | undefined> {
-    const state = await this.readState();
-    const releaseId = state.candidateReleaseId;
-    if (releaseId === undefined) throw new Error("No Electron runtime candidate is awaiting validation");
-    quarantineRuntimeRelease(state, releaseId, {
-      ...failure,
-      failedAt: this.now().toISOString()
+    const { state, releaseId } = await this.runStateCommit(async () => {
+      const latest = await this.readState();
+      const candidateId = latest.candidateReleaseId;
+      if (candidateId === undefined) throw new Error("No Electron runtime candidate is awaiting validation");
+      quarantineRuntimeRelease(latest, candidateId, {
+        ...failure,
+        failedAt: this.now().toISOString()
+      });
+      await this.writeState(latest);
+      return { state: latest, releaseId: candidateId };
     });
-    await this.writeState(state);
     await rm(path.join(this.releasesPath, releaseId), { recursive: true, force: true }).catch(() => undefined);
     await this.pruneUnreferencedRuntimeData(state).catch(() => undefined);
     return state.activeReleaseId === undefined
@@ -425,26 +661,49 @@ export class ElectronRuntimeManager {
   }
 
   async waitForIdle(): Promise<void> {
-    await Promise.allSettled([this.prepareForLaunchInFlight, this.stageLatestInFlight]);
+    await Promise.allSettled([
+      this.prepareForLaunchInFlight,
+      this.stageLatestInFlight,
+      this.installHarnessInFlight?.task,
+      this.stateCommitTail
+    ]);
   }
 
   resetCurrentEnvironment(
-    progress?: (state: RuntimeInstallProgress) => void
+    progress?: (state: RuntimeInstallProgress) => void,
+    options: { clearHarnessProvisioned?: boolean } = {}
   ): Promise<ResolvedElectronRuntime> {
     if (this.resetInFlight !== undefined) return this.resetInFlight;
-    const task = this.performReset(progress);
+    const task = this.performReset(progress, options);
     this.resetInFlight = task;
     const clear = () => { if (this.resetInFlight === task) this.resetInFlight = undefined; };
     void task.then(clear, clear);
     return task;
   }
 
-  private async performReset(progress?: (state: RuntimeInstallProgress) => void): Promise<ResolvedElectronRuntime> {
+  private async performReset(
+    progress?: (state: RuntimeInstallProgress) => void,
+    options: { clearHarnessProvisioned?: boolean } = {}
+  ): Promise<ResolvedElectronRuntime> {
     await this.waitForIdle();
     if ((await lstat(this.options.root)).isSymbolicLink()) {
       throw new Error("Refusing to reset a linked runtime cache root");
     }
     const previous = await this.readState();
+    let wasHarnessProvisioned = options.clearHarnessProvisioned === true
+      ? false
+      : previous.harnessProvisioned === true;
+    if (!wasHarnessProvisioned && options.clearHarnessProvisioned !== true) {
+      const inspectedReleaseIds = [previous.candidateReleaseId, previous.activeReleaseId].filter(
+        (id): id is string => id !== undefined
+      );
+      for (const inspectedId of inspectedReleaseIds) {
+        if (await hasFullElectronRuntimeReceipt(path.join(this.releasesPath, inspectedId))) {
+          wasHarnessProvisioned = true;
+          break;
+        }
+      }
+    }
     let baseline = await this.readAcquisition();
     const releaseId = previous.candidateReleaseId ?? previous.activeReleaseId;
     if (releaseId !== undefined) {
@@ -463,24 +722,47 @@ export class ElectronRuntimeManager {
     // Only this environment's current cache epoch is disposable. Never remove
     // userData, dsh-containers, profiles, or data-transaction journals.
     const state = createEmptyRuntimeState(this.options.environment);
+    if (wasHarnessProvisioned) {
+      state.harnessProvisioned = true;
+    }
     // Keep the selected compatible baseline durable across interruption of cleanup.
     await this.writeAcquisition(manifest);
-    await this.writeState(state);
+    await this.runStateCommit(() => this.writeState(state));
     await Promise.all([this.releasesPath, this.downloadsPath, this.stagingPath]
       .map(target => rm(target, { recursive: true, force: true })));
     this.legacyUnmarkedReleaseIds.clear();
     this.discardExistingRuntime = false;
-    await this.ensureDirectories();
-    await this.install(manifest, progress);
-    beginRuntimeCandidate(state, manifest.releaseId);
-    await this.markProfileCandidateAttempted(state);
-    await this.writeState(state);
+    await this.ensureDirectories({ cleanStaging: true });
+    const resetInstallMode = this.shouldInstallPluginOnly(state) ? "plugin-only" : "full";
+    await this.install(manifest, progress, resetInstallMode);
+    await this.runStateCommit(async () => {
+      beginRuntimeCandidate(state, manifest.releaseId);
+      await this.markProfileCandidateAttempted(state);
+      await this.writeState(state);
+    });
     return this.resolveRelease(manifest.releaseId, true);
+  }
+
+  async hasProvisionedHarness(): Promise<boolean> {
+    const state = await this.readState();
+    if (state.harnessProvisioned === true) return true;
+    const inspectedReleaseIds = [state.candidateReleaseId, state.activeReleaseId].filter(
+      (id): id is string => id !== undefined
+    );
+    for (const inspectedId of inspectedReleaseIds) {
+      if (await hasFullElectronRuntimeReceipt(path.join(this.releasesPath, inspectedId))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   async reloadCurrentEnvironment(
     progress?: (state: RuntimeInstallProgress) => void
   ): Promise<ResolvedElectronRuntime> {
+    if (this.resetInFlight !== undefined || this.installHarnessInFlight !== undefined) {
+      throw new Error("Cannot reload runtime environment while another runtime operation is running");
+    }
     await this.ensureDirectories();
     const state = await this.readState();
     await this.persistMigratedStateIfNeeded(state);
@@ -499,23 +781,28 @@ export class ElectronRuntimeManager {
       rm(path.join(this.downloadsPath, `${manifest.artifacts.requiredPlugin.sha256}.tar.zst`), { force: true })
     ]);
     this.discardExistingRuntime = true;
+    const installMode = this.shouldInstallPluginOnly(state) ? "plugin-only" : "full";
     try {
-      await this.install(manifest, progress);
+      await this.install(manifest, progress, installMode);
     } catch (error) {
       throw this.badReleaseError(
         manifest.releaseId,
         `重新加载失败：${errorMessage(error)}`
       );
     }
-    beginRuntimeCandidate(state, manifest.releaseId);
-    await this.markProfileCandidateAttempted(state);
-    await this.writeState(state);
+    await this.runStateCommit(async () => {
+      if (installMode === "full") state.harnessProvisioned = true;
+      beginRuntimeCandidate(state, manifest.releaseId);
+      await this.markProfileCandidateAttempted(state);
+      await this.writeState(state);
+    });
     return await this.resolveRelease(manifest.releaseId, true);
   }
 
   private async install(
     manifest: ElectronRuntimeManifest,
-    progress?: (state: RuntimeInstallProgress) => void
+    progress?: (state: RuntimeInstallProgress) => void,
+    mode: "full" | "plugin-only" = "full"
   ): Promise<void> {
     // Persist the selected pair before downloading either archive. A retry may
     // finish entirely from local verified archives without reaching the feed.
@@ -523,8 +810,10 @@ export class ElectronRuntimeManager {
     const releasePath = path.join(this.releasesPath, manifest.releaseId);
     if (!this.discardExistingRuntime) {
       try {
-        await this.resolveRelease(manifest.releaseId, false);
-        return;
+        const existing = await this.resolveRelease(manifest.releaseId, false);
+        if (mode === "plugin-only" || existing.harnessInstalled) {
+          return;
+        }
       } catch {
         // A complete same-environment release is reusable; every other shape is replaced through staging.
       }
@@ -533,7 +822,11 @@ export class ElectronRuntimeManager {
     await rm(stagingPath, { recursive: true, force: true });
     await mkdir(stagingPath, { recursive: true });
     await withStagingCleanup(async () => {
-      await this.options.installRelease(manifest, stagingPath, progress);
+      if (mode === "plugin-only" && this.options.installPluginOnly !== undefined) {
+        await this.options.installPluginOnly(manifest, stagingPath, progress);
+      } else {
+        await this.options.installRelease(manifest, stagingPath, progress);
+      }
       await writeFile(
         path.join(stagingPath, RELEASE_ENVIRONMENT_RECEIPT),
         `${JSON.stringify({ schemaVersion: 1, environment: this.options.environment }, null, 2)}\n`,
@@ -570,14 +863,48 @@ export class ElectronRuntimeManager {
     }
     await this.assertReleaseEnvironment(releaseId, releasePath);
     const dshBinPath = path.join(releasePath, manifest.artifacts.harness.entry);
-    const pluginPath = path.join(releasePath, manifest.artifacts.requiredPlugin.target);
+    const harnessPluginPath = path.join(releasePath, manifest.artifacts.requiredPlugin.target);
+    const standalonePluginDir = path.join(releasePath, PLUGIN_ONLY_DIRECTORY);
     const packageManagerBinPath = path.join(releasePath, "harness", "node_modules", ".bin");
     const packageManagerCliPath = path.join(releasePath, "harness", "node_modules", "pnpm", "bin", "pnpm.cjs");
+    const [hasFullReceipt, hasPluginReceipt] = await Promise.all([
+      hasFullElectronRuntimeReceipt(releasePath),
+      hasPluginOnlyReceipt(releasePath)
+    ]);
+    if (hasPluginReceipt && !hasFullReceipt) {
+      try {
+        await Promise.all([
+          access(path.join(standalonePluginDir, "package.json")),
+          access(path.join(standalonePluginDir, "lib", "index.js"))
+        ]);
+      } catch (error) {
+        if (!isMissingFile(error)) throw error;
+        throw new RuntimeArtifactValidationError(
+          "REQUIRED_FILE_MISSING",
+          `Electron runtime plugin release ${releaseId} is missing a required file`,
+          "verify",
+          { cause: error }
+        );
+      }
+      await this.validatePluginOnly(manifest, releasePath);
+      return {
+        releaseId,
+        releasePath,
+        manifest,
+        probation,
+        harnessInstalled: false,
+        dshBinPath,
+        pluginPath: standalonePluginDir,
+        standalonePluginPath: standalonePluginDir,
+        packageManagerBinPath,
+        packageManagerCliPath
+      };
+    }
     try {
       await Promise.all([
         access(dshBinPath),
-        access(path.join(pluginPath, "package.json")),
-        access(path.join(pluginPath, "lib", "index.js")),
+        access(path.join(harnessPluginPath, "package.json")),
+        access(path.join(harnessPluginPath, "lib", "index.js")),
         access(packageManagerCliPath)
       ]);
     } catch (error) {
@@ -590,7 +917,24 @@ export class ElectronRuntimeManager {
       );
     }
     await this.validateRelease(manifest, releasePath);
-    return { releaseId, releasePath, manifest, probation, dshBinPath, pluginPath, packageManagerBinPath, packageManagerCliPath };
+    let standalonePluginPath = harnessPluginPath;
+    if (hasPluginReceipt) {
+      // Never execute the independent plugin/ copy without verifying its own receipt.
+      await this.validatePluginOnly(manifest, releasePath);
+      standalonePluginPath = standalonePluginDir;
+    }
+    return {
+      releaseId,
+      releasePath,
+      manifest,
+      probation,
+      harnessInstalled: true,
+      dshBinPath,
+      pluginPath: harnessPluginPath,
+      standalonePluginPath,
+      packageManagerBinPath,
+      packageManagerCliPath
+    };
   }
 
   private async assertReleaseEnvironment(releaseId: string, releasePath: string): Promise<void> {
@@ -762,13 +1106,43 @@ export class ElectronRuntimeManager {
       .map(entry => rm(path.join(this.downloadsPath, entry.name), { recursive: true, force: true })));
   }
 
-  private async ensureDirectories(): Promise<void> {
+  private async runStateCommit<T>(task: () => Promise<T>): Promise<T> {
+    const previous = this.stateCommitTail;
+    let release!: () => void;
+    this.stateCommitTail = new Promise<void>(resolve => { release = resolve; });
+    await previous.catch(() => undefined);
+    try {
+      return await task();
+    } finally {
+      release();
+    }
+  }
+
+  private async cleanupUnreferencedCandidate(state: RuntimeInstallState, releaseId: string): Promise<void> {
+    const referenced = new Set([
+      state.activeReleaseId,
+      state.previousReleaseId,
+      state.candidateReleaseId,
+      ...state.deferredReleases.map(item => item.releaseId)
+    ]);
+    if (referenced.has(releaseId)) return;
+    await rm(path.join(this.releasesPath, releaseId), { recursive: true, force: true }).catch(() => undefined);
+  }
+
+  private async ensureDirectories(options: { cleanStaging?: boolean } = {}): Promise<void> {
     await mkdir(this.options.root, { recursive: true });
+    if (options.cleanStaging === true) {
+      await Promise.all([
+        mkdir(this.releasesPath, { recursive: true }),
+        rm(this.stagingPath, { recursive: true, force: true })
+      ]);
+      await mkdir(this.stagingPath, { recursive: true });
+      return;
+    }
     await Promise.all([
       mkdir(this.releasesPath, { recursive: true }),
-      rm(this.stagingPath, { recursive: true, force: true })
+      mkdir(this.stagingPath, { recursive: true })
     ]);
-    await mkdir(this.stagingPath, { recursive: true });
   }
 
   private async readAcquisition(): Promise<ElectronRuntimeManifest | undefined> {

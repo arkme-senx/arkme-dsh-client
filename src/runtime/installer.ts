@@ -1,6 +1,7 @@
+// PARITY_SPEC: docs/feature-parity/on-demand-harness-install.md
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { access, mkdir, readFile, statfs, writeFile } from "node:fs/promises";
+import { access, cp, mkdir, readdir, readFile, rename, rm, statfs, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { extractTarZstd } from "./archive.js";
 import { downloadRuntimeArtifact } from "./download.js";
@@ -8,13 +9,24 @@ import { RuntimeArtifactValidationError } from "./errors.js";
 import type { ElectronRuntimeManifest } from "./manifest.js";
 import type { RuntimeInstallProgress } from "./manager.js";
 
+export const PLUGIN_ONLY_DIRECTORY = "plugin";
+export const PLUGIN_ONLY_RECEIPT_FILE = "plugin-install-receipt.json";
+export const FULL_RUNTIME_RECEIPT_FILE = "install-receipt.json";
+
 interface InstallElectronRuntimeOptions {
   downloadsPath: string;
   fetcher: typeof fetch;
+  signal?: AbortSignal;
   onProgress?: (progress: RuntimeInstallProgress) => void;
 }
 
 const DISK_SAFETY_RESERVE = 512 * 1024 * 1024;
+const RESERVED_RUNTIME_FILES = [
+  "runtime-environment.json",
+  "release.json",
+  FULL_RUNTIME_RECEIPT_FILE,
+  PLUGIN_ONLY_RECEIPT_FILE
+] as const;
 
 export async function installElectronRuntimeRelease(
   manifest: ElectronRuntimeManifest,
@@ -85,7 +97,7 @@ export async function installElectronRuntimeRelease(
     maxEntries: 500_000,
     maxUnpackedBytes: manifest.artifacts.requiredPlugin.unpackedSize
   });
-  for (const reserved of ["runtime-environment.json", "release.json", "install-receipt.json"]) {
+  for (const reserved of RESERVED_RUNTIME_FILES) {
     if (await exists(path.join(stagingPath, reserved))) {
       throw new RuntimeArtifactValidationError(
         "RESERVED_RUNTIME_FILE",
@@ -100,6 +112,194 @@ export async function installElectronRuntimeRelease(
   progress.harnessPercent = 100;
   progress.pluginPercent = 100;
   notify("install");
+}
+
+/**
+ * First-install stage A: download, extract and verify only the self-contained
+ * Arkme plugin artifact into `stagingPath/plugin` without downloading Harness.
+ */
+export async function installElectronPluginOnly(
+  manifest: ElectronRuntimeManifest,
+  stagingPath: string,
+  options: InstallElectronRuntimeOptions
+): Promise<void> {
+  await Promise.all([
+    mkdir(stagingPath, { recursive: true }),
+    mkdir(options.downloadsPath, { recursive: true })
+  ]);
+  await ensurePluginDiskCapacity(stagingPath, manifest);
+  const progress = { pluginPercent: 0 };
+  const notify = (phase: RuntimeInstallProgress["phase"]) => options.onProgress?.({
+    kind: "runtime-installing",
+    scope: "plugin-only",
+    phase,
+    harnessPercent: 0,
+    pluginPercent: progress.pluginPercent
+  });
+  notify("download");
+  const pluginDownload = path.join(options.downloadsPath, `${manifest.artifacts.requiredPlugin.sha256}.tar.zst`);
+  await downloadRuntimeArtifact({
+    artifact: manifest.artifacts.requiredPlugin,
+    destination: pluginDownload,
+    fetcher: options.fetcher,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+    retryDelaysMs: [0],
+    onProgress: percent => {
+      progress.pluginPercent = percent;
+      notify("download");
+    }
+  });
+  options.signal?.throwIfAborted();
+  notify("verify");
+
+  const pluginTarget = path.join(stagingPath, PLUGIN_ONLY_DIRECTORY);
+  await mkdir(pluginTarget, { recursive: true });
+  await extractTarZstd(pluginDownload, pluginTarget, {
+    maxEntries: 500_000,
+    maxUnpackedBytes: manifest.artifacts.requiredPlugin.unpackedSize
+  });
+  for (const reserved of RESERVED_RUNTIME_FILES) {
+    if (await exists(path.join(stagingPath, reserved))) {
+      throw new RuntimeArtifactValidationError(
+        "RESERVED_RUNTIME_FILE",
+        `Electron runtime artifact must not contain reserved file ${reserved}`,
+        "install"
+      );
+    }
+  }
+  notify("install");
+  await validateInstalledPluginLayout(manifest, pluginTarget);
+  await writePluginIntegrityReceipt(manifest, stagingPath);
+  progress.pluginPercent = 100;
+  notify("install");
+}
+
+/**
+ * On-demand stage B: download and extract the DeepSeek Harness runtime into
+ * an existing verified plugin-only release directory without disturbing the
+ * running `releasePath/plugin` tree (critical for Windows file-locking safety).
+ */
+export async function installElectronHarnessIntoRelease(
+  manifest: ElectronRuntimeManifest,
+  releasePath: string,
+  stagingPath: string,
+  options: InstallElectronRuntimeOptions
+): Promise<void> {
+  await Promise.all([
+    mkdir(stagingPath, { recursive: true }),
+    mkdir(options.downloadsPath, { recursive: true })
+  ]);
+  await ensureHarnessSupplementDiskCapacity(releasePath, manifest);
+  const progress = { harnessPercent: 0 };
+  const notify = (phase: RuntimeInstallProgress["phase"]) => options.onProgress?.({
+    kind: "runtime-installing",
+    scope: "harness-only",
+    phase,
+    harnessPercent: progress.harnessPercent,
+    pluginPercent: 100
+  });
+  notify("download");
+  const harnessDownload = path.join(options.downloadsPath, `${manifest.artifacts.harness.sha256}.tar.zst`);
+  await downloadRuntimeArtifact({
+    artifact: manifest.artifacts.harness,
+    destination: harnessDownload,
+    fetcher: options.fetcher,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+    retryDelaysMs: [0],
+    onProgress: percent => {
+      progress.harnessPercent = percent;
+      notify("download");
+    }
+  });
+  options.signal?.throwIfAborted();
+  notify("verify");
+
+  await extractTarZstd(harnessDownload, stagingPath, {
+    maxEntries: 500_000,
+    maxUnpackedBytes: manifest.artifacts.harness.unpackedSize
+  });
+  options.signal?.throwIfAborted();
+  const pluginTarget = path.join(stagingPath, ...manifest.artifacts.requiredPlugin.target.split("/"));
+  if (await exists(pluginTarget)) {
+    throw new RuntimeArtifactValidationError(
+      "HARNESS_CONTAINS_PLUGIN",
+      "Electron Harness artifact must not contain the Arkme plugin package",
+      "install"
+    );
+  }
+  for (const reserved of RESERVED_RUNTIME_FILES) {
+    if (await exists(path.join(stagingPath, reserved))) {
+      throw new RuntimeArtifactValidationError(
+        "RESERVED_RUNTIME_FILE",
+        `Electron runtime artifact must not contain reserved file ${reserved}`,
+        "install"
+      );
+    }
+  }
+  notify("install");
+  const existingPluginDir = path.join(releasePath, PLUGIN_ONLY_DIRECTORY);
+  await mkdir(path.dirname(pluginTarget), { recursive: true });
+  if (await exists(existingPluginDir)) {
+    if (await hasPluginOnlyReceipt(releasePath)) {
+      await validateInstalledElectronPlugin(manifest, releasePath);
+    }
+    await cp(existingPluginDir, pluginTarget, { recursive: true });
+  } else {
+    const pluginDownload = path.join(options.downloadsPath, `${manifest.artifacts.requiredPlugin.sha256}.tar.zst`);
+    await downloadRuntimeArtifact({
+      artifact: manifest.artifacts.requiredPlugin,
+      destination: pluginDownload,
+      fetcher: options.fetcher,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      retryDelaysMs: [0]
+    });
+    await mkdir(pluginTarget, { recursive: true });
+    await extractTarZstd(pluginDownload, pluginTarget, {
+      maxEntries: 500_000,
+      maxUnpackedBytes: manifest.artifacts.requiredPlugin.unpackedSize
+    });
+  }
+  await validateInstalledRuntimeLayout(manifest, stagingPath);
+  await writeIntegrityReceipt(manifest, stagingPath);
+  options.signal?.throwIfAborted();
+
+  // Commit point: once we pass the final abort check above, perform the local
+  // directory + receipt promotion atomically without aborting mid-commit.
+  const targetHarnessDir = path.join(releasePath, "harness");
+  const targetReceiptPath = path.join(releasePath, FULL_RUNTIME_RECEIPT_FILE);
+  let alreadyCommitted = false;
+  if (await exists(targetReceiptPath)) {
+    try {
+      await validateInstalledElectronRuntime(manifest, releasePath);
+      alreadyCommitted = true;
+    } catch {
+      await rm(targetReceiptPath, { force: true });
+    }
+  }
+  if (!alreadyCommitted) {
+    await rm(targetHarnessDir, { recursive: true, force: true });
+    await rename(path.join(stagingPath, "harness"), targetHarnessDir);
+    await rename(path.join(stagingPath, FULL_RUNTIME_RECEIPT_FILE), targetReceiptPath);
+  }
+  progress.harnessPercent = 100;
+  notify("install");
+}
+
+export async function hasFullElectronRuntimeReceipt(releasePath: string): Promise<boolean> {
+  return await exists(path.join(releasePath, FULL_RUNTIME_RECEIPT_FILE));
+}
+
+export async function hasPluginOnlyReceipt(releasePath: string): Promise<boolean> {
+  return await exists(path.join(releasePath, PLUGIN_ONLY_RECEIPT_FILE));
+}
+
+export async function validateInstalledElectronPlugin(
+  manifest: ElectronRuntimeManifest,
+  releasePath: string
+): Promise<void> {
+  const pluginPath = path.join(releasePath, PLUGIN_ONLY_DIRECTORY);
+  await validateInstalledPluginLayout(manifest, pluginPath);
+  await verifyPluginIntegrityReceipt(manifest, releasePath);
 }
 
 export async function validateInstalledElectronRuntime(
@@ -175,7 +375,7 @@ async function validateInstalledRuntimeLayout(
 
 async function writeIntegrityReceipt(manifest: ElectronRuntimeManifest, root: string): Promise<void> {
   const files: Record<string, string> = {};
-  for (const relativePath of integrityPaths(manifest)) {
+  for (const relativePath of await fullIntegrityPaths(manifest, root)) {
     files[relativePath] = await sha256File(path.join(root, ...relativePath.split("/")));
   }
   await writeFile(path.join(root, "install-receipt.json"), `${JSON.stringify({
@@ -188,7 +388,7 @@ async function writeIntegrityReceipt(manifest: ElectronRuntimeManifest, root: st
 async function verifyIntegrityReceipt(manifest: ElectronRuntimeManifest, root: string): Promise<void> {
   const receipt = await readJson(path.join(root, "install-receipt.json"));
   const files = objectValue(receipt.files);
-  const expectedPaths = integrityPaths(manifest);
+  const expectedPaths = await fullIntegrityPaths(manifest, root);
   if (
     receipt.schemaVersion !== 1
     || receipt.releaseId !== manifest.releaseId
@@ -235,10 +435,189 @@ function integrityPaths(manifest: ElectronRuntimeManifest): string[] {
   ];
 }
 
+async function fullIntegrityPaths(manifest: ElectronRuntimeManifest, root: string): Promise<string[]> {
+  const base = integrityPaths(manifest);
+  const pluginTarget = manifest.artifacts.requiredPlugin.target;
+  const extras = await standaloneAssetIntegrityPaths(root, pluginTarget, false);
+  return [...base, ...extras];
+}
+
 async function sha256File(filePath: string): Promise<string> {
   const hash = createHash("sha256");
   for await (const chunk of createReadStream(filePath)) hash.update(chunk as Buffer);
   return hash.digest("hex");
+}
+
+async function validateInstalledPluginLayout(
+  manifest: ElectronRuntimeManifest,
+  pluginPath: string
+): Promise<void> {
+  const plugin = await readJson(path.join(pluginPath, "package.json"));
+  if (plugin.name !== "@senguoyun/dsh-arkme" || plugin.version !== manifest.artifacts.requiredPlugin.version) {
+    throw new RuntimeArtifactValidationError("PLUGIN_IDENTITY_MISMATCH", "Installed Arkme plugin identity is invalid");
+  }
+  try {
+    await Promise.all([
+      access(path.join(pluginPath, "cordis.patch.yml")),
+      access(path.join(pluginPath, "lib", "index.js")),
+      access(path.join(pluginPath, "lib", "client.js"))
+    ]);
+  } catch (error) {
+    if (!isMissingFile(error)) throw error;
+    throw new RuntimeArtifactValidationError(
+      "REQUIRED_FILE_MISSING",
+      "Electron runtime plugin installation is missing a required file",
+      "verify",
+      { cause: error }
+    );
+  }
+  try {
+    await Promise.all([
+      access(path.join(pluginPath, "lib", "standalone-core.js")),
+      access(path.join(pluginPath, "lib", "standalone-shell.js"))
+    ]);
+  } catch (error) {
+    if (!isMissingFile(error)) throw error;
+    throw new RuntimeArtifactValidationError(
+      "STANDALONE_BUNDLE_MISSING",
+      "Electron runtime plugin installation is missing required standalone core/shell entries",
+      "verify",
+      { cause: error }
+    );
+  }
+}
+
+async function writePluginIntegrityReceipt(manifest: ElectronRuntimeManifest, root: string): Promise<void> {
+  const candidates = await pluginIntegrityPaths(root);
+  const files: Record<string, string> = {};
+  for (const relativePath of candidates) {
+    files[relativePath] = await sha256File(path.join(root, ...relativePath.split("/")));
+  }
+  await writeFile(path.join(root, PLUGIN_ONLY_RECEIPT_FILE), `${JSON.stringify({
+    schemaVersion: 1,
+    releaseId: manifest.releaseId,
+    pluginDir: PLUGIN_ONLY_DIRECTORY,
+    files
+  }, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+}
+
+async function verifyPluginIntegrityReceipt(manifest: ElectronRuntimeManifest, root: string): Promise<void> {
+  const receipt = await readJson(path.join(root, PLUGIN_ONLY_RECEIPT_FILE));
+  const files = objectValue(receipt.files);
+  const expectedPaths = await pluginIntegrityPaths(root);
+  if (
+    receipt.schemaVersion !== 1
+    || receipt.releaseId !== manifest.releaseId
+    || receipt.pluginDir !== PLUGIN_ONLY_DIRECTORY
+    || Object.keys(files).sort().join("\n") !== [...expectedPaths].sort().join("\n")
+  ) {
+    throw new RuntimeArtifactValidationError(
+      "INTEGRITY_RECEIPT_INVALID",
+      "Electron runtime plugin integrity receipt is invalid"
+    );
+  }
+  for (const relativePath of expectedPaths) {
+    const expected = files[relativePath];
+    let actual: string;
+    try {
+      actual = await sha256File(path.join(root, ...relativePath.split("/")));
+    } catch (error) {
+      if (!isMissingFile(error)) throw error;
+      throw new RuntimeArtifactValidationError(
+        "REQUIRED_FILE_MISSING",
+        `Electron runtime plugin installation is missing required file ${relativePath}`,
+        "verify",
+        { cause: error }
+      );
+    }
+    if (typeof expected !== "string" || !/^[a-f0-9]{64}$/.test(expected) || actual !== expected) {
+      throw new RuntimeArtifactValidationError(
+        "INTEGRITY_MISMATCH",
+        `Electron runtime plugin installation integrity mismatch: ${relativePath}`
+      );
+    }
+  }
+}
+
+async function pluginIntegrityPaths(root: string): Promise<string[]> {
+  const required = [
+    `${PLUGIN_ONLY_DIRECTORY}/package.json`,
+    `${PLUGIN_ONLY_DIRECTORY}/cordis.patch.yml`,
+    `${PLUGIN_ONLY_DIRECTORY}/lib/index.js`,
+    `${PLUGIN_ONLY_DIRECTORY}/lib/client.js`
+  ];
+  const standaloneAssets = await standaloneAssetIntegrityPaths(root, PLUGIN_ONLY_DIRECTORY, true);
+  return [...required, ...standaloneAssets];
+}
+
+async function standaloneAssetIntegrityPaths(
+  root: string,
+  pluginPrefix: string,
+  requireStandaloneEntries: boolean
+): Promise<string[]> {
+  const paths: string[] = [];
+  const entries = [
+    `${pluginPrefix}/lib/standalone-core.js`,
+    `${pluginPrefix}/lib/standalone-shell.js`
+  ];
+  for (const relativePath of entries) {
+    if (requireStandaloneEntries || await exists(path.join(root, ...relativePath.split("/")))) {
+      paths.push(relativePath);
+    }
+  }
+  const optionalCss = `${pluginPrefix}/lib/standalone-shell.css`;
+  if (await exists(path.join(root, ...optionalCss.split("/")))) {
+    paths.push(optionalCss);
+  }
+  const chunksRelative = `${pluginPrefix}/lib/standalone-chunks`;
+  const chunksAbsolute = path.join(root, ...chunksRelative.split("/"));
+  const chunkFiles = await collectRelativeFilesSorted(chunksAbsolute, chunksRelative);
+  paths.push(...chunkFiles);
+  return paths;
+}
+
+async function collectRelativeFilesSorted(directory: string, relativePrefix: string): Promise<string[]> {
+  let entries;
+  try {
+    entries = await readdir(directory, { withFileTypes: true });
+  } catch (error) {
+    if (isMissingFile(error)) return [];
+    throw error;
+  }
+  const results: string[] = [];
+  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+    const childRelative = `${relativePrefix}/${entry.name}`;
+    const childAbsolute = path.join(directory, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...await collectRelativeFilesSorted(childAbsolute, childRelative));
+    } else if (entry.isFile()) {
+      results.push(childRelative);
+    }
+  }
+  return results;
+}
+
+async function ensurePluginDiskCapacity(root: string, manifest: ElectronRuntimeManifest): Promise<void> {
+  const required = manifest.artifacts.requiredPlugin.size
+    + manifest.artifacts.requiredPlugin.unpackedSize
+    + DISK_SAFETY_RESERVE;
+  const disk = await statfs(root);
+  const available = disk.bavail * disk.bsize;
+  if (available < required) {
+    throw new Error(`Insufficient disk space for Arkme plugin runtime: need ${required} bytes`);
+  }
+}
+
+async function ensureHarnessSupplementDiskCapacity(root: string, manifest: ElectronRuntimeManifest): Promise<void> {
+  const required = manifest.artifacts.harness.size
+    + manifest.artifacts.harness.unpackedSize
+    + manifest.artifacts.requiredPlugin.unpackedSize
+    + DISK_SAFETY_RESERVE;
+  const disk = await statfs(root);
+  const available = disk.bavail * disk.bsize;
+  if (available < required) {
+    throw new Error(`Insufficient disk space for DeepSeek Harness runtime: need ${required} bytes`);
+  }
 }
 
 async function ensureDiskCapacity(root: string, manifest: ElectronRuntimeManifest): Promise<void> {
