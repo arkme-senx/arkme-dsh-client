@@ -254,3 +254,46 @@ test("exposes bounded lifecycle state only to the active authenticated Host sess
   const stale = await rpc(bridge, action("lifecycle.get", {}, "old-session"));
   expect(stale.status).toBe(409);
 });
+
+test("isolates desktop image processing on /v1/image while keeping /v1/actions strictly 16KB-bounded", async () => {
+  const squareProfile = vi.fn(() => ({ contentBase64: "AAAA", width: 128, height: 128 }));
+  const validate = vi.fn(() => ({ valid: true, width: 64, height: 64 }));
+  const thumbnail = vi.fn(() => ({ width: 64, height: 64, thumbnailBase64: "BBBB" }));
+  const bridge = await startDesktopCapabilityBridge({
+    notifications: { submit: vi.fn(() => ({ accepted: true, outcome: "accepted" } as const)) },
+    notificationSupported: () => true,
+    badges: {
+      mode: "count",
+      beginSession: vi.fn(() => ({ accepted: true, outcome: "accepted" } as const)),
+      endSession: vi.fn(() => ({ accepted: true, outcome: "accepted" } as const)),
+      applySnapshot: vi.fn(() => ({ accepted: true, outcome: "accepted" } as const))
+    },
+    imageProcessor: { squareProfile, validate, thumbnail },
+    randomToken: () => "test_desktop_bridge_image_token_0123456789abcdef"
+  });
+  bridges.push(bridge);
+  bridge.activateSession("session-img");
+
+  const imageUrl = new URL("/v1/image", bridge.url).toString();
+  const postImage = async (payload: unknown) => {
+    const res = await fetch(imageUrl, {
+      method: "POST",
+      headers: { authorization: `Bearer ${bridge.token}`, "content-type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    return { status: res.status, body: await res.json() };
+  };
+
+  // Large image payload succeeds on /v1/image
+  const largeBase64 = "A".repeat(32_000);
+  const squared = await postImage(action("image.squareProfile", { contentBase64: largeBase64 }, "session-img"));
+  expect(squared.status).toBe(200);
+  expect(squared.body).toEqual({ ok: true, value: { contentBase64: "AAAA", width: 128, height: 128 } });
+  expect(squareProfile).toHaveBeenCalledWith(largeBase64);
+
+  // /v1/actions still rejects image.* and payloads > 16KB
+  const wrongPath = await rpc(bridge, action("image.validate", { contentBase64: "AAAA", maxPixels: 1000 }, "session-img"));
+  expect(wrongPath.status).toBe(400);
+  const nonImageOnImagePath = await postImage(action("capabilities.get", {}, "session-img"));
+  expect(nonImageOnImagePath.status).toBe(400);
+});

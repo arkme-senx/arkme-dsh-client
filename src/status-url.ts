@@ -19,6 +19,7 @@ export function createStatusPageUrl(
     url.searchParams.set("phase", state.phase);
     url.searchParams.set("harnessPercent", String(clampPercent(state.harnessPercent)));
     url.searchParams.set("pluginPercent", String(clampPercent(state.pluginPercent)));
+    if (state.scope !== undefined) url.searchParams.set("scope", state.scope);
   }
   if ("workspacePath" in state && state.workspacePath !== undefined) {
     url.searchParams.set("workspace", state.workspacePath);

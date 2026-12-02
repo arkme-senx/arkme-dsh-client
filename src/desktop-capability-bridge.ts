@@ -1,4 +1,5 @@
 import type { DesktopDeviceLockOwner } from "./device-lock-owner.js";
+import type { DesktopImageProcessorPort } from "./desktop-image-processor.js";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import {
   createServer,
@@ -20,8 +21,11 @@ import {
 } from "./native-badge.js";
 
 const BRIDGE_PATH = "/v1/actions";
+const IMAGE_BRIDGE_PATH = "/v1/image";
 const DEFAULT_MAX_BODY_BYTES = 16 * 1_024;
+const IMAGE_MAX_BODY_BYTES = 15 * 1024 * 1024;
 const DEFAULT_REQUEST_TIMEOUT_MS = 5_000;
+const IMAGE_REQUEST_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_CONNECTIONS = 16;
 
 export type DesktopCapabilityAction =
@@ -33,7 +37,10 @@ export type DesktopCapabilityAction =
   | "account.scope.attest"
   | "account.scope.prepare"
   | "account.scope.commit"
-  | "account.scope.abort";
+  | "account.scope.abort"
+  | "image.squareProfile"
+  | "image.validate"
+  | "image.thumbnail";
 
 export type DesktopAccountScopeIdentity =
   | { kind: "guest" }
@@ -61,6 +68,7 @@ export interface DesktopCapabilityBridge {
 
 interface DesktopCapabilityBridgeOptions {
   deviceLock?: DesktopDeviceLockOwner;
+  imageProcessor?: DesktopImageProcessorPort;
   notifications: Pick<DesktopNotificationCoordinator, "submit">;
   notificationSupported(): boolean;
   badges: Pick<NativeBadgeCoordinator, "mode" | "beginSession" | "endSession" | "applySnapshot">;
@@ -106,7 +114,9 @@ export async function startDesktopCapabilityBridge(
       state
     });
   });
-  server.requestTimeout = requestTimeoutMs;
+  server.requestTimeout = options.imageProcessor !== undefined
+    ? Math.max(requestTimeoutMs, IMAGE_REQUEST_TIMEOUT_MS)
+    : requestTimeoutMs;
   server.headersTimeout = requestTimeoutMs;
   server.keepAliveTimeout = 1_000;
   server.maxHeadersCount = 24;
@@ -162,12 +172,68 @@ async function handleRequest(
 ): Promise<void> {
   setResponseSecurityHeaders(response);
   try {
-    assertRequestEnvelope(request, context.state.authority, context.token);
-    const body = await readJsonBody(request, context.maxBodyBytes, context.requestTimeoutMs);
+    const endpoint = assertRequestEnvelope(request, context.state.authority, context.token, context.imageProcessor !== undefined);
+    const bodyLimit = endpoint === "image" ? IMAGE_MAX_BODY_BYTES : context.maxBodyBytes;
+    const timeoutMs = endpoint === "image" ? Math.max(context.requestTimeoutMs, IMAGE_REQUEST_TIMEOUT_MS) : context.requestTimeoutMs;
+    const body = await readJsonBody(request, bodyLimit, timeoutMs);
     const action = parseBridgeRequest(body);
+    const isImageAction = action.action.startsWith("image.");
+    if ((endpoint === "image") !== isImageAction) {
+      throw new BridgeHttpError(400, "invalid_request");
+    }
     const activeSessionId = context.state.activeSessionId;
     if (activeSessionId === null || action.sessionId !== activeSessionId) {
       throw new BridgeHttpError(409, "stale_session");
+    }
+
+    if (isImageAction) {
+      const processor = context.imageProcessor;
+      if (processor === undefined) throw new BridgeHttpError(501, "unsupported");
+      if (action.action === "image.squareProfile") {
+        assertExactKeys(action.payload, ["contentBase64"]);
+        if (typeof action.payload.contentBase64 !== "string") throw new BridgeHttpError(400, "invalid_request");
+        try {
+          writeJson(response, 200, { ok: true, value: processor.squareProfile(action.payload.contentBase64) });
+        } catch {
+          throw new BridgeHttpError(422, "invalid_image");
+        }
+        return;
+      }
+      if (action.action === "image.validate") {
+        assertExactKeys(action.payload, ["contentBase64", "maxPixels"]);
+        if (typeof action.payload.contentBase64 !== "string" || typeof action.payload.maxPixels !== "number") {
+          throw new BridgeHttpError(400, "invalid_request");
+        }
+        try {
+          writeJson(response, 200, { ok: true, value: processor.validate(action.payload.contentBase64, action.payload.maxPixels) });
+        } catch {
+          writeJson(response, 200, { ok: true, value: { valid: false } });
+        }
+        return;
+      }
+      assertExactKeys(action.payload, ["contentBase64", "maxSide", "quality", "maxBytes"]);
+      if (
+        typeof action.payload.contentBase64 !== "string"
+        || typeof action.payload.maxSide !== "number"
+        || typeof action.payload.quality !== "number"
+        || typeof action.payload.maxBytes !== "number"
+      ) {
+        throw new BridgeHttpError(400, "invalid_request");
+      }
+      try {
+        writeJson(response, 200, {
+          ok: true,
+          value: processor.thumbnail(
+            action.payload.contentBase64,
+            action.payload.maxSide,
+            action.payload.quality,
+            action.payload.maxBytes
+          )
+        });
+      } catch {
+        throw new BridgeHttpError(422, "invalid_image");
+      }
+      return;
     }
 
     if (action.action === "capabilities.get") {
@@ -275,11 +341,21 @@ async function handleRequest(
   }
 }
 
-function assertRequestEnvelope(request: IncomingMessage, authority: string, token: string): void {
+function assertRequestEnvelope(
+  request: IncomingMessage,
+  authority: string,
+  token: string,
+  allowImageEndpoint: boolean
+): "actions" | "image" {
   if (!isLoopbackAddress(request.socket.remoteAddress)) {
     throw new BridgeHttpError(403, "forbidden");
   }
-  if (request.method !== "POST" || request.url !== BRIDGE_PATH) {
+  const endpoint = request.url === BRIDGE_PATH
+    ? "actions"
+    : allowImageEndpoint && request.url === IMAGE_BRIDGE_PATH
+      ? "image"
+      : undefined;
+  if (request.method !== "POST" || endpoint === undefined) {
     throw new BridgeHttpError(404, "not_found");
   }
   if (request.headers.host !== authority || request.headers.origin !== undefined) {
@@ -296,6 +372,7 @@ function assertRequestEnvelope(request: IncomingMessage, authority: string, toke
   if (contentEncoding !== undefined && contentEncoding !== "identity") {
     throw new BridgeHttpError(415, "unsupported_media_type");
   }
+  return endpoint;
 }
 
 function parseBridgeRequest(candidate: unknown): BridgeRequest {
@@ -425,7 +502,10 @@ function isDesktopCapabilityAction(value: unknown): value is DesktopCapabilityAc
     || value === "account.scope.attest"
     || value === "account.scope.prepare"
     || value === "account.scope.commit"
-    || value === "account.scope.abort";
+    || value === "account.scope.abort"
+    || value === "image.squareProfile"
+    || value === "image.validate"
+    || value === "image.thumbnail";
 }
 
 function parseAccountScopeIdentity(value: Record<string, unknown>): DesktopAccountScopeIdentity {

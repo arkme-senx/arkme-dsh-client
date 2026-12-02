@@ -78,6 +78,19 @@ describe("createStatusPageUrl", () => {
     expect(result.searchParams.get("pluginPercent")).toBe("0");
   });
 
+  test("encodes plugin-only runtime installation scope", () => {
+    const result = new URL(createStatusPageUrl("/app/dist/ui/status.html", {
+      kind: "runtime-installing",
+      phase: "download",
+      harnessPercent: 0,
+      pluginPercent: 45,
+      scope: "plugin-only"
+    }));
+
+    expect(result.searchParams.get("scope")).toBe("plugin-only");
+    expect(result.searchParams.get("pluginPercent")).toBe("45");
+  });
+
   test("exposes only the controlled reload action for a blocked Bad Release", () => {
     const result = new URL(createStatusPageUrl("/app/dist/ui/status.html", {
       kind: "failed",

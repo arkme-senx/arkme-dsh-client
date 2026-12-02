@@ -7,3 +7,4 @@
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
 | DSH 按需 PATH 补齐与 Mac 318 独立发布验收 | 待 Mac 发布验收 | v2 | [desktop-dsh-login-path-and-miniapp-ux.md](./desktop-dsh-login-path-and-miniapp-ux.md) | `src/login-shell-path.ts`, `src/harness-supervisor.ts`, `scripts/ci/recover-macos-318.mjs`, `.github/workflows/recover-macos-318.yml` | 2026-11-28 01:01 |
+| 首次安装跳过 DeepSeek Harness 与按需补装契约 | 待实机验收 | v1 | [on-demand-harness-install.md](./on-demand-harness-install.md) | `src/runtime/installer.ts`, `src/runtime/manager.ts`, `src/main.ts`, `src/standalone-core-supervisor.ts`, `src/desktop-capability-bridge.ts`, `src/desktop-image-processor.ts` | 2026-12-01 18:20 |

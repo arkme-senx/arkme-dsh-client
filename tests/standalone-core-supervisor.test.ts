@@ -292,6 +292,10 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
       dshLazyMode: false,
       dshEngineGeneration: 0,
       dshEngineStartPromise: null,
+      dshHarnessInstallAbort: null,
+      pendingWorkspaceSelectionAfterDshReady: false,
+      harnessNodeModulesPath: () => undefined,
+      dshHarnessInstallPromise: null,
       dshWarmupScheduler: new DeferredDshWarmupScheduler(),
       standaloneCoreRecoveryTimer: null,
       standaloneCoreRecoveryState: "idle",
@@ -431,6 +435,10 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
       dshLazyMode: false,
       dshEngineGeneration: 1,
       dshEngineStartPromise: null,
+      dshHarnessInstallAbort: null,
+      pendingWorkspaceSelectionAfterDshReady: false,
+      harnessNodeModulesPath: () => undefined,
+      dshHarnessInstallPromise: null,
       dshWarmupScheduler: new DeferredDshWarmupScheduler(),
       standaloneCoreRecoveryTimer: null,
       standaloneCoreCrashRecovery: new StandaloneCoreCrashRecoveryPolicy(),
@@ -555,6 +563,10 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
       dshLazyMode: false,
       dshEngineGeneration: 1,
       dshEngineStartPromise: null,
+      dshHarnessInstallAbort: null,
+      pendingWorkspaceSelectionAfterDshReady: false,
+      harnessNodeModulesPath: () => undefined,
+      dshHarnessInstallPromise: null,
       dshWarmupScheduler: new DeferredDshWarmupScheduler(),
       standaloneCoreRecoveryTimer: null,
       standaloneCoreRecoveryState: "idle",
@@ -694,6 +706,10 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
       masChannel: false,
       dshEngineGeneration: 1,
       dshEngineStartPromise: null,
+      dshHarnessInstallAbort: null,
+      pendingWorkspaceSelectionAfterDshReady: false,
+      harnessNodeModulesPath: () => undefined,
+      dshHarnessInstallPromise: null,
       dshWarmupScheduler: new DeferredDshWarmupScheduler(),
       standaloneCoreRecoveryTimer: null,
       standaloneCoreRecoveryState: "idle",
@@ -847,6 +863,11 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
           conversationQuitPrepared: false,
           dshEngineGeneration: 1,
           dshEngineStartPromise: null,
+          dshHarnessInstallAbort: null,
+      pendingWorkspaceSelectionAfterDshReady: false,
+      harnessNodeModulesPath: () => undefined,
+          dshHarnessInstallPromise: null,
+          activeLaunchRuntime: null,
           dshWarmupScheduler: new DeferredDshWarmupScheduler(),
           standaloneCoreRecoveryTimer: null,
           standaloneCoreRecoveryState: "idle",
@@ -977,6 +998,10 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
           dshLazyMode: true,
           dshEngineGeneration: 1,
           dshEngineStartPromise: null,
+          dshHarnessInstallAbort: null,
+      pendingWorkspaceSelectionAfterDshReady: false,
+      harnessNodeModulesPath: () => undefined,
+          dshHarnessInstallPromise: null,
           dshWarmupScheduler: scheduler,
           activeLaunchRuntime: {
             arkmePluginPath: "/tmp/plugin-v1",
@@ -1134,15 +1159,17 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         log: bindFailedAfter.logLines.join("\n")
       })).toBe(false);
 
-      // 6) Happy path in lazy mode: probation warmup runs, verifies shell + binds target, commits, and passes smoke!
+      // 6) Happy path in lazy mode (Finding #10): lazy mode is strictly respected during probation
+      // (no automatic 2.2s warmup), while explicit user start runs probation validation, binds target,
+      // commits candidate, and passes smoke!
       const happy = buildContext({ shellVerified: true });
       (happy.ctx.scheduleDeferredDshWarmup as () => void)();
-      expect(happy.scheduler.isScheduled()).toBe(true);
+      expect(happy.scheduler.isScheduled()).toBe(false);
       expect((happy.ctx.desktopDshEngineState as { lazy: boolean; warmupScheduled: boolean })).toMatchObject({
         lazy: true,
-        warmupScheduled: true
+        warmupScheduled: false
       });
-      await vi.advanceTimersByTimeAsync(2_200);
+      await (happy.ctx.ensureBackgroundDshEngineStarted as () => Promise<void>)();
       expect(happy.completeCandidate).toHaveBeenCalledTimes(1);
       expect(happy.timings).toContain("dsh-engine-ready");
       expect(hasCompletedPackagedRuntimeStartup({
@@ -1205,6 +1232,10 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         dshLazyMode: false,
         dshEngineGeneration: 1,
         dshEngineStartPromise: null,
+      dshHarnessInstallAbort: null,
+      pendingWorkspaceSelectionAfterDshReady: false,
+      harnessNodeModulesPath: () => undefined,
+      dshHarnessInstallPromise: null,
         dshWarmupScheduler: new DeferredDshWarmupScheduler(),
         activeLaunchRuntime: {
           arkmePluginPath: "/tmp/plugin-v2",
@@ -1328,6 +1359,10 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         dshLazyMode: false,
         dshEngineGeneration: 1,
         dshEngineStartPromise: null,
+      dshHarnessInstallAbort: null,
+      pendingWorkspaceSelectionAfterDshReady: false,
+      harnessNodeModulesPath: () => undefined,
+      dshHarnessInstallPromise: null,
         dshWarmupScheduler: new DeferredDshWarmupScheduler(),
         activeLaunchRuntime: {
           arkmePluginPath: "/tmp/plugin-v2-upright",
@@ -1561,6 +1596,10 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         dshLazyMode: false,
         dshEngineGeneration: 1,
         dshEngineStartPromise: null,
+      dshHarnessInstallAbort: null,
+      pendingWorkspaceSelectionAfterDshReady: false,
+      harnessNodeModulesPath: () => undefined,
+      dshHarnessInstallPromise: null,
         dshWarmupScheduler: new DeferredDshWarmupScheduler(),
         activeLaunchRuntime: {
           arkmePluginPath: "/tmp/plugin-v2",
@@ -1680,6 +1719,10 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         dshLazyMode: false,
         dshEngineGeneration: 1,
         dshEngineStartPromise: null,
+      dshHarnessInstallAbort: null,
+      pendingWorkspaceSelectionAfterDshReady: false,
+      harnessNodeModulesPath: () => undefined,
+      dshHarnessInstallPromise: null,
         dshWarmupScheduler: new DeferredDshWarmupScheduler(),
         activeLaunchRuntime: {
           arkmePluginPath: "/tmp/plugin-v2",
@@ -1826,6 +1869,10 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         dshLazyMode: false,
         dshEngineGeneration: 1,
         dshEngineStartPromise: null,
+      dshHarnessInstallAbort: null,
+      pendingWorkspaceSelectionAfterDshReady: false,
+      harnessNodeModulesPath: () => undefined,
+      dshHarnessInstallPromise: null,
         dshWarmupScheduler: new DeferredDshWarmupScheduler(),
         activeLaunchRuntime: { arkmePluginPath: "/tmp/plugin-v2" },
         activeAccountScope: { dshHome: "/tmp/dsh", settingsPath: "/tmp/s.json", logPath: "/tmp/l.log", runtimeScopeRef: "web:1" },
@@ -1905,6 +1952,10 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         dshLazyMode: false,
         dshEngineGeneration: 1,
         dshEngineStartPromise: null,
+      dshHarnessInstallAbort: null,
+      pendingWorkspaceSelectionAfterDshReady: false,
+      harnessNodeModulesPath: () => undefined,
+      dshHarnessInstallPromise: null,
         dshWarmupScheduler: new DeferredDshWarmupScheduler(),
         activeLaunchRuntime: {
           arkmePluginPath: "/tmp/plugin-v2",
@@ -2075,6 +2126,10 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         dshLazyMode: false,
         dshEngineGeneration: 1,
         dshEngineStartPromise: null,
+      dshHarnessInstallAbort: null,
+      pendingWorkspaceSelectionAfterDshReady: false,
+      harnessNodeModulesPath: () => undefined,
+      dshHarnessInstallPromise: null,
         dshWarmupScheduler: new DeferredDshWarmupScheduler(),
         activeLaunchRuntime: { arkmePluginPath: candidatePlugin },
         activeAccountScope: { dshHome: "/tmp/dsh", settingsPath: "/tmp/s.json", logPath: "/tmp/l.log", runtimeScopeRef: "web:1" },
@@ -2172,6 +2227,10 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         dshLazyMode: false,
         dshEngineGeneration: 1,
         dshEngineStartPromise: null,
+      dshHarnessInstallAbort: null,
+      pendingWorkspaceSelectionAfterDshReady: false,
+      harnessNodeModulesPath: () => undefined,
+      dshHarnessInstallPromise: null,
         dshWarmupScheduler: new DeferredDshWarmupScheduler(),
         activeLaunchRuntime: { arkmePluginPath: "/tmp/plugin-v2-upright" },
         activeAccountScope: { dshHome: "/tmp/dsh", settingsPath: "/tmp/s.json", logPath: "/tmp/l.log", runtimeScopeRef: "web:1" },
@@ -2267,6 +2326,10 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         dshLazyMode: false,
         dshEngineGeneration: 1,
         dshEngineStartPromise: null,
+      dshHarnessInstallAbort: null,
+      pendingWorkspaceSelectionAfterDshReady: false,
+      harnessNodeModulesPath: () => undefined,
+      dshHarnessInstallPromise: null,
         dshWarmupScheduler: new DeferredDshWarmupScheduler(),
         activeLaunchRuntime: { arkmePluginPath: "/tmp/plugin-v2-upright" },
         activeAccountScope: { dshHome: "/tmp/dsh", settingsPath: "/tmp/s.json", logPath: "/tmp/l.log", runtimeScopeRef: "web:1" },
@@ -2357,6 +2420,10 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         dshLazyMode: false,
         dshEngineGeneration: 1,
         dshEngineStartPromise: null,
+      dshHarnessInstallAbort: null,
+      pendingWorkspaceSelectionAfterDshReady: false,
+      harnessNodeModulesPath: () => undefined,
+      dshHarnessInstallPromise: null,
         dshWarmupScheduler: new DeferredDshWarmupScheduler(),
         activeLaunchRuntime: { arkmePluginPath: "/tmp/plugin-v2-upright" },
         activeAccountScope: { dshHome: "/tmp/dsh", settingsPath: "/tmp/s.json", logPath: "/tmp/l.log", runtimeScopeRef: "web:1" },
@@ -2456,6 +2523,10 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         dshLazyMode: false,
         dshEngineGeneration: 1,
         dshEngineStartPromise: null,
+      dshHarnessInstallAbort: null,
+      pendingWorkspaceSelectionAfterDshReady: false,
+      harnessNodeModulesPath: () => undefined,
+      dshHarnessInstallPromise: null,
         dshWarmupScheduler: new DeferredDshWarmupScheduler(),
         standaloneCoreRecoveryTimer: null,
         standaloneCoreRecoveryState: "idle",
@@ -2781,5 +2852,300 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
     await queued.shift()!();
     expect(loadUrlSpy).toHaveBeenCalledWith("http://127.0.0.1:41234/");
     expect(ctx.mainRendererGone).toBe(false);
+  });
+
+  it("gates warmup/start when Harness is not installed, supports on-demand install/cancel/failure, and restores 2.2s warmup once installed", async () => {
+    const mainSource = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+    const helpersSlice = mainSource.slice(
+      mainSource.indexOf("function harnessDownloadSizeBytes("),
+      mainSource.indexOf("function maybeLogUprightRenderReady(")
+    );
+    const guardSlice = mainSource.slice(
+      mainSource.indexOf("function isDshGenerationActive("),
+      mainSource.indexOf("function invalidateStandaloneShellReadiness(")
+    );
+    const warmupSlice = mainSource.slice(
+      mainSource.indexOf("function scheduleDeferredDshWarmup("),
+      mainSource.indexOf("async function bootstrap(")
+    );
+    const installSlice = mainSource.slice(
+      mainSource.indexOf("function cancelBackgroundDshHarnessInstall("),
+      mainSource.indexOf("async function ensureBackgroundDshEngineStarted(")
+    );
+    const compiled = ts.transpileModule(`${helpersSlice}\n${guardSlice}\n${warmupSlice}\n${installSlice}`, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
+    }).outputText;
+
+    const states: Array<Record<string, unknown>> = [];
+    const startMock = vi.fn(async () => undefined);
+    let ensureCalls = 0;
+    let mode: "success" | "cancel" | "fail" = "cancel";
+    const scheduler = new DeferredDshWarmupScheduler();
+    const baseRelease = {
+      releaseId: "rel-1",
+      probation: false,
+      harnessInstalled: false,
+      standalonePluginPath: "/tmp/releases/rel-1/plugin",
+      pluginPath: "/tmp/releases/rel-1/harness/node_modules/@senguoyun/dsh-arkme",
+      dshBinPath: "/tmp/releases/rel-1/harness/node_modules/@deepseek-ai/dsh/lib/bin.js",
+      packageManagerBinPath: "/tmp/releases/rel-1/harness/node_modules/.bin",
+      packageManagerCliPath: "/tmp/releases/rel-1/harness/node_modules/pnpm/bin/pnpm.cjs",
+      manifest: { artifacts: { harness: { size: 120 * 1024 * 1024 } } }
+    };
+
+    const ctx: Record<string, unknown> = {
+      AbortController,
+      Date,
+      Math,
+      Number,
+      UPRIGHT_DSH_WARMUP_DELAY_MS: 2200,
+      DshEngineLaunchCancelledError,
+      uprightShellMode: true,
+      appExitRequested: false,
+      dshLazyMode: false,
+      dshEngineGeneration: 1,
+      dshEngineStartPromise: null,
+      dshHarnessInstallPromise: null,
+      dshHarnessInstallAbort: null,
+      pendingWorkspaceSelectionAfterDshReady: false,
+      harnessNodeModulesPath: () => undefined,
+      dshWarmupScheduler: scheduler,
+      desktopDshEngineState: { upright: true, status: "not-installed", installed: false, lazy: false },
+      activeLaunchRuntime: {
+        harnessInstalled: false,
+        standalonePluginPath: baseRelease.standalonePluginPath,
+        arkmePluginPath: baseRelease.pluginPath,
+        release: baseRelease
+      },
+      runtimeManager: {
+        ensureHarnessInstalled: async (
+          _id: string,
+          onProgress?: (p: { kind: "runtime-installing"; phase: "download" | "verify" | "install"; harnessPercent: number; pluginPercent: number }) => void,
+          signal?: AbortSignal
+        ) => {
+          ensureCalls += 1;
+          onProgress?.({ kind: "runtime-installing", phase: "download", harnessPercent: 42, pluginPercent: 100 });
+          if (mode === "cancel") {
+            return await new Promise((_resolve, reject) => {
+              signal?.addEventListener("abort", () => reject(new Error("Aborted")), { once: true });
+            });
+          }
+          if (mode === "fail") {
+            throw new Error("network reset");
+          }
+          onProgress?.({ kind: "runtime-installing", phase: "verify", harnessPercent: 100, pluginPercent: 100 });
+          onProgress?.({ kind: "runtime-installing", phase: "install", harnessPercent: 100, pluginPercent: 100 });
+          return { ...baseRelease, harnessInstalled: true };
+        }
+      },
+      launchRuntimeFromRelease: (release: typeof baseRelease) => ({
+        harnessInstalled: release.harnessInstalled,
+        standalonePluginPath: release.standalonePluginPath,
+        arkmePluginPath: release.pluginPath,
+        release
+      }),
+      setDesktopDshEngineState: (next: Record<string, unknown>) => {
+        ctx.desktopDshEngineState = next;
+        states.push(next);
+      },
+      ensureBackgroundDshEngineStarted: startMock,
+      logDiagnostic: vi.fn(),
+      logUprightTiming: vi.fn()
+    };
+
+    vm.runInNewContext(compiled, ctx);
+
+    // 1. When Harness is not installed, scheduleDeferredDshWarmup MUST NOT schedule warmup!
+    (ctx.scheduleDeferredDshWarmup as () => void)();
+    expect(scheduler.isScheduled()).toBe(false);
+    expect(startMock).not.toHaveBeenCalled();
+
+    // 2. User starts install and cancels -> resets cleanly to not-installed.
+    const cancelTask = (ctx.installAndStartBackgroundDshEngine as () => Promise<void>)();
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect((ctx.desktopDshEngineState as { status: string; installPercent?: number }).status).toBe("downloading");
+    expect((ctx.desktopDshEngineState as { installPercent?: number }).installPercent).toBe(42);
+    (ctx.cancelBackgroundDshHarnessInstall as () => void)();
+    await cancelTask;
+    expect((ctx.desktopDshEngineState as { status: string; installed?: boolean }).status).toBe("not-installed");
+    expect((ctx.desktopDshEngineState as { installed?: boolean }).installed).toBe(false);
+
+    // 3. Install error emits failed with failureStage="install" and installed=false.
+    mode = "fail";
+    await (ctx.installAndStartBackgroundDshEngine as () => Promise<void>)();
+    expect(ctx.desktopDshEngineState).toMatchObject({
+      status: "failed",
+      installed: false,
+      failureStage: "install",
+      error: expect.stringContaining("network reset")
+    });
+    expect(startMock).not.toHaveBeenCalled();
+
+    // 4. Successful install upgrades activeLaunchRuntime and invokes ensureBackgroundDshEngineStarted!
+    mode = "success";
+    await (ctx.installAndStartBackgroundDshEngine as () => Promise<void>)();
+    expect(ensureCalls).toBe(3);
+    expect((ctx.activeLaunchRuntime as { harnessInstalled: boolean }).harnessInstalled).toBe(true);
+    expect(startMock).toHaveBeenCalledTimes(1);
+    expect(states.some(s => s.status === "installing" && s.installPhase === "verify")).toBe(true);
+    expect(states.some(s => s.status === "installing" && s.installPhase === "install")).toBe(true);
+
+    // 5. Once Harness is installed, scheduleDeferredDshWarmup restores the default 2.2s automatic warmup!
+    vi.useFakeTimers();
+    try {
+      ctx.desktopDshEngineState = { upright: true, status: "idle", installed: true, lazy: false };
+      startMock.mockClear();
+      (ctx.scheduleDeferredDshWarmup as () => void)();
+      expect(scheduler.isScheduled()).toBe(true);
+      vi.advanceTimersByTime(2200);
+      expect(startMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reconciles cancel-after-commit cleanly, stops hanging startup immediately without blocking on install, gates restart menu, and respects lazy probation (Codex Findings #5/#7/#8/#10)", async () => {
+    const mainSource = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+    const helpersSlice = mainSource.slice(
+      mainSource.indexOf("function harnessDownloadSizeBytes("),
+      mainSource.indexOf("function maybeLogUprightRenderReady(")
+    );
+    const guardSlice = mainSource.slice(
+      mainSource.indexOf("function isDshGenerationActive("),
+      mainSource.indexOf("function invalidateStandaloneShellReadiness(")
+    );
+    const warmupSlice = mainSource.slice(
+      mainSource.indexOf("function scheduleDeferredDshWarmup("),
+      mainSource.indexOf("async function bootstrap(")
+    );
+    const installSlice = mainSource.slice(
+      mainSource.indexOf("function cancelBackgroundDshHarnessInstall("),
+      mainSource.indexOf("async function ensureBackgroundDshEngineStarted(")
+    );
+    const stopAndRestartSlice = mainSource.slice(
+      mainSource.indexOf("async function cancelAndStopBackgroundDshEngine("),
+      mainSource.indexOf("async function repairBackgroundDshEngineSafeMode(")
+    );
+    const compiled = ts.transpileModule(
+      `${helpersSlice}\n${guardSlice}\n${warmupSlice}\n${installSlice}\n${stopAndRestartSlice}`,
+      { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }
+    ).outputText;
+
+    let resolveEnsure!: (value: unknown) => void;
+    let resolveHangingStart!: () => void;
+    const stopControllerSpy = vi.fn(async () => { resolveHangingStart?.(); });
+    const navigateSpy = vi.fn();
+    const scheduler = new DeferredDshWarmupScheduler();
+    const baseRelease = {
+      releaseId: "rel-race",
+      probation: true,
+      harnessInstalled: false,
+      standalonePluginPath: "/tmp/releases/rel-race/plugin",
+      pluginPath: "/tmp/releases/rel-race/harness/node_modules/@senguoyun/dsh-arkme",
+      dshBinPath: "/tmp/releases/rel-race/harness/node_modules/@deepseek-ai/dsh/lib/bin.js",
+      packageManagerBinPath: "/tmp/releases/rel-race/harness/node_modules/.bin",
+      packageManagerCliPath: "/tmp/releases/rel-race/harness/node_modules/pnpm/bin/pnpm.cjs",
+      manifest: { artifacts: { harness: { size: 120 * 1024 * 1024 } } }
+    };
+
+    const ctx: Record<string, unknown> = {
+      AbortController,
+      Date,
+      Math,
+      Number,
+      Promise,
+      UPRIGHT_DSH_WARMUP_DELAY_MS: 2200,
+      DshEngineLaunchCancelledError,
+      uprightShellMode: true,
+      appExitRequested: false,
+      dshLazyMode: true,
+      dshEngineGeneration: 1,
+      dshEngineStartPromise: null,
+      dshHarnessInstallPromise: null,
+      dshHarnessInstallAbort: null,
+      pendingWorkspaceSelectionAfterDshReady: false,
+      harnessNodeModulesPath: () => undefined,
+      dshWarmupScheduler: scheduler,
+      controller: null,
+      dshBackgroundAuthSession: null,
+      standaloneCoreSupervisor: null,
+      desktopDshEngineState: { upright: true, status: "not-installed", installed: false, lazy: true },
+      activeLaunchRuntime: {
+        harnessInstalled: false,
+        standalonePluginPath: baseRelease.standalonePluginPath,
+        arkmePluginPath: baseRelease.pluginPath,
+        release: baseRelease
+      },
+      runtimeManager: {
+        ensureHarnessInstalled: async (
+          _id: string,
+          onProgress?: (p: { kind: "runtime-installing"; phase: "download" | "verify" | "install"; harnessPercent: number; pluginPercent: number }) => void
+        ) => {
+          onProgress?.({ kind: "runtime-installing", phase: "install", harnessPercent: 100, pluginPercent: 100 });
+          return await new Promise(resolve => { resolveEnsure = resolve; });
+        }
+      },
+      launchRuntimeFromRelease: (release: typeof baseRelease) => ({
+        harnessInstalled: release.harnessInstalled,
+        standalonePluginPath: release.standalonePluginPath,
+        arkmePluginPath: release.pluginPath,
+        release
+      }),
+      setDesktopDshEngineState: (next: Record<string, unknown>) => { ctx.desktopDshEngineState = next; },
+      navigateRendererToDshEngine: navigateSpy,
+      updateStandaloneCoreDshTarget: vi.fn(async () => ({ applied: true, ok: true, seq: 1 })),
+      ensureBackgroundDshEngineStarted: vi.fn(async () => {
+        ctx.controller = { stop: stopControllerSpy };
+        const p = new Promise<void>(resolve => { resolveHangingStart = resolve; });
+        ctx.dshEngineStartPromise = p;
+        await p;
+        ctx.dshEngineStartPromise = null;
+      }),
+      logDiagnostic: vi.fn(),
+      logUprightTiming: vi.fn()
+    };
+
+    vm.runInNewContext(compiled, ctx);
+
+    // 1. Finding #8: restartBackgroundDshEngine when not-installed navigates to intro card instead of auto-downloading!
+    await (ctx.restartBackgroundDshEngine as () => Promise<void>)();
+    expect(navigateSpy).toHaveBeenCalledTimes(1);
+    expect(ctx.dshHarnessInstallPromise).toBeNull();
+
+    // 2. Finding #7: cancel arrives during final commit rename -> manager resolves with installed release ->
+    // activeLaunchRuntime updates to harnessInstalled=true AND UI settles to idle/installed (never stuck at installing/100%).
+    const installTask = (ctx.installAndStartBackgroundDshEngine as () => Promise<void>)();
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect((ctx.desktopDshEngineState as { status: string }).status).toBe("installing");
+    (ctx.cancelBackgroundDshHarnessInstall as () => void)();
+    resolveEnsure({ ...baseRelease, harnessInstalled: true });
+    await installTask;
+    expect((ctx.activeLaunchRuntime as { harnessInstalled: boolean }).harnessInstalled).toBe(true);
+    expect(ctx.desktopDshEngineState).toMatchObject({ status: "idle", installed: true });
+    expect(ctx.ensureBackgroundDshEngineStarted).not.toHaveBeenCalled();
+
+    // 3. Finding #10: with dshLazyMode=true AND probation=true, scheduleDeferredDshWarmup MUST NOT schedule warmup!
+    (ctx.scheduleDeferredDshWarmup as () => void)();
+    expect(scheduler.isScheduled()).toBe(false);
+
+    // 4. Finding #5: install finishes and enters hanging startup -> cancelAndStopBackgroundDshEngine
+    // immediately invokes controller.stop() instead of deadlocking on dshHarnessInstallPromise!
+    ctx.activeLaunchRuntime = {
+      harnessInstalled: false,
+      standalonePluginPath: baseRelease.standalonePluginPath,
+      arkmePluginPath: baseRelease.pluginPath,
+      release: baseRelease
+    };
+    const installAndHangStart = (ctx.installAndStartBackgroundDshEngine as () => Promise<void>)();
+    await new Promise(resolve => setTimeout(resolve, 10));
+    resolveEnsure({ ...baseRelease, harnessInstalled: true });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    // Install promise is already cleared while startup is hanging!
+    expect(ctx.dshHarnessInstallPromise).toBeNull();
+    expect(ctx.dshEngineStartPromise).not.toBeNull();
+    await (ctx.cancelAndStopBackgroundDshEngine as (reason: "restart" | "failure") => Promise<void>)("restart");
+    await installAndHangStart;
+    expect(stopControllerSpy).toHaveBeenCalled();
+    expect(ctx.controller).toBeNull();
   });
 });

@@ -9,13 +9,25 @@ const READY_PREFIX = "ARKME_STANDALONE_CORE_READY ";
 const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
 const STOP_TIMEOUT_MS = 3_000;
 
-export type DesktopDshEngineStatus = "idle" | "starting" | "ready" | "failed";
+export type DesktopDshEngineStatus =
+  | "not-installed"
+  | "downloading"
+  | "installing"
+  | "idle"
+  | "starting"
+  | "ready"
+  | "failed";
 
 export interface DesktopDshEngineState {
   readonly upright: boolean;
   readonly status: DesktopDshEngineStatus;
   readonly lazy: boolean;
   readonly warmupScheduled?: boolean;
+  readonly installed?: boolean;
+  readonly installPercent?: number;
+  readonly installPhase?: "download" | "verify" | "install";
+  readonly downloadSizeBytes?: number;
+  readonly failureStage?: "install" | "start";
   readonly url?: string;
   readonly error?: string;
   readonly quarantinedPackages?: readonly string[];
@@ -314,7 +326,11 @@ export class StandaloneCoreSupervisor {
     });
   }
 
-  async setDshEngineTarget(origin: string | null, cookieHeader?: string): Promise<boolean> {
+  async setDshEngineTarget(
+    origin: string | null,
+    cookieHeader?: string,
+    harnessNodeModules?: string
+  ): Promise<boolean> {
     const info = this.readyInfo;
     if (info === null) return false;
     try {
@@ -326,7 +342,8 @@ export class StandaloneCoreSupervisor {
         },
         body: JSON.stringify({
           origin,
-          ...(cookieHeader ? { cookieHeader } : {})
+          ...(cookieHeader ? { cookieHeader } : {}),
+          ...(harnessNodeModules ? { harnessNodeModules } : {})
         })
       });
       return response.ok;

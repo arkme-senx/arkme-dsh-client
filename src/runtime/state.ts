@@ -49,6 +49,8 @@ export interface RuntimeInstallState {
   previousReleaseId?: string;
   candidateReleaseId?: string;
   candidateAttemptedAt?: string;
+  /** True once the user has installed the local DeepSeek Harness runtime at least once. */
+  harnessProvisioned?: boolean;
   badReleases: BadRuntimeRelease[];
   deferredReleases: RuntimeLaunchFailure[];
   launchFailures: RuntimeLaunchFailure[];
@@ -197,6 +199,9 @@ export function parseRuntimeInstallState(
     && (typeof state.candidateAttemptedAt !== "string" || state.candidateReleaseId === undefined)
   ) {
     throw new Error("Electron runtime state contains an invalid candidate attempt");
+  }
+  if (state.harnessProvisioned !== undefined && typeof state.harnessProvisioned !== "boolean") {
+    throw new Error("Electron runtime state contains an invalid harnessProvisioned flag");
   }
   validateStateArrays(state);
   if (state.profileRecoveryAttempts !== undefined) {
