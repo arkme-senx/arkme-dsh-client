@@ -388,15 +388,23 @@ async function writeIntegrityReceipt(manifest: ElectronRuntimeManifest, root: st
 async function verifyIntegrityReceipt(manifest: ElectronRuntimeManifest, root: string): Promise<void> {
   const receipt = await readJson(path.join(root, "install-receipt.json"));
   const files = objectValue(receipt.files);
-  const expectedPaths = await fullIntegrityPaths(manifest, root);
+  const legacyPaths = integrityPaths(manifest);
+  const fullPaths = await fullIntegrityPaths(manifest, root);
+  const actualKeys = Object.keys(files).sort().join("\n");
+  const matchesFull = actualKeys === [...fullPaths].sort().join("\n");
+  // Pre-3.0.42 clients wrote schemaVersion 1 install-receipt.json with only the 11 base
+  // integrityPaths (before standalone-core/shell/chunks were included). Accept that exact
+  // legacy key set so existing installations upgrade seamlessly without false corruption errors.
+  const matchesLegacy = actualKeys === [...legacyPaths].sort().join("\n");
   if (
     receipt.schemaVersion !== 1
     || receipt.releaseId !== manifest.releaseId
-    || Object.keys(files).sort().join("\n") !== [...expectedPaths].sort().join("\n")
+    || (!matchesFull && !matchesLegacy)
   ) {
     throw new RuntimeArtifactValidationError("INTEGRITY_RECEIPT_INVALID", "Electron runtime installation integrity receipt is invalid");
   }
-  for (const relativePath of expectedPaths) {
+  const verifiedPaths = matchesFull ? fullPaths : legacyPaths;
+  for (const relativePath of verifiedPaths) {
     const expected = files[relativePath];
     let actual: string;
     try {

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { access, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -1762,5 +1763,203 @@ describe("On-demand Harness provisioning lifecycle", () => {
     const afterCrashBoot = await createManager().prepareForLaunch();
     expect(afterCrashBoot.releaseId).toBe(v1.releaseId);
     expect(afterCrashBoot.probation).toBe(false);
+  });
+
+  test("auto-heals false INTEGRITY_RECEIPT_INVALID badReleases quarantined by v3.0.42 upgrade", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "runtime-legacy-receipt-heal-"));
+    temporaryDirectories.push(root);
+    const v1 = release("v1", 1, 1);
+
+    // Simulate a production user who opened v3.0.42 after v3.0.41 staged v1 with an 11-key receipt:
+    // v3.0.42 quarantined v1 in badReleases and deleted activeReleaseId without setting harnessProvisioned.
+    await writeFile(path.join(root, "state.json"), `${JSON.stringify({
+      schemaVersion: 2,
+      environment: "prod",
+      badReleases: [{
+        releaseId: v1.releaseId,
+        code: "INTEGRITY_RECEIPT_INVALID",
+        reason: "Electron runtime installation integrity receipt is invalid",
+        failedAt: "2026-12-02T06:00:00.000Z"
+      }],
+      deferredReleases: [],
+      launchFailures: [{
+        releaseId: v1.releaseId,
+        phase: "verify",
+        scope: "unknown",
+        code: "INTEGRITY_RECEIPT_INVALID",
+        reason: "Electron runtime installation integrity receipt is invalid",
+        occurredAt: "2026-12-02T06:00:00.000Z",
+        retryable: true
+      }]
+    }, null, 2)}\n`);
+
+    const installedModes: string[] = [];
+    const manager = new ElectronRuntimeManager({
+      root,
+      environment: "prod",
+      preferPluginOnlyInstall: true,
+      manifestContext,
+      fetchManifest: async () => v1,
+      installRelease: async (manifest, stagingPath) => {
+        installedModes.push("full");
+        await installFixture(manifest, stagingPath);
+        await writeFile(path.join(stagingPath, "install-receipt.json"), JSON.stringify({ schemaVersion: 1, releaseId: manifest.releaseId }));
+      },
+      installPluginOnly: async () => {
+        installedModes.push("plugin-only");
+        throw new Error("should reinstall full runtime for previously full-installed user");
+      },
+      validateRelease: async () => undefined,
+      validatePluginOnly: async () => undefined
+    });
+
+    const launched = await manager.prepareForLaunch();
+    expect(launched.releaseId).toBe(v1.releaseId);
+    expect(launched.harnessInstalled).toBe(true);
+    expect(installedModes).toEqual(["full"]);
+    const healedState = JSON.parse(await readFile(path.join(root, "state.json"), "utf8"));
+    expect(healedState.badReleases).toEqual([]);
+    expect(healedState.harnessProvisioned).toBe(true);
+  });
+
+  test("restores Harness when v3.0.42 wiped legacy active release via INTEGRITY_RECEIPT_INVALID and fell back to plugin-only", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "runtime-legacy-receipt-plugin-only-"));
+    temporaryDirectories.push(root);
+    const v1 = release("v1", 1, 1);
+    const v2 = release("v2", 1, 2);
+    const v2Dir = path.join(root, "releases", v2.releaseId);
+    await mkdir(path.join(v2Dir, "plugin", "lib"), { recursive: true });
+    await writeFile(path.join(v2Dir, "plugin", "package.json"), JSON.stringify({ name: "@senguoyun/dsh-arkme", version: v2.artifacts.requiredPlugin.version }));
+    await writeFile(path.join(v2Dir, "plugin", "lib", "index.js"), "plugin");
+    await writeFile(path.join(v2Dir, "release.json"), JSON.stringify(v2));
+    await writeFile(path.join(v2Dir, "runtime-environment.json"), JSON.stringify({ schemaVersion: 1, environment: "prod" }));
+    await writeFile(path.join(v2Dir, "plugin-install-receipt.json"), JSON.stringify({ schemaVersion: 1, releaseId: v2.releaseId, pluginDir: "plugin", files: {} }));
+    await writeFile(path.join(root, "state.json"), `${JSON.stringify({
+      schemaVersion: 2,
+      environment: "prod",
+      activeReleaseId: v2.releaseId,
+      badReleases: [],
+      deferredReleases: [],
+      launchFailures: [{
+        releaseId: v1.releaseId,
+        phase: "verify",
+        scope: "artifact",
+        code: "INTEGRITY_RECEIPT_INVALID",
+        reason: "Electron runtime installation integrity receipt is invalid",
+        occurredAt: "2026-12-02T06:00:00.000Z",
+        retryable: true
+      }]
+    }, null, 2)}\n`);
+
+    const harnessRestored: string[] = [];
+    const manager = new ElectronRuntimeManager({
+      root,
+      environment: "prod",
+      preferPluginOnlyInstall: true,
+      manifestContext,
+      fetchManifest: async () => v2,
+      installRelease: async () => {
+        throw new Error("should supplement Harness into active plugin-only release instead of full reinstall");
+      },
+      installHarnessIntoRelease: async (manifest, releasePath) => {
+        harnessRestored.push(manifest.releaseId);
+        await installFixture(manifest, releasePath);
+        await writeFile(path.join(releasePath, "install-receipt.json"), JSON.stringify({ schemaVersion: 1, releaseId: manifest.releaseId }));
+      },
+      validateRelease: async () => undefined,
+      validatePluginOnly: async () => undefined
+    });
+
+    const launched = await manager.prepareForLaunch();
+    expect(launched.releaseId).toBe(v2.releaseId);
+    expect(launched.harnessInstalled).toBe(true);
+    expect(harnessRestored).toEqual([v2.releaseId]);
+    const healedState = JSON.parse(await readFile(path.join(root, "state.json"), "utf8"));
+    expect(healedState.harnessProvisioned).toBe(true);
+  });
+
+  test("boots directly from a v3.0.41 legacy 11-key candidate release with real runtime validator", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "runtime-legacy-receipt-boot-"));
+    temporaryDirectories.push(root);
+    const v1 = release("v1", 1, 1);
+    const v2 = release("v2", 1, 2);
+
+    const writeLegacyV3041Release = async (manifest: ElectronRuntimeManifest): Promise<void> => {
+      const releaseDir = path.join(root, "releases", manifest.releaseId);
+      const pluginTarget = manifest.artifacts.requiredPlugin.target;
+      const fileContents: Record<string, string> = {
+        [manifest.artifacts.harness.metadata]: JSON.stringify({
+          schemaVersion: 1,
+          component: "electron-harness",
+          version: manifest.artifacts.harness.version,
+          buildId: "legacy-3041",
+          target: { os: "darwin", arch: "arm64" },
+          runtime: { kind: "electron", electronVersion: "43.2.0", electronMajor: 43, modulesAbi: 148 },
+          pnpmVersion: manifest.pnpmVersion
+        }),
+        [manifest.artifacts.harness.entry]: "dsh-bin",
+        "harness/node_modules/@deepseek-ai/dsh/package.json": JSON.stringify({ name: "@deepseek-ai/dsh", version: manifest.artifacts.harness.version }),
+        "harness/node_modules/pnpm/package.json": JSON.stringify({ name: "pnpm", version: manifest.pnpmVersion }),
+        "harness/node_modules/pnpm/bin/pnpm.cjs": "pnpm-cli",
+        "harness/node_modules/.bin/pnpm": "pnpm-shim",
+        "harness/node_modules/.bin/node": "node-shim",
+        [`${pluginTarget}/package.json`]: JSON.stringify({ name: "@senguoyun/dsh-arkme", version: manifest.artifacts.requiredPlugin.version }),
+        [`${pluginTarget}/cordis.patch.yml`]: "plugins: {}",
+        [`${pluginTarget}/lib/index.js`]: "export {};",
+        [`${pluginTarget}/lib/client.js`]: "export {};"
+      };
+      const receiptFiles: Record<string, string> = {};
+      for (const [relativePath, content] of Object.entries(fileContents)) {
+        const fullPath = path.join(releaseDir, ...relativePath.split("/"));
+        await mkdir(path.dirname(fullPath), { recursive: true });
+        await writeFile(fullPath, content);
+        receiptFiles[relativePath] = createHash("sha256").update(content).digest("hex");
+      }
+      // Standalone assets present on disk (e.g. plugin v3.0.93/v3.0.94), NOT listed in v3.0.41's 11-key receipt.
+      await mkdir(path.join(releaseDir, ...pluginTarget.split("/"), "lib", "standalone-chunks"), { recursive: true });
+      await writeFile(path.join(releaseDir, ...pluginTarget.split("/"), "lib", "standalone-core.js"), "console.log('core');");
+      await writeFile(path.join(releaseDir, ...pluginTarget.split("/"), "lib", "standalone-shell.js"), "console.log('shell');");
+      await writeFile(path.join(releaseDir, ...pluginTarget.split("/"), "lib", "standalone-chunks", "chunk-1.js"), "export const x = 1;");
+      await writeFile(path.join(releaseDir, "install-receipt.json"), JSON.stringify({
+        schemaVersion: 1,
+        releaseId: manifest.releaseId,
+        files: receiptFiles
+      }, null, 2));
+      await writeFile(path.join(releaseDir, "release.json"), JSON.stringify(manifest));
+      await writeFile(path.join(releaseDir, "runtime-environment.json"), JSON.stringify({ schemaVersion: 1, environment: "prod" }));
+    };
+
+    await writeLegacyV3041Release(v1);
+    await writeLegacyV3041Release(v2);
+    await writeFile(path.join(root, "state.json"), `${JSON.stringify({
+      schemaVersion: 2,
+      environment: "prod",
+      activeReleaseId: v1.releaseId,
+      candidateReleaseId: v2.releaseId,
+      badReleases: [],
+      deferredReleases: [],
+      launchFailures: []
+    }, null, 2)}\n`);
+
+    const manager = new ElectronRuntimeManager({
+      root,
+      environment: "prod",
+      preferPluginOnlyInstall: true,
+      manifestContext,
+      fetchManifest: async () => {
+        throw new Error("should not download when legacy 11-key candidate is valid");
+      },
+      installRelease: async () => {
+        throw new Error("should not reinstall when legacy 11-key candidate is valid");
+      }
+    });
+
+    const launched = await manager.prepareForLaunch();
+    expect(launched.releaseId).toBe(v2.releaseId);
+    expect(launched.probation).toBe(true);
+    expect(launched.harnessInstalled).toBe(true);
+    const stateAfterLaunch = JSON.parse(await readFile(path.join(root, "state.json"), "utf8"));
+    expect(stateAfterLaunch.badReleases).toEqual([]);
+    expect(stateAfterLaunch.harnessProvisioned).toBe(true);
   });
 });
