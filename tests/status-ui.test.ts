@@ -300,4 +300,12 @@ describe("status UI", () => {
     expect(rendered.elements.get("download-stage")?.dataset.status).toBe("complete");
     expect(rendered.elements.get("verify-stage")?.dataset.status).toBe("current");
   });
+
+  test("hides the Harness progress row during plugin-only first installation", async () => {
+    const rendered = await renderStatus("?kind=runtime-installing&scope=plugin-only&phase=download&harnessPercent=0&pluginPercent=38");
+
+    expect(rendered.elements.get("harness-progress-row")?.hidden).toBe(true);
+    expect(rendered.elements.get("plugin-progress-name")?.textContent).toBe("即我核心组件");
+    expect(rendered.elements.get("plugin-progress-label")?.textContent).toBe("38%");
+  });
 });

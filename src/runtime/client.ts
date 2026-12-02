@@ -274,3 +274,39 @@ export async function verifyElectronRuntimePluginHealth(
     clearTimeout(timeout);
   }
 }
+
+export async function verifyStandaloneCoreHealth(
+  standaloneOrigin: string,
+  expectedVersion: string,
+  fetcher: typeof fetch = fetch,
+  options: { signal?: AbortSignal } = {}
+): Promise<void> {
+  const origin = new URL(standaloneOrigin);
+  if (origin.protocol !== "http:" || origin.hostname !== "127.0.0.1" || origin.username !== "" || origin.password !== "") {
+    throw new Error("Standalone core health origin is not trusted loopback");
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const response = await fetcher(new URL("/arkme-standalone/health", origin), {
+      method: "GET",
+      redirect: "manual",
+      signal: options.signal === undefined ? controller.signal : AbortSignal.any([controller.signal, options.signal])
+    });
+    const body = response.status === 200
+      ? await response.json() as { ok?: unknown; hasShellJs?: unknown; pluginVersion?: unknown }
+      : undefined;
+    if (body?.ok === true && typeof body.pluginVersion === "string" && body.pluginVersion !== expectedVersion) {
+      throw new RuntimeArtifactValidationError(
+        "PLUGIN_IDENTITY_MISMATCH",
+        `Standalone core plugin identity mismatch: expected ${expectedVersion}, received ${body.pluginVersion}`,
+        "plugin-health"
+      );
+    }
+    if (body?.ok !== true || body.hasShellJs !== true) {
+      throw new Error(`Standalone core health check failed for ${expectedVersion}`);
+    }
+  } finally {
+    clearTimeout(timeout);
+  }
+}

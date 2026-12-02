@@ -2,7 +2,8 @@ import { describe, expect, test, vi } from "vitest";
 import {
   fetchElectronRuntimeManifest,
   resolveElectronRuntimeTarget,
-  verifyElectronRuntimePluginHealth
+  verifyElectronRuntimePluginHealth,
+  verifyStandaloneCoreHealth
 } from "../src/runtime/client.js";
 import { RuntimeArtifactValidationError } from "../src/runtime/errors.js";
 import { deriveElectronRuntimeReleaseId, type ElectronRuntimeManifest } from "../src/runtime/manifest.js";
@@ -312,4 +313,21 @@ test("plugin health carries authenticated headers and session cancellation", asy
   expect(new Headers(request?.headers).get("content-type")).toBe("application/json");
   abort.abort();
   expect(request?.signal?.aborted).toBe(true);
+});
+
+test("verifyStandaloneCoreHealth checks /arkme-standalone/health ok, hasShellJs, and pluginVersion", async () => {
+  let requestedUrl = "";
+  await verifyStandaloneCoreHealth("http://127.0.0.1:41234", "3.0.89", async input => {
+    requestedUrl = String(input);
+    return new Response(JSON.stringify({ ok: true, hasShellJs: true, pluginVersion: "3.0.89" }), { status: 200 });
+  });
+  expect(requestedUrl).toBe("http://127.0.0.1:41234/arkme-standalone/health");
+
+  await expect(verifyStandaloneCoreHealth("http://127.0.0.1:41234", "3.0.89", async () => (
+    new Response(JSON.stringify({ ok: true, hasShellJs: true, pluginVersion: "3.0.88" }), { status: 200 })
+  ))).rejects.toThrow(/identity mismatch/i);
+
+  await expect(verifyStandaloneCoreHealth("http://127.0.0.1:41234", "3.0.89", async () => (
+    new Response(JSON.stringify({ ok: true, hasShellJs: false, pluginVersion: "3.0.89" }), { status: 200 })
+  ))).rejects.toThrow(/health check failed/i);
 });

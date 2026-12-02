@@ -22,7 +22,9 @@ const failureIcon = document.querySelector("#failure-icon");
 const actions = document.querySelector("#actions");
 const runtimeProgress = document.querySelector("#runtime-progress");
 const harnessProgress = document.querySelector("#harness-progress");
+const harnessProgressRow = document.querySelector("#harness-progress-row");
 const pluginProgress = document.querySelector("#plugin-progress");
+const pluginProgressName = document.querySelector("#plugin-progress-name");
 const harnessProgressLabel = document.querySelector("#harness-progress-label");
 const pluginProgressLabel = document.querySelector("#plugin-progress-label");
 const failureSuggestion = document.querySelector("#failure-suggestion");
@@ -71,11 +73,13 @@ workspaceElement.textContent = workspace;
 workspaceRow.hidden = workspace.length === 0;
 
 if (kind === "runtime-installing") {
+  const scope = params.get("scope") ?? undefined;
   renderRuntimeInstalling({
     kind: "runtime-installing",
     phase: params.get("phase") ?? "download",
     harnessPercent: boundedPercent(params.get("harnessPercent")),
-    pluginPercent: boundedPercent(params.get("pluginPercent"))
+    pluginPercent: boundedPercent(params.get("pluginPercent")),
+    ...(scope ? { scope } : {})
   });
   window.arkmeRuntimeStatus?.onProgress(progress => {
     if (progress?.kind === "runtime-installing") renderRuntimeInstalling(progress);
@@ -124,17 +128,24 @@ function renderRuntimeInstalling(progress) {
   const phase = ["download", "verify", "install"].includes(progress.phase)
     ? progress.phase
     : "download";
+  const pluginOnly = progress.scope === "plugin-only";
   const harnessPercent = boundedPercent(progress.harnessPercent);
   const pluginPercent = boundedPercent(progress.pluginPercent);
   title.textContent = "正在准备运行环境";
-  messageElement.textContent = phase === "verify"
-    ? "正在校验下载的运行环境"
-    : phase === "install" ? "正在安装 Harness 和 Arkme 插件" : "正在下载 Harness 和 Arkme 插件";
+  messageElement.textContent = pluginOnly
+    ? (phase === "verify"
+      ? "正在校验下载的核心组件"
+      : phase === "install" ? "正在安装即我核心组件" : "正在下载即我核心组件")
+    : (phase === "verify"
+      ? "正在校验下载的运行环境"
+      : phase === "install" ? "正在安装 Harness 和 Arkme 插件" : "正在下载 Harness 和 Arkme 插件");
   spinner.hidden = false;
   failureIcon.hidden = true;
   actions.hidden = true;
   runtimeProgress.hidden = false;
   setRuntimeStageStates(phase);
+  if (harnessProgressRow) harnessProgressRow.hidden = pluginOnly;
+  if (pluginProgressName) pluginProgressName.textContent = pluginOnly ? "即我核心组件" : "Arkme 插件";
   harnessProgress.value = harnessPercent;
   pluginProgress.value = pluginPercent;
   harnessProgressLabel.textContent = `${harnessPercent}%`;

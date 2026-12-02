@@ -1511,3 +1511,256 @@ test("records the Profile key on the first real trial and reopens only changed P
   key = "d".repeat(64);
   expect(await resumed.stageLatest()).toBe("deferred");
 });
+
+describe("On-demand Harness provisioning lifecycle", () => {
+  async function installPluginOnlyFixture(manifest: ElectronRuntimeManifest, stagingPath: string): Promise<void> {
+    const pluginDir = path.join(stagingPath, "plugin");
+    await mkdir(path.join(pluginDir, "lib"), { recursive: true });
+    await writeFile(path.join(pluginDir, "package.json"), JSON.stringify({ name: "@senguoyun/dsh-arkme", version: manifest.artifacts.requiredPlugin.version }));
+    await writeFile(path.join(pluginDir, "lib", "index.js"), "plugin");
+    await writeFile(path.join(pluginDir, "lib", "standalone-core.js"), "core");
+    await writeFile(path.join(stagingPath, "plugin-install-receipt.json"), JSON.stringify({ schemaVersion: 1, releaseId: manifest.releaseId }));
+  }
+
+  async function installHarnessIntoFixture(manifest: ElectronRuntimeManifest, releasePath: string, stagingPath: string): Promise<void> {
+    await installFixture(manifest, stagingPath);
+    await writeFile(path.join(stagingPath, "install-receipt.json"), JSON.stringify({ schemaVersion: 1, releaseId: manifest.releaseId }));
+    const { rename } = await import("node:fs/promises");
+    await rm(path.join(releasePath, "harness"), { recursive: true, force: true });
+    await rename(path.join(stagingPath, "harness"), path.join(releasePath, "harness"));
+    await rename(path.join(stagingPath, "install-receipt.json"), path.join(releasePath, "install-receipt.json"));
+  }
+
+  test("first install downloads plugin-only, upgrades in-place on demand, clears stale un-harnessed candidate, and stays full afterwards", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "runtime-ondemand-harness-"));
+    temporaryDirectories.push(root);
+    const v1 = release("v1", 1, 1);
+    const v2 = release("v2", 1, 2);
+    const v3 = release("v3", 2, 3);
+    let latest = v1;
+    const ops: string[] = [];
+
+    const createOnDemandManager = () => new ElectronRuntimeManager({
+      root,
+      environment: "prod",
+      manifestContext,
+      preferPluginOnlyInstall: true,
+      fetchManifest: async () => latest,
+      installRelease: async (manifest, stagingPath) => {
+        ops.push(`full:${manifest.releaseId}`);
+        await installFixture(manifest, stagingPath);
+        await writeFile(path.join(stagingPath, "install-receipt.json"), JSON.stringify({ schemaVersion: 1, releaseId: manifest.releaseId }));
+      },
+      installPluginOnly: async (manifest, stagingPath) => {
+        ops.push(`plugin-only:${manifest.releaseId}`);
+        await installPluginOnlyFixture(manifest, stagingPath);
+      },
+      installHarnessIntoRelease: async (manifest, releasePath, stagingPath) => {
+        ops.push(`harness-only:${manifest.releaseId}`);
+        await installHarnessIntoFixture(manifest, releasePath, stagingPath);
+      },
+      validateRelease: async () => undefined,
+      validatePluginOnly: async () => undefined
+    });
+
+    // 1. Fresh install -> plugin-only (zero Harness download)
+    const manager = createOnDemandManager();
+    const first = await manager.prepareForLaunch();
+    expect(first.releaseId).toBe(v1.releaseId);
+    expect(first.harnessInstalled).toBe(false);
+    expect(first.standalonePluginPath).toBe(path.join(root, "releases", v1.releaseId, "plugin"));
+    expect(ops).toEqual([`plugin-only:${v1.releaseId}`]);
+    await manager.completeCandidate();
+
+    // 2. Background update while Harness is still not installed -> stages v2 as plugin-only
+    latest = v2;
+    expect(await manager.stageLatest()).toBe("staged");
+    expect(ops).toEqual([`plugin-only:${v1.releaseId}`, `plugin-only:${v2.releaseId}`]);
+
+    // 3. User manually clicks to install Harness on active v1!
+    // Must upgrade v1 in-place, preserve standalonePluginPath, mark harnessProvisioned=true, and drop stale un-harnessed candidate v2!
+    const upgraded = await manager.ensureHarnessInstalled(v1.releaseId);
+    expect(upgraded.releaseId).toBe(v1.releaseId);
+    expect(upgraded.harnessInstalled).toBe(true);
+    expect(upgraded.standalonePluginPath).toBe(first.standalonePluginPath);
+    expect(ops).toEqual([
+      `plugin-only:${v1.releaseId}`,
+      `plugin-only:${v2.releaseId}`,
+      `harness-only:${v1.releaseId}`
+    ]);
+
+    const stateAfterProvision = JSON.parse(await readFile(path.join(root, "state.json"), "utf8"));
+    expect(stateAfterProvision.harnessProvisioned).toBe(true);
+    expect(stateAfterProvision.candidateReleaseId).toBeUndefined();
+
+    // 4. Next cold launch resolves v1 with harnessInstalled=true (restoring 2.2s automatic background warmup!)
+    const restarted = createOnDemandManager();
+    const nextBoot = await restarted.prepareForLaunch();
+    expect(nextBoot.releaseId).toBe(v1.releaseId);
+    expect(nextBoot.harnessInstalled).toBe(true);
+
+    // 5. Subsequent background update stages v3 as a FULL release (plugin + Harness)
+    latest = v3;
+    expect(await restarted.stageLatest()).toBe("staged");
+    expect(ops.at(-1)).toBe(`full:${v3.releaseId}`);
+    const v3Launch = await restarted.prepareForLaunch();
+    expect(v3Launch.releaseId).toBe(v3.releaseId);
+    expect(v3Launch.harnessInstalled).toBe(true);
+  });
+
+  test("serializes concurrent stageLatest + ensureHarnessInstalled without wiping staging or clobbering harnessProvisioned", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "runtime-ondemand-race-"));
+    temporaryDirectories.push(root);
+    const v1 = release("v1", 1, 1);
+    const v2 = release("v2", 1, 2);
+    let latest = v1;
+    let releaseStageInstall!: () => void;
+    let stageEnteredInstall!: () => void;
+    const stageInstallStarted = new Promise<void>(resolve => { stageEnteredInstall = resolve; });
+    const allowStageInstallFinish = new Promise<void>(resolve => { releaseStageInstall = resolve; });
+    const modes: string[] = [];
+
+    const manager = new ElectronRuntimeManager({
+      root,
+      environment: "prod",
+      manifestContext,
+      preferPluginOnlyInstall: true,
+      fetchManifest: async () => latest,
+      installRelease: async (manifest, stagingPath) => {
+        modes.push(`full:${manifest.releaseId}`);
+        await installFixture(manifest, stagingPath);
+        await writeFile(path.join(stagingPath, "install-receipt.json"), JSON.stringify({ schemaVersion: 1, releaseId: manifest.releaseId }));
+      },
+      installPluginOnly: async (manifest, stagingPath) => {
+        modes.push(`plugin-only:${manifest.releaseId}`);
+        if (manifest.releaseId === v2.releaseId) {
+          stageEnteredInstall();
+          await allowStageInstallFinish;
+        }
+        await installPluginOnlyFixture(manifest, stagingPath);
+      },
+      installHarnessIntoRelease: async (manifest, releasePath, stagingPath) => {
+        modes.push(`harness-only:${manifest.releaseId}`);
+        await installHarnessIntoFixture(manifest, releasePath, stagingPath);
+      },
+      validateRelease: async () => undefined,
+      validatePluginOnly: async () => undefined
+    });
+
+    const first = await manager.prepareForLaunch();
+    expect(first.harnessInstalled).toBe(false);
+    await manager.completeCandidate();
+
+    // Start background stageLatest(v2) in plugin-only mode and pause mid-install.
+    latest = v2;
+    const stagePromise = manager.stageLatest();
+    await stageInstallStarted;
+
+    // While stageLatest(v2) is mid-install, user provisions Harness on v1!
+    const provisioned = await manager.ensureHarnessInstalled(v1.releaseId);
+    expect(provisioned.harnessInstalled).toBe(true);
+    // While ensureHarnessInstalled is running or after it finishes, another stageLatest during install would defer.
+    releaseStageInstall();
+    const stageResult = await stagePromise;
+    expect(stageResult).toBe("deferred");
+
+    // Monotonic harnessProvisioned MUST remain true and v2 must NOT have been staged as plugin-only.
+    const state = JSON.parse(await readFile(path.join(root, "state.json"), "utf8"));
+    expect(state.harnessProvisioned).toBe(true);
+    expect(state.candidateReleaseId).toBeUndefined();
+
+    // Next background check now stages v2 as a FULL release!
+    expect(await manager.stageLatest()).toBe("staged");
+    expect(modes.at(-1)).toBe(`full:${v2.releaseId}`);
+  });
+
+  test("verifies plugin-install-receipt whenever dual-receipt resolveRelease selects standalone plugin/, preserves harnessProvisioned on reset, and supports lazy candidate deferral", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "runtime-ondemand-verify-reset-"));
+    temporaryDirectories.push(root);
+    const v1 = release("v1", 1, 1);
+    const v2 = release("v2", 1, 2);
+    let latest = v1;
+    let fullChecks = 0;
+    let pluginChecks = 0;
+    let failPluginValidation = false;
+
+    const createManager = () => new ElectronRuntimeManager({
+      root,
+      environment: "prod",
+      manifestContext,
+      preferPluginOnlyInstall: true,
+      fetchManifest: async () => latest,
+      installRelease: async (manifest, stagingPath) => {
+        await installFixture(manifest, stagingPath);
+        await writeFile(path.join(stagingPath, "install-receipt.json"), JSON.stringify({ schemaVersion: 1, releaseId: manifest.releaseId }));
+      },
+      installPluginOnly: async (manifest, stagingPath) => {
+        await installPluginOnlyFixture(manifest, stagingPath);
+      },
+      installHarnessIntoRelease: async (manifest, releasePath, stagingPath) => {
+        await installHarnessIntoFixture(manifest, releasePath, stagingPath);
+      },
+      validateRelease: async () => { fullChecks += 1; },
+      validatePluginOnly: async () => {
+        pluginChecks += 1;
+        if (failPluginValidation) {
+          throw new RuntimeArtifactValidationError("INTEGRITY_MISMATCH", "plugin tampered");
+        }
+      }
+    });
+
+    const manager = createManager();
+    await manager.prepareForLaunch();
+    await manager.completeCandidate();
+    await manager.ensureHarnessInstalled(v1.releaseId);
+
+    // 1. Dual-receipt resolution MUST validate BOTH full receipt AND plugin receipt (Finding #2).
+    fullChecks = 0;
+    pluginChecks = 0;
+    const bootWithBothReceipts = await createManager().prepareForLaunch();
+    expect(bootWithBothReceipts.harnessInstalled).toBe(true);
+    expect(bootWithBothReceipts.standalonePluginPath).toBe(path.join(root, "releases", v1.releaseId, "plugin"));
+    expect(fullChecks).toBe(1);
+    expect(pluginChecks).toBe(1);
+
+    // Tampered plugin/ copy is rejected instead of executing unverified code!
+    failPluginValidation = true;
+    const bootAfterTamper = await createManager().prepareForLaunch();
+    // Deterministic artifact error recovers by re-installing clean release (since harnessProvisioned=true -> full).
+    expect(bootAfterTamper.harnessInstalled).toBe(true);
+    await createManager().completeCandidate();
+    failPluginValidation = false;
+
+    // 2. Resetting the runtime environment preserves harnessProvisioned=true (Finding #6).
+    // Even if state.json lacked harnessProvisioned (legacy full user), install-receipt.json backfills it.
+    const stateBeforeReset = JSON.parse(await readFile(path.join(root, "state.json"), "utf8"));
+    delete stateBeforeReset.harnessProvisioned;
+    await writeFile(path.join(root, "state.json"), JSON.stringify(stateBeforeReset, null, 2));
+    const afterReset = await createManager().resetCurrentEnvironment();
+    expect(afterReset.harnessInstalled).toBe(true);
+    expect(JSON.parse(await readFile(path.join(root, "state.json"), "utf8")).harnessProvisioned).toBe(true);
+    await createManager().completeCandidate();
+
+    // 3. Lazy candidate deferral: deferCandidateTrialUntilHarnessStart prevents false rollback across restarts,
+    // while beginCandidateHarnessTrial arms rollback once Harness actually starts (Finding #10).
+    latest = v2;
+    expect(await createManager().stageLatest()).toBe("staged");
+    const lazyBoot1 = await createManager().prepareForLaunch();
+    expect(lazyBoot1.releaseId).toBe(v2.releaseId);
+    expect(lazyBoot1.probation).toBe(true);
+    await createManager().deferCandidateTrialUntilHarnessStart(v2.releaseId);
+
+    // Cold restart without starting Harness: v2 is STILL selected (NOT falsely rolled back to v1).
+    const lazyBoot2 = await createManager().prepareForLaunch();
+    expect(lazyBoot2.releaseId).toBe(v2.releaseId);
+    expect(lazyBoot2.probation).toBe(true);
+    await createManager().deferCandidateTrialUntilHarnessStart(v2.releaseId);
+
+    // Now user actually starts Harness -> beginCandidateHarnessTrial sets candidateAttemptedAt;
+    // simulating an abrupt crash before completeCandidate rolls back cleanly to v1 on next launch!
+    await createManager().beginCandidateHarnessTrial(v2.releaseId);
+    const afterCrashBoot = await createManager().prepareForLaunch();
+    expect(afterCrashBoot.releaseId).toBe(v1.releaseId);
+    expect(afterCrashBoot.probation).toBe(false);
+  });
+});

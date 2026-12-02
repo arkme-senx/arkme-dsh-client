@@ -1,4 +1,6 @@
+// PARITY_SPEC: docs/feature-parity/on-demand-harness-install.md
 import { installGameWindowNative } from './game-window-native.js';
+import { createElectronDesktopImageProcessor } from './desktop-image-processor.js';
 import {harnessFailureDiagnostic} from './harness-process-lifetime.js';
 
 function isBrokenStdioStreamError(error: unknown): boolean {
@@ -217,9 +219,14 @@ import { createWindowsBadgeDotImage } from "./windows-badge-icon.js";
 import {
   ElectronRuntimeManifestError,
   fetchElectronRuntimeManifest,
-  verifyElectronRuntimePluginHealth
+  verifyElectronRuntimePluginHealth,
+  verifyStandaloneCoreHealth
 } from "./runtime/client.js";
-import { installElectronRuntimeRelease } from "./runtime/installer.js";
+import {
+  installElectronHarnessIntoRelease,
+  installElectronPluginOnly,
+  installElectronRuntimeRelease
+} from "./runtime/installer.js";
 import { RuntimeNetworkWaitingError } from "./runtime/download.js";
 import {
   BadRuntimeReleaseBlockedError,
@@ -381,11 +388,15 @@ let standaloneCoreDshTargetBound = false;
 let standaloneCoreDshTargetSeq = 0;
 let dshBackgroundAuthSession: HarnessAuthSession | null = null;
 let dshEngineStartPromise: Promise<void> | null = null;
+let dshHarnessInstallPromise: Promise<void> | null = null;
+let dshHarnessInstallAbort: AbortController | null = null;
 let dshEngineGeneration = 0;
+let pendingWorkspaceSelectionAfterDshReady = false;
 let desktopPreferencesWriteTail: Promise<void> = Promise.resolve();
 let desktopDshEngineState: DesktopDshEngineState = Object.freeze({
   upright: false,
   status: "ready",
+  installed: true,
   lazy: false
 });
 
@@ -417,12 +428,37 @@ function setDesktopDshEngineState(next: DesktopDshEngineState): void {
   safeSendToWindow(mainWindow, "arkme-desktop-engine:state", desktopDshEngineState);
 }
 
+function navigateRendererToDshEngine(pendingAction?: "choose-workspace"): void {
+  focusMainWindow();
+  safeSendToWindow(mainWindow, "arkme-desktop-engine:navigate", {
+    target: "harness",
+    ...(pendingAction === undefined ? {} : { pendingAction })
+  });
+}
+
+function harnessNodeModulesPath(runtime: LaunchRuntime | null): string | undefined {
+  if (runtime === null || runtime.harnessInstalled === false) return undefined;
+  if (runtime.release !== undefined) {
+    return path.join(runtime.release.releasePath, "harness", "node_modules");
+  }
+  return path.resolve(runtime.arkmePluginPath, "..", "..");
+}
+
 ipcMain.on("arkme-desktop-engine:get-state", event => {
   event.returnValue = desktopDshEngineState;
 });
 ipcMain.handle("arkme-desktop-engine:start", async event => {
   if (!isCurrentAppUpdateSender(event)) return;
+  if (activeLaunchRuntime?.harnessInstalled !== true) return;
   await ensureBackgroundDshEngineStarted();
+});
+ipcMain.handle("arkme-desktop-engine:install-and-start", async event => {
+  if (!isCurrentAppUpdateSender(event)) return;
+  await installAndStartBackgroundDshEngine();
+});
+ipcMain.handle("arkme-desktop-engine:cancel-install", async event => {
+  if (!isCurrentAppUpdateSender(event)) return;
+  cancelBackgroundDshHarnessInstall();
 });
 ipcMain.handle("arkme-desktop-engine:restart", async event => {
   if (!isCurrentAppUpdateSender(event)) return;
@@ -436,14 +472,14 @@ ipcMain.handle("arkme-desktop-engine:set-lazy", async (event, value: unknown) =>
   if (!isCurrentAppUpdateSender(event)) return desktopDshEngineState;
   const nextLazy = value === true;
   dshLazyMode = nextLazy;
-  const probationActive = activeLaunchRuntime?.release?.probation === true;
-  if (dshLazyMode && !probationActive) {
+  const harnessInstalled = activeLaunchRuntime?.harnessInstalled === true;
+  if (dshLazyMode) {
     dshWarmupScheduler.cancel();
   }
   setDesktopDshEngineState({
     ...desktopDshEngineState,
     lazy: dshLazyMode,
-    warmupScheduled: dshWarmupScheduler.isScheduled()
+    warmupScheduled: harnessInstalled && dshWarmupScheduler.isScheduled()
   });
   const prefsPath = resolveDesktopPreferencesPath(app.getPath("userData"));
   const write = desktopPreferencesWriteTail.then(async () => {
@@ -453,7 +489,7 @@ ipcMain.handle("arkme-desktop-engine:set-lazy", async (event, value: unknown) =>
     logDiagnostic("desktop-preferences-save-failed", error);
   });
   await desktopPreferencesWriteTail;
-  if (uprightShellMode && !dshLazyMode && desktopDshEngineState.status === "idle") {
+  if (uprightShellMode && harnessInstalled && !dshLazyMode && desktopDshEngineState.status === "idle") {
     void ensureBackgroundDshEngineStarted();
   }
   return desktopDshEngineState;
@@ -486,9 +522,11 @@ type AutomaticUpdateCheckSource = "startup" | "window-focus";
 interface LaunchRuntime {
   dshBinPath: string;
   arkmePluginPath: string;
+  standalonePluginPath: string;
   packageManagerBinPath: string;
   packageManagerCliPath: string;
   runtimeManaged: boolean;
+  harnessInstalled: boolean;
   release?: ResolvedElectronRuntime;
 }
 
@@ -874,7 +912,8 @@ async function updateStandaloneCoreDshTarget(
   supervisor: StandaloneCoreSupervisor | null,
   origin: string | null,
   cookieHeader?: string,
-  expectedAuthSession?: HarnessAuthSession | null
+  expectedAuthSession?: HarnessAuthSession | null,
+  harnessNodeModules?: string
 ): Promise<{ applied: boolean; ok: boolean; seq: number }> {
   const seq = ++standaloneCoreDshTargetSeq;
   if (origin === null) {
@@ -887,7 +926,11 @@ async function updateStandaloneCoreDshTarget(
     standaloneCoreDshTargetBound = false;
     return { applied: true, ok: false, seq };
   }
-  const ok = await supervisor.setDshEngineTarget(origin, cookieHeader) === true;
+  const ok = await supervisor.setDshEngineTarget(
+    origin,
+    cookieHeader,
+    harnessNodeModules ?? harnessNodeModulesPath(activeLaunchRuntime)
+  ) === true;
   const stillCurrent = seq === standaloneCoreDshTargetSeq
     && standaloneCoreSupervisor === supervisor
     && (expectedAuthSession === undefined
@@ -901,6 +944,23 @@ async function updateStandaloneCoreDshTarget(
   return { applied: true, ok, seq };
 }
 
+function harnessDownloadSizeBytes(runtime: LaunchRuntime | null): number | undefined {
+  const size = runtime?.release?.manifest.artifacts.harness.size;
+  return typeof size === "number" && Number.isFinite(size) && size > 0 ? size : undefined;
+}
+
+function buildNotInstalledDshEngineState(runtime: LaunchRuntime | null): DesktopDshEngineState {
+  const downloadSizeBytes = harnessDownloadSizeBytes(runtime);
+  return {
+    upright: true,
+    status: "not-installed",
+    installed: false,
+    lazy: dshLazyMode,
+    warmupScheduled: false,
+    ...(downloadSizeBytes === undefined ? {} : { downloadSizeBytes })
+  };
+}
+
 function maybeLogUprightRenderReady(url: string): void {
   if (
     standaloneShellVerifiedUrl !== url
@@ -909,14 +969,15 @@ function maybeLogUprightRenderReady(url: string): void {
     || mainWindow.isDestroyed()
     || mainWindow.webContents.isCrashed()
   ) return;
-  if (activeLaunchRuntime?.release?.probation === true) return;
   if (desktopDshEngineState.status === "failed") return;
+  const steadyLazyIdle = dshLazyMode && desktopDshEngineState.status === "idle";
+  if (activeLaunchRuntime?.release?.probation === true && !steadyLazyIdle) return;
   const dshBoundAndHealthy = desktopDshEngineState.status === "ready"
     && standaloneCoreDshTargetBound
     && dshBackgroundAuthSession !== null
     && !dshBackgroundAuthSession.signal.aborted;
-  const steadyLazyIdle = dshLazyMode && desktopDshEngineState.status === "idle";
-  if (dshBoundAndHealthy || steadyLazyIdle) {
+  const steadyNotInstalled = desktopDshEngineState.status === "not-installed";
+  if (dshBoundAndHealthy || steadyLazyIdle || steadyNotInstalled) {
     logDiagnostic("render-ready", { url });
   }
 }
@@ -1021,17 +1082,27 @@ async function stopHarnessForExit(): Promise<void> {
     mainRendererRecoveryTimerGeneration = null;
   }
   try {
-    if (dshEngineStartPromise !== null) {
-      const pending = dshEngineStartPromise;
-      dshEngineGeneration += 1;
-      await controller?.stop("quit").catch(() => undefined);
-      await pending;
+    pendingWorkspaceSelectionAfterDshReady = false;
+    dshEngineGeneration += 1;
+    dshHarnessInstallAbort?.abort();
+    dshHarnessInstallAbort = null;
+    const pendingInstall = dshHarnessInstallPromise;
+    const pendingStart = dshEngineStartPromise;
+    if (controller !== null) {
+      await controller.stop("quit").catch(() => undefined);
+    }
+    if (pendingInstall !== null) {
+      await pendingInstall.catch(() => undefined);
+    }
+    if (pendingStart !== null) {
+      await pendingStart;
     }
     if (controller !== null) {
       await controller.stop("quit");
       controller = null;
     }
     dshBackgroundAuthSession = null;
+    dshEngineStartPromise = null;
     clearStandaloneCoreDshTargetState();
     invalidateStandaloneShellReadiness();
     standaloneAuthAbort?.abort();
@@ -1046,13 +1117,18 @@ async function stopHarnessForExit(): Promise<void> {
     if (uprightShellMode) {
       const message = error instanceof Error ? error.message : String(error);
       await standaloneCoreSupervisor?.setDshEngineTarget(null).catch(() => undefined);
+      const installed = activeLaunchRuntime?.harnessInstalled !== false;
+      const downloadSizeBytes = installed ? undefined : harnessDownloadSizeBytes(activeLaunchRuntime);
       const quarantined = desktopDshEngineState.quarantinedPackages;
       setDesktopDshEngineState({
         upright: true,
         status: "failed",
+        installed,
+        failureStage: installed ? "start" : "install",
         lazy: dshLazyMode,
         warmupScheduled: false,
         error: message,
+        ...(downloadSizeBytes === undefined ? {} : { downloadSizeBytes }),
         ...(quarantined === undefined ? {} : { quarantinedPackages: quarantined })
       });
     }
@@ -1077,10 +1153,15 @@ function restoreDesktopLifecycleAfterCancelledExit(): void {
   conversationQuitPrepared = false;
   appQuitGuard?.restoreGuardedQuit();
   if (uprightShellMode && controller === null) {
+    if (activeLaunchRuntime?.harnessInstalled === false) {
+      setDesktopDshEngineState(buildNotInstalledDshEngineState(activeLaunchRuntime));
+      return;
+    }
     const quarantined = desktopDshEngineState.quarantinedPackages;
     setDesktopDshEngineState({
       upright: true,
       status: "idle",
+      installed: true,
       lazy: dshLazyMode,
       warmupScheduled: false,
       ...(quarantined === undefined ? {} : { quarantinedPackages: quarantined })
@@ -1157,21 +1238,24 @@ async function ensureDshProfileRecoveredForScope(dshHome: string): Promise<void>
 
 function scheduleDeferredDshWarmup(): void {
   dshWarmupScheduler.cancel();
-  const probationActive = activeLaunchRuntime?.release?.probation === true;
-  if (!uprightShellMode || (dshLazyMode && !probationActive) || appExitRequested) return;
+  if (activeLaunchRuntime?.harnessInstalled === false) return;
+  if (!uprightShellMode || dshLazyMode || appExitRequested) return;
   if (desktopDshEngineState.status === "ready" || dshEngineStartPromise !== null) return;
+  const probationActive = activeLaunchRuntime?.release?.probation === true;
   const quarantined = desktopDshEngineState.quarantinedPackages;
   setDesktopDshEngineState({
     upright: true,
     status: "idle",
+    installed: true,
     lazy: dshLazyMode,
     warmupScheduled: true,
     ...(quarantined === undefined ? {} : { quarantinedPackages: quarantined })
   });
   logUprightTiming("dsh-warmup-scheduled", { delayMs: UPRIGHT_DSH_WARMUP_DELAY_MS, probation: probationActive });
   dshWarmupScheduler.schedule(UPRIGHT_DSH_WARMUP_DELAY_MS, () => {
+    if (activeLaunchRuntime?.harnessInstalled === false) return;
+    if (!uprightShellMode || dshLazyMode || appExitRequested) return;
     const stillProbation = activeLaunchRuntime?.release?.probation === true;
-    if (!uprightShellMode || (dshLazyMode && !stillProbation) || appExitRequested) return;
     logUprightTiming("dsh-warmup-triggered", { probation: stillProbation });
     void ensureBackgroundDshEngineStarted();
   });
@@ -1240,6 +1324,7 @@ async function bootstrap(manualRetry = false): Promise<void> {
         notifications: desktopNotifications,
         notificationSupported: desktopNotificationCapability,
         badges: nativeBadges,
+        imageProcessor: createElectronDesktopImageProcessor(),
         lifecycle: () => ({ resumeGeneration: desktopResumeGeneration, suspended: desktopSuspended }),
         accountScopes: desktopAccountScopes,
         ...(desktopDeviceLock === undefined ? {} : { deviceLock: desktopDeviceLock })
@@ -1274,26 +1359,52 @@ async function bootstrap(manualRetry = false): Promise<void> {
   logPath = diagnosticLogPath;
   logDiagnostic("runtime-paths", { userDataPath, ...runtime, statusHtmlPath });
   const canUseUpright = process.env.ARKME_UPRIGHT_SHELL !== "0"
-    && hasStandaloneCoreBundle(runtime.arkmePluginPath);
+    && hasStandaloneCoreBundle(runtime.standalonePluginPath);
   if (canUseUpright) {
     uprightShellMode = true;
     activeLaunchRuntime = runtime;
-    const probationActive = runtime.release?.probation === true;
-    setDesktopDshEngineState({
-      upright: true,
-      status: "idle",
-      lazy: dshLazyMode,
-      warmupScheduled: !dshLazyMode || probationActive
-    });
-    await startUprightStandaloneCore(runtime, accountScopeLaunchPaths(userDataPath, accountScope));
-    finishRuntimeBootstrap(accountScope.logPath);
-    scheduleDeferredDshWarmup();
-    return;
+    const launchPaths = accountScopeLaunchPaths(userDataPath, accountScope);
+    if (!runtime.harnessInstalled) {
+      setDesktopDshEngineState(buildNotInstalledDshEngineState(runtime));
+      runtime = await launchUprightPluginOnlyRuntime(runtime, launchPaths);
+      activeLaunchRuntime = runtime;
+      if (!runtime.harnessInstalled) {
+        finishRuntimeBootstrap(accountScope.logPath);
+        return;
+      }
+      if (hasStandaloneCoreBundle(runtime.standalonePluginPath)) {
+        setDesktopDshEngineState({
+          upright: true,
+          status: "idle",
+          installed: true,
+          lazy: dshLazyMode,
+          warmupScheduled: !dshLazyMode
+        });
+        runtime = await launchUprightStandaloneCoreWithLazyProbation(runtime, launchPaths);
+        activeLaunchRuntime = runtime;
+        finishRuntimeBootstrap(accountScope.logPath);
+        scheduleDeferredDshWarmup();
+        return;
+      }
+    } else {
+      setDesktopDshEngineState({
+        upright: true,
+        status: "idle",
+        installed: true,
+        lazy: dshLazyMode,
+        warmupScheduled: !dshLazyMode
+      });
+      runtime = await launchUprightStandaloneCoreWithLazyProbation(runtime, launchPaths);
+      activeLaunchRuntime = runtime;
+      finishRuntimeBootstrap(accountScope.logPath);
+      scheduleDeferredDshWarmup();
+      return;
+    }
   }
   uprightShellMode = false;
   await ensurePreviousHarnessExitedOnce(userDataPath);
   await ensureDshProfileRecoveredForScope(accountScope.dshHome);
-  setDesktopDshEngineState({ upright: false, status: "ready", lazy: false, warmupScheduled: false });
+  setDesktopDshEngineState({ upright: false, status: "ready", installed: true, lazy: false, warmupScheduled: false });
   runtime = await launchHarnessRuntime(runtime, accountScopeLaunchPaths(userDataPath, accountScope));
   activeLaunchRuntime = runtime;
   if (deferredAccountScopeRelaunch && !holdCandidateNavigation) {
@@ -1440,7 +1551,7 @@ async function recoverUprightStandaloneCore(expectedRecoveryGeneration?: number)
       await conversationWindows.prepareToClose();
     }
     if (appExitRequested || !uprightShellMode) return;
-    if (!hasStandaloneCoreBundle(runtime.arkmePluginPath)) {
+    if (!hasStandaloneCoreBundle(runtime.standalonePluginPath)) {
       await cancelAndStopBackgroundDshEngine("restart");
       if (appExitRequested) return;
       uprightShellMode = false;
@@ -1483,8 +1594,19 @@ async function startUprightStandaloneCore(
     standaloneCoreSupervisor = null;
     standaloneCorePluginPath = null;
 
-    const { coreEntryPath } = standaloneCoreAssetPaths(runtime.arkmePluginPath);
+    const { coreEntryPath } = standaloneCoreAssetPaths(runtime.standalonePluginPath);
+    startupPluginVersion = runtime.release?.manifest.artifacts.requiredPlugin.version;
+    const versionReadGeneration = ++startupVersionReadGeneration;
+    if (startupPluginVersion === undefined) {
+      void readFile(path.join(runtime.standalonePluginPath, "package.json"), "utf8").then(text => {
+        const metadata = JSON.parse(text) as { version?: unknown };
+        if (versionReadGeneration === startupVersionReadGeneration && typeof metadata.version === "string") {
+          startupPluginVersion = metadata.version;
+        }
+      }).catch(() => undefined);
+    }
     const desktopComputerName = await cachedDesktopComputerNamePromise;
+    const harnessModulesDir = harnessNodeModulesPath(runtime);
     const supervisor = new StandaloneCoreSupervisor({
       execPath: process.execPath,
       entryPath: coreEntryPath,
@@ -1495,6 +1617,7 @@ async function startUprightStandaloneCore(
         ...startupEnvironment,
         ARKME_APP_VERSION: app.getVersion(),
         ...(desktopComputerName ? { ARKME_DESKTOP_COMPUTER_NAME: desktopComputerName } : {}),
+        ...(harnessModulesDir ? { ARKME_HARNESS_NODE_MODULES: harnessModulesDir } : {}),
         ...pluginHostEnvironment(masChannel, !app.isPackaged || packagedLocalTest ? paths.userDataPath : undefined),
         ...(paths.accountScopeRequired ? {
           ARKME_ACCOUNT_SCOPE_REQUIRED: "1",
@@ -1603,13 +1726,90 @@ async function startUprightStandaloneCore(
       }
     }
     if (standaloneCoreSupervisor === supervisor) {
-      standaloneCorePluginPath = runtime.arkmePluginPath;
+      standaloneCorePluginPath = runtime.standalonePluginPath;
     }
   } finally {
     if (standaloneCoreRecoveryState === "running") {
       standaloneCoreRecoveryState = "idle";
     }
   }
+}
+
+async function launchUprightPluginOnlyRuntime(
+  initialRuntime: LaunchRuntime,
+  paths: HarnessLaunchPaths,
+  reloadingBadRelease = false
+): Promise<LaunchRuntime> {
+  let runtime = initialRuntime;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let candidateCompleted = false;
+    try {
+      await startUprightStandaloneCore(runtime, paths);
+      if (runtime.release?.probation === true) {
+        const coreOrigin = standaloneCoreSupervisor?.info?.origin;
+        if (coreOrigin === undefined) {
+          throw new Error("Standalone core origin is unavailable for candidate validation");
+        }
+        await verifyStandaloneCoreHealth(
+          coreOrigin,
+          runtime.release.manifest.artifacts.requiredPlugin.version,
+          fetch
+        );
+        const verifiedUrl = await verifyUprightStandaloneShellReady();
+        if (runtimeManager === null) throw new Error("Runtime manager unavailable");
+        await runtimeManager.completeCandidate();
+        candidateCompleted = true;
+        logDiagnostic("runtime-plugin-only-candidate-complete", { releaseId: runtime.release.releaseId });
+        runtime = launchRuntimeFromRelease({ ...runtime.release, probation: false });
+        activeLaunchRuntime = runtime;
+        maybeLogUprightRenderReady(verifiedUrl);
+      }
+      return runtime;
+    } catch (error) {
+      await standaloneCoreSupervisor?.stop().catch(() => undefined);
+      standaloneCoreSupervisor = null;
+      standaloneCorePluginPath = null;
+      clearStandaloneCoreDshTargetState();
+      invalidateStandaloneShellReadiness();
+      standaloneAuthAbort?.abort();
+      standaloneAuthAbort = null;
+      if (runtime.release?.probation !== true || runtimeManager === null || candidateCompleted) {
+        throw error;
+      }
+      const failedReleaseId = runtime.release.releaseId;
+      const reason = error instanceof Error ? error.message : String(error);
+      const artifactFailure = isDeterministicRuntimeArtifactError(error);
+      const fallback = artifactFailure
+        ? await runtimeManager.quarantineCandidate({
+          code: runtimeArtifactFailureCode(error),
+          reason
+        })
+        : await runtimeManager.rollbackCandidate({
+          phase: error instanceof RuntimePluginReadinessError ? "plugin-health" : "harness-start",
+          scope: error instanceof RuntimePluginReadinessError ? "artifact" : "unknown",
+          code: error instanceof RuntimePluginReadinessError ? error.code : "STANDALONE_CORE_START_FAILED",
+          reason
+        });
+      if (fallback === undefined) {
+        if (artifactFailure || reloadingBadRelease) {
+          throw new BadRuntimeReleaseBlockedError(
+            failedReleaseId,
+            runtimeEnvironment,
+            reason
+          );
+        }
+        throw error;
+      }
+      runtime = launchRuntimeFromRelease(fallback);
+      activeLaunchRuntime = runtime;
+      logDiagnostic("runtime-plugin-only-candidate-rollback", { failed: failedReleaseId, fallback: fallback.releaseId });
+      if (runtime.harnessInstalled || !hasStandaloneCoreBundle(runtime.standalonePluginPath)) {
+        return runtime;
+      }
+      setDesktopDshEngineState(buildNotInstalledDshEngineState(runtime));
+    }
+  }
+  throw new Error("Standalone plugin-only fallback could not be started");
 }
 
 async function verifyUprightStandaloneShellReady(): Promise<string> {
@@ -1641,6 +1841,248 @@ async function verifyUprightStandaloneShellReady(): Promise<string> {
   return expectedUrl;
 }
 
+/**
+ * Starts Standalone Core for a full-runtime Upright boot. When `dshLazyMode` is
+ * enabled on a candidate release (`probation === true`), validates Standalone
+ * Core + shell readiness, rolls back immediately if Standalone Core itself is
+ * broken, and otherwise clears `candidateAttemptedAt` so Harness probation is
+ * deferred until the user actually starts Harness without false rollback.
+ */
+async function launchUprightStandaloneCoreWithLazyProbation(
+  initialRuntime: LaunchRuntime,
+  paths: HarnessLaunchPaths,
+  reloadingBadRelease = false
+): Promise<LaunchRuntime> {
+  if (!dshLazyMode || initialRuntime.release?.probation !== true) {
+    await startUprightStandaloneCore(initialRuntime, paths);
+    return initialRuntime;
+  }
+  let runtime = initialRuntime;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      await startUprightStandaloneCore(runtime, paths);
+      if (runtime.release?.probation === true) {
+        const coreOrigin = standaloneCoreSupervisor?.info?.origin;
+        if (coreOrigin === undefined) {
+          throw new Error("Standalone core origin is unavailable for lazy candidate validation");
+        }
+        await verifyStandaloneCoreHealth(
+          coreOrigin,
+          runtime.release.manifest.artifacts.requiredPlugin.version,
+          fetch
+        );
+        const verifiedUrl = await verifyUprightStandaloneShellReady();
+        if (dshLazyMode && runtimeManager !== null) {
+          await runtimeManager.deferCandidateTrialUntilHarnessStart(runtime.release.releaseId);
+          logDiagnostic("runtime-lazy-candidate-harness-deferred", { releaseId: runtime.release.releaseId });
+          maybeLogUprightRenderReady(verifiedUrl);
+        }
+      }
+      return runtime;
+    } catch (error) {
+      await standaloneCoreSupervisor?.stop().catch(() => undefined);
+      standaloneCoreSupervisor = null;
+      standaloneCorePluginPath = null;
+      clearStandaloneCoreDshTargetState();
+      invalidateStandaloneShellReadiness();
+      standaloneAuthAbort?.abort();
+      standaloneAuthAbort = null;
+      if (runtime.release?.probation !== true || runtimeManager === null) {
+        throw error;
+      }
+      const failedReleaseId = runtime.release.releaseId;
+      const reason = error instanceof Error ? error.message : String(error);
+      const artifactFailure = isDeterministicRuntimeArtifactError(error);
+      const fallback = artifactFailure
+        ? await runtimeManager.quarantineCandidate({
+          code: runtimeArtifactFailureCode(error),
+          reason
+        })
+        : await runtimeManager.rollbackCandidate({
+          phase: error instanceof RuntimePluginReadinessError ? "plugin-health" : "harness-start",
+          scope: error instanceof RuntimePluginReadinessError ? "artifact" : "unknown",
+          code: error instanceof RuntimePluginReadinessError ? error.code : "STANDALONE_CORE_START_FAILED",
+          reason
+        });
+      if (fallback === undefined) {
+        if (artifactFailure || reloadingBadRelease) {
+          throw new BadRuntimeReleaseBlockedError(failedReleaseId, runtimeEnvironment, reason);
+        }
+        throw error;
+      }
+      runtime = launchRuntimeFromRelease(fallback);
+      activeLaunchRuntime = runtime;
+      logDiagnostic("runtime-lazy-candidate-rollback", { failed: failedReleaseId, fallback: fallback.releaseId });
+      if (!runtime.harnessInstalled) {
+        setDesktopDshEngineState(buildNotInstalledDshEngineState(runtime));
+      }
+    }
+  }
+  throw new Error("Standalone core fallback could not be started");
+}
+
+function cancelBackgroundDshHarnessInstall(): void {
+  pendingWorkspaceSelectionAfterDshReady = false;
+  dshHarnessInstallAbort?.abort();
+}
+
+async function installAndStartBackgroundDshEngine(): Promise<void> {
+  if (!uprightShellMode || appExitRequested) return;
+  if (activeLaunchRuntime?.harnessInstalled === true) {
+    await ensureBackgroundDshEngineStarted();
+    return;
+  }
+  if (dshHarnessInstallPromise !== null) {
+    await dshHarnessInstallPromise;
+    return;
+  }
+  const runtime = activeLaunchRuntime;
+  const manager = runtimeManager;
+  if (runtime === null || manager === null || runtime.release === undefined) {
+    const downloadSizeBytes = harnessDownloadSizeBytes(runtime);
+    setDesktopDshEngineState({
+      upright: true,
+      status: "failed",
+      installed: false,
+      failureStage: "install",
+      lazy: dshLazyMode,
+      warmupScheduled: false,
+      error: "运行环境管理器尚未就绪，请稍后重试",
+      ...(downloadSizeBytes === undefined ? {} : { downloadSizeBytes })
+    });
+    return;
+  }
+
+  const releaseId = runtime.release.releaseId;
+  const downloadSizeBytes = harnessDownloadSizeBytes(runtime);
+  const generation = dshEngineGeneration;
+  const abort = new AbortController();
+  dshHarnessInstallAbort = abort;
+  let lastProgressEmitMs = 0;
+  let lastPhase: "download" | "verify" | "install" = "download";
+  let lastPercent = 0;
+  let committedRelease: ResolvedElectronRuntime | null = null;
+
+  setDesktopDshEngineState({
+    upright: true,
+    status: "downloading",
+    installed: false,
+    installPhase: "download",
+    installPercent: 0,
+    lazy: dshLazyMode,
+    warmupScheduled: false,
+    ...(downloadSizeBytes === undefined ? {} : { downloadSizeBytes })
+  });
+  logDiagnostic("upright-dsh-harness-install-start", { releaseId, downloadSizeBytes });
+  logUprightTiming("dsh-harness-install-start", { releaseId });
+
+  let task!: Promise<void>;
+  task = (async () => {
+    try {
+      const updatedRelease = await manager.ensureHarnessInstalled(
+        releaseId,
+        progress => {
+          if (abort.signal.aborted || !isDshGenerationActive(generation)) return;
+          const phase = progress.phase;
+          const percent = phase === "download"
+            ? Math.max(0, Math.min(100, Math.round(progress.harnessPercent)))
+            : 100;
+          const now = Date.now();
+          if (phase === lastPhase && percent === lastPercent) return;
+          if (phase === lastPhase && percent < 100 && now - lastProgressEmitMs < 80) return;
+          lastProgressEmitMs = now;
+          lastPhase = phase;
+          lastPercent = percent;
+          setDesktopDshEngineState({
+            upright: true,
+            status: phase === "download" ? "downloading" : "installing",
+            installed: false,
+            installPhase: phase,
+            installPercent: percent,
+            lazy: dshLazyMode,
+            warmupScheduled: false,
+            ...(downloadSizeBytes === undefined ? {} : { downloadSizeBytes })
+          });
+        },
+        abort.signal
+      );
+      // Commit point succeeded on disk: always reconcile activeLaunchRuntime
+      // even if a cancel arrived concurrently during the final atomic rename.
+      committedRelease = updatedRelease;
+      if (activeLaunchRuntime?.release?.releaseId === updatedRelease.releaseId) {
+        activeLaunchRuntime = launchRuntimeFromRelease(updatedRelease);
+      }
+      logDiagnostic("upright-dsh-harness-installed", {
+        releaseId: updatedRelease.releaseId,
+        cancelledAfterCommit: abort.signal.aborted
+      });
+      logUprightTiming("dsh-harness-installed", { releaseId: updatedRelease.releaseId });
+      if (abort.signal.aborted || !isDshGenerationActive(generation) || appExitRequested) {
+        if (!appExitRequested && uprightShellMode && isDshGenerationActive(generation)) {
+          const quarantined = desktopDshEngineState.quarantinedPackages;
+          setDesktopDshEngineState({
+            upright: true,
+            status: "idle",
+            installed: true,
+            lazy: dshLazyMode,
+            warmupScheduled: false,
+            ...(quarantined === undefined ? {} : { quarantinedPackages: quarantined })
+          });
+        }
+      }
+    } catch (error) {
+      if (abort.signal.aborted || !isDshGenerationActive(generation)) {
+        logDiagnostic("upright-dsh-harness-install-cancelled", { releaseId });
+        if (!appExitRequested && uprightShellMode && isDshGenerationActive(generation)) {
+          if (activeLaunchRuntime?.harnessInstalled === true) {
+            const quarantined = desktopDshEngineState.quarantinedPackages;
+            setDesktopDshEngineState({
+              upright: true,
+              status: "idle",
+              installed: true,
+              lazy: dshLazyMode,
+              warmupScheduled: false,
+              ...(quarantined === undefined ? {} : { quarantinedPackages: quarantined })
+            });
+          } else {
+            setDesktopDshEngineState(buildNotInstalledDshEngineState(activeLaunchRuntime));
+          }
+        }
+        return;
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      logDiagnostic("upright-dsh-harness-install-failed", error);
+      logUprightTiming("dsh-harness-install-failed", { message: message.slice(0, 240) });
+      setDesktopDshEngineState({
+        upright: true,
+        status: "failed",
+        installed: false,
+        failureStage: "install",
+        lazy: dshLazyMode,
+        warmupScheduled: false,
+        error: message,
+        ...(downloadSizeBytes === undefined ? {} : { downloadSizeBytes })
+      });
+    } finally {
+      if (dshHarnessInstallAbort === abort) {
+        dshHarnessInstallAbort = null;
+      }
+      if (dshHarnessInstallPromise === task) {
+        dshHarnessInstallPromise = null;
+      }
+    }
+  })();
+
+  dshHarnessInstallPromise = task;
+  await task;
+
+  // Keep install and startup promises strictly decoupled so quit/switch/restart
+  // can immediately abort Harness startup without blocking on dshHarnessInstallPromise.
+  if (committedRelease !== null && !abort.signal.aborted && !appExitRequested && isDshGenerationActive(generation)) {
+    await ensureBackgroundDshEngineStarted();
+  }
+}
+
 async function ensureBackgroundDshEngineStarted(): Promise<void> {
   if (!uprightShellMode || appExitRequested) return;
   dshWarmupScheduler.cancel();
@@ -1648,13 +2090,14 @@ async function ensureBackgroundDshEngineStarted(): Promise<void> {
   if (dshEngineStartPromise !== null) return await dshEngineStartPromise;
   const runtime = activeLaunchRuntime;
   const scope = activeAccountScope;
-  if (runtime === null || scope === null) return;
+  if (runtime === null || scope === null || runtime.harnessInstalled === false) return;
 
   const generation = dshEngineGeneration;
   const preservedQuarantine = desktopDshEngineState.quarantinedPackages;
   setDesktopDshEngineState({
     upright: true,
     status: "starting",
+    installed: true,
     lazy: dshLazyMode,
     warmupScheduled: false,
     ...(preservedQuarantine === undefined ? {} : { quarantinedPackages: preservedQuarantine })
@@ -1675,6 +2118,10 @@ async function ensureBackgroundDshEngineStarted(): Promise<void> {
       assertDshGenerationActive(generation);
       await ensureDshProfileRecoveredForScope(scope.dshHome);
       assertDshGenerationActive(generation);
+      if (runtime.release?.probation === true && runtimeManager !== null) {
+        await runtimeManager.beginCandidateHarnessTrial?.(runtime.release.releaseId);
+        assertDshGenerationActive(generation);
+      }
       const updated = await launchHarnessRuntime(
         runtime,
         accountScopeLaunchPaths(userDataPath, scope),
@@ -1683,17 +2130,18 @@ async function ensureBackgroundDshEngineStarted(): Promise<void> {
       );
       assertDshGenerationActive(generation);
       activeLaunchRuntime = updated;
-      const coreNeedsSwitch = !hasStandaloneCoreBundle(updated.arkmePluginPath)
+      const updatedStandalonePluginPath = updated.standalonePluginPath ?? updated.arkmePluginPath;
+      const coreNeedsSwitch = !hasStandaloneCoreBundle(updatedStandalonePluginPath)
         || standaloneCoreSupervisor === null
         || standaloneCoreSupervisor.info === null
         || standaloneCorePluginPath === null
-        || updated.arkmePluginPath !== standaloneCorePluginPath;
+        || updatedStandalonePluginPath !== standaloneCorePluginPath;
       if (coreNeedsSwitch) {
         if (activeHarnessOrigin !== null) {
           await conversationWindows.prepareToClose();
         }
         assertDshGenerationActive(generation);
-        if (hasStandaloneCoreBundle(updated.arkmePluginPath)) {
+        if (hasStandaloneCoreBundle(updatedStandalonePluginPath)) {
           await startUprightStandaloneCore(updated, accountScopeLaunchPaths(userDataPath, scope));
         } else {
           const activeController = controller as DesktopController | null;
@@ -1712,7 +2160,7 @@ async function ensureBackgroundDshEngineStarted(): Promise<void> {
           standaloneCorePluginPath = null;
           assertDshGenerationActive(generation);
           uprightShellMode = false;
-          setDesktopDshEngineState({ upright: false, status: "idle", lazy: false, warmupScheduled: false });
+          setDesktopDshEngineState({ upright: false, status: "idle", installed: true, lazy: false, warmupScheduled: false });
           enqueueAction(async () => {
             if (appExitRequested || !isDshGenerationActive(generation)) return;
             await bootstrap(true);
@@ -1742,6 +2190,7 @@ async function ensureBackgroundDshEngineStarted(): Promise<void> {
       setDesktopDshEngineState({
         upright: true,
         status: "ready",
+        installed: true,
         lazy: dshLazyMode,
         warmupScheduled: false,
         url: authSession.url,
@@ -1755,6 +2204,12 @@ async function ensureBackgroundDshEngineStarted(): Promise<void> {
       if (deferredAccountScopeRelaunch && !holdCandidateNavigation && isDshGenerationActive(generation)) {
         deferredAccountScopeRelaunch = false;
         scheduleAccountScopeRelaunch();
+      }
+      if (pendingWorkspaceSelectionAfterDshReady && controller !== null && isDshGenerationActive(generation)) {
+        pendingWorkspaceSelectionAfterDshReady = false;
+        enqueueAction(async () => {
+          await controller?.chooseAndSwitchWorkspace();
+        });
       }
     } catch (error) {
       if (error instanceof DshEngineLaunchCancelledError) return;
@@ -1770,6 +2225,8 @@ async function ensureBackgroundDshEngineStarted(): Promise<void> {
       setDesktopDshEngineState({
         upright: true,
         status: "failed",
+        installed: true,
+        failureStage: "start",
         lazy: dshLazyMode,
         warmupScheduled: false,
         error: message,
@@ -1787,12 +2244,21 @@ async function ensureBackgroundDshEngineStarted(): Promise<void> {
 }
 
 async function cancelAndStopBackgroundDshEngine(stopReason: "restart" | "failure"): Promise<void> {
-  const pending = dshEngineStartPromise;
+  pendingWorkspaceSelectionAfterDshReady = false;
   dshEngineGeneration += 1;
   dshWarmupScheduler.cancel();
-  if (pending !== null) {
-    await controller?.stop(stopReason).catch(() => undefined);
-    await pending;
+  dshHarnessInstallAbort?.abort();
+  dshHarnessInstallAbort = null;
+  const pendingInstall = dshHarnessInstallPromise;
+  const pendingStart = dshEngineStartPromise;
+  if (controller !== null) {
+    await controller.stop(stopReason).catch(() => undefined);
+  }
+  if (pendingInstall !== null) {
+    await pendingInstall.catch(() => undefined);
+  }
+  if (pendingStart !== null) {
+    await pendingStart;
   }
   if (controller !== null) {
     await controller.stop(stopReason);
@@ -1808,10 +2274,16 @@ async function restartBackgroundDshEngine(): Promise<void> {
     await controller?.retry();
     return;
   }
+  if (activeLaunchRuntime?.harnessInstalled === false) {
+    // Never bypass the explicit download confirmation card from restart/menu actions.
+    navigateRendererToDshEngine();
+    return;
+  }
   await cancelAndStopBackgroundDshEngine("restart");
   setDesktopDshEngineState({
     upright: true,
     status: "idle",
+    installed: true,
     lazy: dshLazyMode,
     warmupScheduled: false,
     ...(desktopDshEngineState.quarantinedPackages === undefined
@@ -1822,7 +2294,7 @@ async function restartBackgroundDshEngine(): Promise<void> {
 }
 
 async function repairBackgroundDshEngineSafeMode(): Promise<void> {
-  if (!uprightShellMode || activeAccountScope === null) return;
+  if (!uprightShellMode || activeAccountScope === null || activeLaunchRuntime?.harnessInstalled === false) return;
   await cancelAndStopBackgroundDshEngine("failure");
 
   let quarantinedPackages: string[] | undefined;
@@ -1849,6 +2321,7 @@ async function repairBackgroundDshEngineSafeMode(): Promise<void> {
   setDesktopDshEngineState({
     upright: true,
     status: "idle",
+    installed: true,
     lazy: dshLazyMode,
     warmupScheduled: false,
     ...(quarantinedPackages === undefined ? {} : { quarantinedPackages })
@@ -1865,7 +2338,7 @@ async function configureAccountScopeForRuntime(
     await ensurePreviousHarnessExitedOnce(userDataPath);
     await runtimeDataStore?.transferCommittedIdentity(source, target);
   });
-  if (await arkmePluginSupportsDesktopAccountScope(runtime.arkmePluginPath)) {
+  if (await arkmePluginSupportsDesktopAccountScope(runtime.standalonePluginPath ?? runtime.arkmePluginPath)) {
     const deferLegacyMigration = runtime.runtimeManaged || masChannel;
     accountScopeStore = store;
     activeAccountScope = await store.launch({deferLegacyMigration});
@@ -2002,9 +2475,12 @@ async function switchAccountScopeRuntime(): Promise<void> {
   await conversationWindows.flush();
   desktopSessionSelection.invalidate();
   const store = accountScopeStore;
-  const runtime = activeLaunchRuntime;
-  if (store === null || runtime === null) throw new Error("DSH account scope runtime is unavailable");
+  if (store === null || activeLaunchRuntime === null) throw new Error("DSH account scope runtime is unavailable");
   await cancelAndStopBackgroundDshEngine("restart");
+  // Re-read activeLaunchRuntime after pending install/start tasks settle so an
+  // install that committed right before account switch is reflected immediately.
+  const runtime = activeLaunchRuntime;
+  if (runtime === null) throw new Error("DSH account scope runtime is unavailable");
   activeHarnessOrigin = null;
   accountScopeReady = false;
   lastHarnessReadyState = null;
@@ -2013,9 +2489,15 @@ async function switchAccountScopeRuntime(): Promise<void> {
   logPath = scope.logPath;
   const launchPaths = accountScopeLaunchPaths(app.getPath("userData"), scope);
   if (uprightShellMode) {
+    if (runtime.harnessInstalled === false) {
+      setDesktopDshEngineState(buildNotInstalledDshEngineState(runtime));
+      await startUprightStandaloneCore(runtime, launchPaths);
+      return;
+    }
     setDesktopDshEngineState({
       upright: true,
       status: "idle",
+      installed: true,
       lazy: dshLazyMode,
       warmupScheduled: !dshLazyMode
     });
@@ -2307,17 +2789,25 @@ function finishRuntimeBootstrap(harnessLogPath: string): void {
 async function resolveLaunchRuntime(userDataPath: string, shellVersionCode: number, manualRetry = false): Promise<LaunchRuntime> {
   if (masChannel) {
     await masBookmarks?.restore();
-    return resolveMasRuntime(process.resourcesPath, process.arch, app.getVersion());
+    const masRuntime = await resolveMasRuntime(process.resourcesPath, process.arch, app.getVersion());
+    return {
+      ...masRuntime,
+      standalonePluginPath: masRuntime.arkmePluginPath,
+      harnessInstalled: true
+    };
   }
   if (!app.isPackaged) {
     const dshBinPath = resolveDshBinPath(false, process.resourcesPath, import.meta.url);
+    const arkmePluginPath = await resolveArkmePluginPathForLaunch(false, process.resourcesPath, import.meta.url);
     const packageManagerBinPath = resolvePnpmBinDirectory(false, process.resourcesPath, import.meta.url);
     return {
       dshBinPath,
-      arkmePluginPath: await resolveArkmePluginPathForLaunch(false, process.resourcesPath, import.meta.url),
+      arkmePluginPath,
+      standalonePluginPath: arkmePluginPath,
       packageManagerBinPath,
       packageManagerCliPath: path.join(packageManagerBinPath, "..", "pnpm", "bin", "pnpm.cjs"),
-      runtimeManaged: false
+      runtimeManaged: false,
+      harnessInstalled: true
     };
   }
   const packagedTestPluginPath = await readPackagedTestPluginPath(process.resourcesPath);
@@ -2327,9 +2817,11 @@ async function resolveLaunchRuntime(userDataPath: string, shellVersionCode: numb
     return {
       dshBinPath,
       arkmePluginPath: packagedTestPluginPath,
+      standalonePluginPath: packagedTestPluginPath,
       packageManagerBinPath,
       packageManagerCliPath: path.join(packageManagerBinPath, "..", "pnpm", "bin", "pnpm.cjs"),
-      runtimeManaged: false
+      runtimeManaged: false,
+      harnessInstalled: true
     };
   }
   const electronMajor = Number.parseInt(process.versions.electron?.split(".")[0] ?? "", 10);
@@ -2347,6 +2839,7 @@ async function resolveLaunchRuntime(userDataPath: string, shellVersionCode: numb
     cacheEpoch: RUNTIME_CACHE_EPOCH,
     profileRecoveryKey: () => profileCoreRecoveryKey(userDataPath),
     environment: runtimeEnvironment,
+    preferPluginOnlyInstall: process.env.ARKME_UPRIGHT_SHELL !== "0",
     manifestContext: {
       os: process.platform === "win32" ? "windows" : process.platform,
       arch: process.arch,
@@ -2378,6 +2871,21 @@ async function resolveLaunchRuntime(userDataPath: string, shellVersionCode: numb
         fetcher,
         ...(progress === undefined ? {} : { onProgress: progress })
       });
+    },
+    installPluginOnly: async (manifest, stagingPath, progress) => {
+      await installElectronPluginOnly(manifest, stagingPath, {
+        downloadsPath: path.join(root, "downloads"),
+        fetcher,
+        ...(progress === undefined ? {} : { onProgress: progress })
+      });
+    },
+    installHarnessIntoRelease: async (manifest, releasePath, stagingPath, progress, signal) => {
+      await installElectronHarnessIntoRelease(manifest, releasePath, stagingPath, {
+        downloadsPath: path.join(root, "downloads"),
+        fetcher,
+        ...(progress === undefined ? {} : { onProgress: progress }),
+        ...(signal === undefined ? {} : { signal })
+      });
     }
   });
   runtimeDataStore = new RuntimeDataTransactionStore({userDataPath, environment: runtimeEnvironment});
@@ -2396,6 +2904,20 @@ async function resolveLaunchRuntime(userDataPath: string, shellVersionCode: numb
   let release: ResolvedElectronRuntime;
   try {
     release = await runtimeManager.prepareForLaunch(state => runtimeProgressRenderer.schedule(state), {manualRetry});
+    if (!release.harnessInstalled) {
+      if (process.env.ARKME_UPRIGHT_SHELL === "0") {
+        release = await runtimeManager.ensureHarnessInstalled(
+          release.releaseId,
+          state => runtimeProgressRenderer.schedule(state)
+        );
+      } else if (!hasStandaloneCoreBundle(release.standalonePluginPath)) {
+        throw new BadRuntimeReleaseBlockedError(
+          release.releaseId,
+          runtimeEnvironment,
+          "当前核心插件缺少独立运行组件（lib/standalone-core.js 或 lib/standalone-shell.js），请点击「重新加载运行环境」修复。"
+        );
+      }
+    }
   } finally {
     await runtimeProgressRenderer.flush();
   }
@@ -2406,9 +2928,11 @@ function launchRuntimeFromRelease(release: ResolvedElectronRuntime): LaunchRunti
   return {
     dshBinPath: release.dshBinPath,
     arkmePluginPath: release.pluginPath,
+    standalonePluginPath: release.standalonePluginPath,
     packageManagerBinPath: release.packageManagerBinPath,
     packageManagerCliPath: release.packageManagerCliPath,
     runtimeManaged: true,
+    harnessInstalled: release.harnessInstalled,
     release
   };
 }
@@ -3362,6 +3886,7 @@ async function renderState(
 ): Promise<void> {
   if (uprightShellMode && !forceShellRender) {
     const quarantined = desktopDshEngineState.quarantinedPackages;
+    const installed = activeLaunchRuntime?.harnessInstalled !== false;
     if (state.kind === "ready") {
       lastHarnessReadyState = state;
       const dshOrigin = new URL(state.url).origin;
@@ -3381,6 +3906,7 @@ async function renderState(
       setDesktopDshEngineState({
         upright: true,
         status: "ready",
+        installed: true,
         lazy: dshLazyMode,
         warmupScheduled: false,
         url: state.url,
@@ -3390,6 +3916,7 @@ async function renderState(
       setDesktopDshEngineState({
         upright: true,
         status: "starting",
+        installed: true,
         lazy: dshLazyMode,
         warmupScheduled: false,
         ...(quarantined === undefined ? {} : { quarantinedPackages: quarantined })
@@ -3401,6 +3928,8 @@ async function renderState(
       setDesktopDshEngineState({
         upright: true,
         status: "failed",
+        installed,
+        failureStage: installed ? "start" : "install",
         lazy: dshLazyMode,
         warmupScheduled: false,
         error: errorText,
@@ -3408,13 +3937,18 @@ async function renderState(
       });
     } else if (state.kind === "stopping") {
       await standaloneCoreSupervisor?.setDshEngineTarget(null);
-      setDesktopDshEngineState({
-        upright: true,
-        status: "idle",
-        lazy: dshLazyMode,
-        warmupScheduled: false,
-        ...(quarantined === undefined ? {} : { quarantinedPackages: quarantined })
-      });
+      if (!installed) {
+        setDesktopDshEngineState(buildNotInstalledDshEngineState(activeLaunchRuntime));
+      } else {
+        setDesktopDshEngineState({
+          upright: true,
+          status: "idle",
+          installed: true,
+          lazy: dshLazyMode,
+          warmupScheduled: false,
+          ...(quarantined === undefined ? {} : { quarantinedPackages: quarantined })
+        });
+      }
     }
     return;
   }
@@ -3562,6 +4096,18 @@ function installApplicationMenu(): void {
           label: "选择项目…",
           accelerator: "CmdOrCtrl+O",
           click: () => enqueueAction(async () => {
+            if (uprightShellMode) {
+              if (controller !== null) {
+                await controller.chooseAndSwitchWorkspace();
+                return;
+              }
+              pendingWorkspaceSelectionAfterDshReady = true;
+              navigateRendererToDshEngine("choose-workspace");
+              if (activeLaunchRuntime?.harnessInstalled === true && desktopDshEngineState.status === "idle") {
+                void ensureBackgroundDshEngineStarted();
+              }
+              return;
+            }
             await controller?.chooseAndSwitchWorkspace();
           })
         },
@@ -3570,6 +4116,10 @@ function installApplicationMenu(): void {
           accelerator: "CmdOrCtrl+Shift+R",
           click: () => enqueueAction(async () => {
             if (uprightShellMode) {
+              if (activeLaunchRuntime?.harnessInstalled === false) {
+                navigateRendererToDshEngine();
+                return;
+              }
               await restartBackgroundDshEngine();
               return;
             }
@@ -3696,14 +4246,26 @@ async function reloadCurrentRuntimeEnvironment(): Promise<void> {
     throw new Error("当前客户端没有可重置的运行环境");
   }
   const userDataPath = app.getPath("userData");
-  await renderState({kind: "runtime-installing", phase: "download", harnessPercent: 0, pluginPercent: 0}, true);
+  const hadProvisionedHarness = activeLaunchRuntime?.harnessInstalled === true
+    || await manager.hasProvisionedHarness().catch(() => false);
+  await renderState({
+    kind: "runtime-installing",
+    phase: "download",
+    harnessPercent: 0,
+    pluginPercent: 0,
+    scope: process.env.ARKME_UPRIGHT_SHELL === "0" || hadProvisionedHarness ? "full" : "plugin-only"
+  }, true);
   try {
     await resetRuntimeAfterFailure({
       stopHarness: async () => {
         runtimeRecoveryRequired = true;
-        const pendingStart = dshEngineStartPromise;
+        pendingWorkspaceSelectionAfterDshReady = false;
         dshEngineGeneration += 1;
         dshWarmupScheduler.cancel();
+        dshHarnessInstallAbort?.abort();
+        dshHarnessInstallAbort = null;
+        const pendingInstall = dshHarnessInstallPromise;
+        const pendingStart = dshEngineStartPromise;
         if (standaloneCoreRecoveryTimer !== null) {
           clearTimeout(standaloneCoreRecoveryTimer);
           standaloneCoreRecoveryTimer = null;
@@ -3718,15 +4280,22 @@ async function reloadCurrentRuntimeEnvironment(): Promise<void> {
         invalidateStandaloneShellReadiness();
         standaloneAuthAbort?.abort();
         standaloneAuthAbort = null;
-        await controller?.stop("failure").catch(() => undefined);
+        if (controller !== null) {
+          await controller.stop("failure").catch(() => undefined);
+        }
+        if (pendingInstall !== null) {
+          await pendingInstall.catch(() => undefined);
+        }
         if (pendingStart !== null) {
           await pendingStart;
         }
-        await controller?.stop("failure");
+        if (controller !== null) {
+          await controller.stop("failure");
+          controller = null;
+        }
         dshBackgroundAuthSession = null;
         dshEngineStartPromise = null;
         await assertPreviousHarnessExited(path.join(userDataPath, "runtime-process.json"));
-        controller = null;
         lastHarnessReadyState = null;
       },
       recoverData: async () => {
@@ -3744,32 +4313,60 @@ async function reloadCurrentRuntimeEnvironment(): Promise<void> {
         }
       },
       resetRuntime: () => manager.resetCurrentEnvironment(state => runtimeProgressRenderer.schedule(state)),
-      launchRuntime: async release => {
+      launchRuntime: async initialRelease => {
+        let release = initialRelease;
+        if (!release.harnessInstalled) {
+          if (process.env.ARKME_UPRIGHT_SHELL === "0") {
+            release = await manager.ensureHarnessInstalled(
+              release.releaseId,
+              state => runtimeProgressRenderer.schedule(state)
+            );
+          } else if (!hasStandaloneCoreBundle(release.standalonePluginPath)) {
+            throw new BadRuntimeReleaseBlockedError(
+              release.releaseId,
+              runtimeEnvironment,
+              "当前核心插件缺少独立运行组件（lib/standalone-core.js 或 lib/standalone-shell.js），请重试重新加载运行环境。"
+            );
+          }
+        }
         await runtimeProgressRenderer.flush();
-        const runtime = launchRuntimeFromRelease(release);
+        let runtime = launchRuntimeFromRelease(release);
         await configureAccountScopeForRuntime(userDataPath, runtime);
         const accountScope = activeAccountScope;
         if (accountScope === null) throw new Error("DSH account scope is unavailable");
         const paths = accountScopeLaunchPaths(userDataPath, accountScope);
         logDiagnostic("runtime-manual-reload", {environment: runtimeEnvironment, releaseId: release.releaseId});
         const canUseUpright = process.env.ARKME_UPRIGHT_SHELL !== "0"
-          && hasStandaloneCoreBundle(runtime.arkmePluginPath);
+          && hasStandaloneCoreBundle(runtime.standalonePluginPath);
         if (canUseUpright) {
           uprightShellMode = true;
           activeLaunchRuntime = runtime;
           runtimeRecoveryRequired = false;
-          setDesktopDshEngineState({
-            upright: true,
-            status: "idle",
-            lazy: dshLazyMode,
-            warmupScheduled: !dshLazyMode
-          });
-          await startUprightStandaloneCore(runtime, paths);
-          scheduleDeferredDshWarmup();
-          return;
+          if (!runtime.harnessInstalled) {
+            setDesktopDshEngineState(buildNotInstalledDshEngineState(runtime));
+            runtime = await launchUprightPluginOnlyRuntime(runtime, paths, true);
+            activeLaunchRuntime = runtime;
+            if (!runtime.harnessInstalled) {
+              return;
+            }
+          }
+          if (hasStandaloneCoreBundle(runtime.standalonePluginPath)) {
+            setDesktopDshEngineState({
+              upright: true,
+              status: "idle",
+              installed: true,
+              lazy: dshLazyMode,
+              warmupScheduled: !dshLazyMode
+            });
+            runtime = await launchUprightStandaloneCoreWithLazyProbation(runtime, paths, true);
+            activeLaunchRuntime = runtime;
+            scheduleDeferredDshWarmup();
+            return;
+          }
         }
         uprightShellMode = false;
         await ensureDshProfileRecoveredForScope(paths.dshHome);
+        setDesktopDshEngineState({ upright: false, status: "ready", installed: true, lazy: false, warmupScheduled: false });
         activeLaunchRuntime = await launchHarnessRuntime(runtime, paths, true);
       }
     });

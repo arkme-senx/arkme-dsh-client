@@ -110,6 +110,7 @@ interface RuntimeInstallProgress {
   phase: "download" | "verify" | "install";
   harnessPercent: number;
   pluginPercent: number;
+  scope?: "full" | "plugin-only" | "harness-only";
 }
 
 interface RuntimeUpdateNoticeRendererBridge {
@@ -1099,7 +1100,14 @@ if (window.top === window) {
       ipcRenderer.on(enginePrefix + "state", handler);
       return () => { ipcRenderer.removeListener(enginePrefix + "state", handler); };
     },
+    onNavigate: (listener: (intent: unknown) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, intent: unknown) => listener(intent);
+      ipcRenderer.on(enginePrefix + "navigate", handler);
+      return () => { ipcRenderer.removeListener(enginePrefix + "navigate", handler); };
+    },
     start: () => ipcRenderer.invoke(enginePrefix + "start"),
+    installAndStart: () => ipcRenderer.invoke(enginePrefix + "install-and-start"),
+    cancelInstall: () => ipcRenderer.invoke(enginePrefix + "cancel-install"),
     restart: () => ipcRenderer.invoke(enginePrefix + "restart"),
     repairSafeMode: () => ipcRenderer.invoke(enginePrefix + "repair-safe-mode"),
     setLazy: (lazy: boolean) => ipcRenderer.invoke(enginePrefix + "set-lazy", lazy === true)
