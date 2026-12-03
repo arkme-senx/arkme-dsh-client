@@ -1,3 +1,4 @@
+import { DesktopPreferenceStore, registerPresentationPreferencesIpc } from './desktop-presentation-preferences.js';
 // PARITY_SPEC: docs/feature-parity/on-demand-harness-install.md
 import { installGameWindowNative } from './game-window-native.js';
 import { createElectronDesktopImageProcessor } from './desktop-image-processor.js';
@@ -202,13 +203,11 @@ import {
 } from "./runtime-path.js";
 import {
   ensureDefaultWorkspace,
-  loadDesktopPreferences,
   loadLastWorkspace,
   resolveArkmeAppDataPath,
   resolveAppUpdateInstallReceiptPath,
   resolveDesktopPreferencesPath,
   resolveUserDataPath,
-  saveDesktopPreferences,
   saveLastWorkspace
 } from "./settings.js";
 import { createStatusPageUrl } from "./status-url.js";
@@ -392,7 +391,7 @@ let dshHarnessInstallPromise: Promise<void> | null = null;
 let dshHarnessInstallAbort: AbortController | null = null;
 let dshEngineGeneration = 0;
 let pendingWorkspaceSelectionAfterDshReady = false;
-let desktopPreferencesWriteTail: Promise<void> = Promise.resolve();
+const desktopPreferencesStore = new DesktopPreferenceStore(() => resolveDesktopPreferencesPath(app.getPath("userData")));
 let desktopDshEngineState: DesktopDshEngineState = Object.freeze({
   upright: false,
   status: "ready",
@@ -471,6 +470,7 @@ ipcMain.handle("arkme-desktop-engine:repair-safe-mode", async event => {
 ipcMain.handle("arkme-desktop-engine:set-lazy", async (event, value: unknown) => {
   if (!isCurrentAppUpdateSender(event)) return desktopDshEngineState;
   const nextLazy = value === true;
+  desktopPreferencesStore.update({ dshLazyStartup: nextLazy });
   dshLazyMode = nextLazy;
   const harnessInstalled = activeLaunchRuntime?.harnessInstalled === true;
   if (dshLazyMode) {
@@ -481,14 +481,6 @@ ipcMain.handle("arkme-desktop-engine:set-lazy", async (event, value: unknown) =>
     lazy: dshLazyMode,
     warmupScheduled: harnessInstalled && dshWarmupScheduler.isScheduled()
   });
-  const prefsPath = resolveDesktopPreferencesPath(app.getPath("userData"));
-  const write = desktopPreferencesWriteTail.then(async () => {
-    await saveDesktopPreferences(prefsPath, { dshLazyStartup: dshLazyMode });
-  });
-  desktopPreferencesWriteTail = write.catch(error => {
-    logDiagnostic("desktop-preferences-save-failed", error);
-  });
-  await desktopPreferencesWriteTail;
   if (uprightShellMode && harnessInstalled && !dshLazyMode && desktopDshEngineState.status === "idle") {
     void ensureBackgroundDshEngineStarted();
   }
@@ -1318,7 +1310,7 @@ async function bootstrap(manualRetry = false): Promise<void> {
   const userDataPath = app.getPath("userData");
   const [currentVersionCode, desktopPreferences] = await Promise.all([
     readAppVersionCode(path.join(app.getAppPath(), "package.json")),
-    loadDesktopPreferences(resolveDesktopPreferencesPath(userDataPath)),
+    Promise.resolve(desktopPreferencesStore.read()),
     desktopCapabilityBridge === null
       ? startDesktopCapabilityBridge({
         notifications: desktopNotifications,
@@ -3395,6 +3387,15 @@ registerDesktopBrandingIpc<Electron.IpcMainInvokeEvent | Electron.IpcMainEvent>(
   return isCurrentHarnessSender(sender.webContentsId, sender.url) || (!write && sender.url.split("?")[0] === statusPageUrl);
 }, error => { logDiagnostic("desktop-branding-failed", error); });
 
+registerPresentationPreferencesIpc<Electron.IpcMainEvent>(ipcMain, desktopPreferencesStore, (event, write) => {
+  if (event.senderFrame === null || event.senderFrame !== event.sender.mainFrame || activeHarnessOrigin === null) return false;
+  try {
+    if (new URL(event.senderFrame.url).origin !== activeHarnessOrigin) return false;
+    return write ? isCurrentHarnessSender(event.sender.id, event.senderFrame.url)
+      : BrowserWindow.getAllWindows().some(window => !window.isDestroyed() && window.webContents.id === event.sender.id);
+  } catch { return false; }
+});
+
 const callWindow = installCallWindow({
   main: () => mainWindow,
   origin: () => activeHarnessOrigin,
@@ -3432,7 +3433,8 @@ ipcMain.handle("arkme-session-selection:save", (event, value: unknown) => {
 
 const readDesktopDevice = createDesktopDeviceReader();
 const recordingFiles = new DesktopRecordingFiles(bookmark => { const stop = app.startAccessingSecurityScopedResource(bookmark); return () => { stop(); }; });
-const recordingPicker = new NativeRecordingPicker(owner => dialog.showOpenDialog(owner, {
+const recordingPicker = new NativeRecordingPicker((owner, defaultPath) => dialog.showOpenDialog(owner, {
+  ...(defaultPath ? { defaultPath } : {}),
   properties: ['openFile', 'multiSelections'],
   filters: [{ name: '录音', extensions: ['wav', 'mp3', 'm4a'] }],
   securityScopedBookmarks: process.mas === true,
@@ -3458,7 +3460,7 @@ ipcMain.handle('arkme-recording-import:pick', async event => {
   const context = recordingFilesContext(event);
   const owner = mainWindow;
   if (!owner) throw new Error('录音导入窗口已关闭');
-  const selected = await recordingPicker.pick(owner, context.valid);
+  const selected = await recordingPicker.pick(owner, context.valid, context.directory);
   if (selected.canceled) return [];
   return await recordingFiles.capture(context, selected.filePaths, selected.bookmarks);
 });

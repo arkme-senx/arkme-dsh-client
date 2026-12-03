@@ -1,3 +1,5 @@
+// PARITY_SPEC: docs/feature-parity/desktop-preferences-and-upload-directory.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+import { readRecordingPickerDirectory, rememberRecordingPickerDirectory } from './recording-picker-location.js';
 import { randomUUID } from 'node:crypto';
 import type { EventEmitter } from 'node:events';
 import type { BrowserWindow, OpenDialogReturnValue } from 'electron';
@@ -9,11 +11,11 @@ type Diagnostic = (details: Record<string, unknown>) => void;
 export class NativeRecordingPicker {
   private readonly active = new Set<number>();
   constructor(
-    private readonly show: (owner: Owner) => Promise<OpenDialogReturnValue>,
+    private readonly show: (owner: Owner, defaultPath?: string) => Promise<OpenDialogReturnValue>,
     private readonly diagnostic: Diagnostic,
   ) {}
 
-  async pick(owner: Owner, valid: () => boolean): Promise<OpenDialogReturnValue> {
+  async pick(owner: Owner, valid: () => boolean, directory?: string): Promise<OpenDialogReturnValue> {
     if (owner.isDestroyed() || !valid()) throw new Error('录音导入窗口已关闭或账号已切换');
     if (this.active.has(owner.id)) throw new Error('文件选择窗口已打开，请先完成选择或取消');
     this.active.add(owner.id);
@@ -39,8 +41,15 @@ export class NativeRecordingPicker {
     listeners.push(() => { owner.webContents.removeListener('render-process-gone', gone); });
     report('requested');
     try {
-      const selected = await this.show(owner);
+      const defaultPath = directory ? await readRecordingPickerDirectory(directory) : undefined;
       if (owner.isDestroyed() || !valid()) throw new Error('录音导入窗口已关闭或账号已切换');
+      const selected = directory ? await this.show(owner, defaultPath) : await this.show(owner);
+      if (owner.isDestroyed() || !valid()) throw new Error('录音导入窗口已关闭或账号已切换');
+      if (directory && !selected.canceled && selected.filePaths[0]) {
+        try { await rememberRecordingPickerDirectory(directory, selected.filePaths[0]); }
+        catch { throw new Error('上次上传目录保存失败，请重试'); }
+        if (owner.isDestroyed() || !valid()) throw new Error('录音导入窗口已关闭或账号已切换');
+      }
       // A native canceled result is recorded without claiming who initiated it.
       report('resolved', { canceled: selected.canceled, count: selected.canceled ? 0 : selected.filePaths.length });
       return selected;
