@@ -24,6 +24,9 @@ $RetiredSuffix = '.jiwo-v3-retired'
 $script:ProtectedJournalDirectory=''
 $script:PreservedLegacy=$null
 $script:DetachedLegacy=$null
+$script:MigrationExitContext=$null
+$script:MigrationProcessFailureDiagnostic=''
+$script:MigrationExitFailureDiagnostic=''
 
 function Assert-WindowsCompatibility([version]$Version,[int]$Architecture) {
   if ($Version.Major -lt 10 -or $Architecture -ne 9) { throw 'This production release requires Windows 10/11 on native x64 hardware.' }
@@ -420,15 +423,44 @@ public static class JiwoMigrationExit {
 }
 '@
 }
+function Write-MigrationExitDiagnostic([string]$Outcome) {
+  # Never let diagnostic output replace a cancellation or process verification error.
+  try {
+    $c=$script:MigrationExitContext
+    if(!$c){return}
+    $detail=[ordered]@{outcome=$Outcome;phase=$c.phase;elapsedMs=$c.timer.ElapsedMilliseconds;scanCount=$c.scans;requestRound=$c.round;requestedCount=$c.requestedPids.Count}
+    if($c.waitTimer){$detail.waitElapsedMs=$c.waitTimer.ElapsedMilliseconds}
+    $line='[installer-exit] '+($detail | ConvertTo-Json -Compress)
+    if($Outcome -eq 'failed'){$script:MigrationExitFailureDiagnostic=$line}
+    Write-Host $line
+  } catch {}
+}
 function Invoke-MigrationExit([scriptblock]$GetProcesses,[scriptblock]$Confirm,[scriptblock]$Request,[scriptblock]$Wait) {
-  $remaining=@(& $GetProcesses);$retry=$false
-  while($remaining.Count) {
-    if(!(& $Confirm $remaining $retry)) { throw [OperationCanceledException]::new('Installation cancelled before application exit completed.') }
-    & $Request $remaining | Out-Null
-    $remaining=@(& $Wait $GetProcesses)
-    if(!$remaining.Count) { $remaining=@(& $GetProcesses) }
-    $retry=$true
-  }
+  $previous=$script:MigrationExitContext
+  $script:MigrationProcessFailureDiagnostic='';$script:MigrationExitFailureDiagnostic=''
+  $script:MigrationExitContext=@{phase='initial-scan';timer=[Diagnostics.Stopwatch]::StartNew();waitTimer=$null;scans=0;round=0;requestedPids=@()}
+  try {
+    $remaining=@(& $GetProcesses);$retry=$false
+    while($remaining.Count) {
+      $script:MigrationExitContext.phase='confirm'
+      if(!(& $Confirm $remaining $retry)) { throw [OperationCanceledException]::new('Installation cancelled before application exit completed.') }
+      $script:MigrationExitContext.phase='request'
+      $script:MigrationExitContext.round++
+      $script:MigrationExitContext.requestedPids=@($remaining | ForEach-Object {if($_.PSObject.Properties['ProcessId']){[int]$_.ProcessId}})
+      & $Request $remaining | Out-Null
+      $script:MigrationExitContext.phase='wait'
+      $script:MigrationExitContext.waitTimer=[Diagnostics.Stopwatch]::StartNew()
+      $remaining=@(& $Wait $GetProcesses)
+      $script:MigrationExitContext.waitTimer.Stop()
+      if(!$remaining.Count) { $script:MigrationExitContext.phase='final-scan';$remaining=@(& $GetProcesses) }
+      $retry=$true
+    }
+    Write-MigrationExitDiagnostic 'completed'
+  } catch {
+    $outcome=if($_.Exception.GetBaseException() -is [OperationCanceledException]){'cancelled'}else{'failed'}
+    Write-MigrationExitDiagnostic $outcome
+    throw
+  } finally { $script:MigrationExitContext=$previous }
 }
 function Initialize-MigrationProcessNative {
   if ('JiwoMigrationProcess' -as [type]) { return }
@@ -467,9 +499,11 @@ public sealed class JiwoMigrationProcess : IDisposable {
       if(!QueryFullProcessImageName(h,0,path,ref size))throw NativeFailure("QueryFullProcessImageName",Marshal.GetLastWin32Error());
       result.Path=path.ToString();return result;
     } catch (Exception original) {
+      original.Data["JiwoCreationTicks"]=result.CreationTicks;
       bool exited=false;
       try {exited=result.HasExited;}
       catch (Exception verification) {
+        verification.Data["JiwoCreationTicks"]=result.CreationTicks;
         verification.Data["JiwoOriginalNativeApi"]=original.Data["JiwoNativeApi"];
         var native=original as Win32Exception;
         if(native!=null)verification.Data["JiwoOriginalNativeCode"]=native.NativeErrorCode;
@@ -495,7 +529,7 @@ public sealed class JiwoMigrationProcess : IDisposable {
 }
 '@
 }
-function Write-MigrationProcessDiagnostic($Failure, [int]$ProcessId, [long]$ElapsedMs, [string]$CandidateName = 'unknown', [bool]$CimPathPresent = $false) {
+function Write-MigrationProcessDiagnostic($Failure, [int]$ProcessId, [long]$ElapsedMs, [string]$CandidateName = 'unknown', [bool]$CimPathPresent = $false, $Candidate = $null, [string[]]$Roots = @()) {
   # Fixed keys and enum values only: no paths, command lines, SID or exception text.
   $base=$Failure.Exception.GetBaseException()
   $detail=[ordered]@{operation='process-open';pid=$ProcessId;elapsedMs=$ElapsedMs;hresult=$base.HResult}
@@ -508,9 +542,42 @@ function Write-MigrationProcessDiagnostic($Failure, [int]$ProcessId, [long]$Elap
   if($base.Data['JiwoNativeApi'] -in $allowed){$detail.nativeApi=$base.Data['JiwoNativeApi']}
   if($base.Data['JiwoOriginalNativeApi'] -in $allowed){$detail.originalNativeApi=$base.Data['JiwoOriginalNativeApi']}
   if($base.Data['JiwoOriginalNativeCode'] -is [int]){$detail.originalNativeErrorCode=$base.Data['JiwoOriginalNativeCode']}
-  Write-Host ('[installer-process] '+($detail | ConvertTo-Json -Compress))
+  if($base.Data['JiwoCreationTicks'] -is [long] -and $base.Data['JiwoCreationTicks'] -gt 0){
+    $detail.initialExitVerified=$true;$detail.initialExited=$false
+  }
+  $c=$script:MigrationExitContext
+  if($c){
+    $detail.exitPhase=$c.phase;$detail.exitElapsedMs=$c.timer.ElapsedMilliseconds
+    $detail.scanCount=$c.scans;$detail.requestRound=$c.round;$detail.requestedCount=$c.requestedPids.Count
+    $detail.wasRequestedPid=$ProcessId -in $c.requestedPids
+    if($c.waitTimer){$detail.waitElapsedMs=$c.waitTimer.ElapsedMilliseconds}
+  }
+  if($Candidate){
+    if($Candidate.PSObject.Properties['ParentProcessId']){
+      $detail.parentPid=[int]$Candidate.ParentProcessId
+      if($c){$detail.parentWasRequestedPid=$detail.parentPid -in $c.requestedPids}
+    }
+    if($Candidate.PSObject.Properties['ExecutablePath']){
+      $detail.cimPathWithinRoots=$false
+      foreach($root in $Roots){
+        if($root -and ([string]$Candidate.ExecutablePath).StartsWith($root.TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase)){$detail.cimPathWithinRoots=$true}
+      }
+    }
+    if($Candidate.PSObject.Properties['CreationDate'] -and $Candidate.CreationDate){
+      $created=$Candidate.CreationDate.ToUniversalTime()
+      $detail.cimAgeMs=[long]([DateTime]::UtcNow-$created).TotalMilliseconds
+      if($base.Data['JiwoCreationTicks'] -is [long] -and $base.Data['JiwoCreationTicks'] -gt 0){
+        $detail.creationMatches=[Math]::Abs($base.Data['JiwoCreationTicks']-$created.Ticks) -lt 10
+      }
+    }
+  }
+  # PID relations and CIM path membership are diagnostic hints, never admission evidence.
+  # Retain a bounded, path-free summary before transcript truncation/redaction.
+  $script:MigrationProcessFailureDiagnostic='[installer-process] '+($detail | ConvertTo-Json -Compress)
+  Write-Host $script:MigrationProcessFailureDiagnostic
 }
 function Get-MigrationProcesses([string[]]$Roots) {
+  if($script:MigrationExitContext){$script:MigrationExitContext.scans++}
   Initialize-MigrationProcessNative
   $currentSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
   foreach($item in @(Get-CimInstance Win32_Process -Filter "Name = 'jotmo.exe' OR Name = 'Jotmo-Kernel.exe' OR Name = 'arkme.exe' OR Name = 'node.exe'")) {
@@ -521,7 +588,7 @@ function Get-MigrationProcesses([string[]]$Roots) {
     try { $process=[JiwoMigrationProcess]::Open([int]$item.ProcessId) }
     catch {
       # Diagnostic failure must not replace the original process verification error.
-      try { Write-MigrationProcessDiagnostic $_ ([int]$item.ProcessId) $openTimer.ElapsedMilliseconds $item.Name (![string]::IsNullOrWhiteSpace($item.ExecutablePath)) } catch {}
+      try { Write-MigrationProcessDiagnostic $_ ([int]$item.ProcessId) $openTimer.ElapsedMilliseconds $item.Name (![string]::IsNullOrWhiteSpace($item.ExecutablePath)) $item $Roots } catch {}
       throw
     }
     if(!$process){continue}
@@ -1686,6 +1753,9 @@ function Complete-InstallerDiagnostic([string]$Result,[string]$Recovery,[string]
         $buffer=New-Object byte[] 16000; $read=$inputFile.Read($buffer,0,$buffer.Length)
         $diagnosticLog=[Text.Encoding]::UTF8.GetString($buffer,0,$read)
       } finally {$inputFile.Dispose()}
+    }
+    if($Result -eq 'failure'){
+      $diagnosticLog=(@($script:MigrationProcessFailureDiagnostic,$script:MigrationExitFailureDiagnostic,$diagnosticLog) | Where-Object {$_}) -join "`n"
     }
     $report=[ordered]@{schema=1;event_id=[guid]::NewGuid().ToString('N');platform='windows';os_version=[Environment]::OSVersion.Version.ToString();architecture='x64';version=[string]$meta.version;build=[long]$meta.versionCode;stage=$Action;result=$Result;error_code=$code;recovery=$Recovery;scope=$Scope;elapsed_ms=$Elapsed;details=$Details;log=$diagnosticLog}
     $directory=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Jiwo Installer Reports'
