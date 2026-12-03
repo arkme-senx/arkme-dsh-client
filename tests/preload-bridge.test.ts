@@ -68,6 +68,7 @@ async function executePreload(
   options: {
     snapshot?: unknown | Promise<unknown>;
     sessionSelection?: unknown;
+    presentation?: unknown;
     selectionSave?: (value: unknown) => Promise<boolean>;
     storage?: Pick<Storage, "getItem" | "setItem" | "removeItem">;
     appSnapshot?: unknown | Promise<unknown>;
@@ -147,6 +148,7 @@ async function executePreload(
           }
           return true;
         }
+        if (channel === "arkme-desktop:presentation-preferences") return options.presentation ?? { ok: true, value: {} };
         if (channel === "arkme-session-selection:bootstrap") return options.sessionSelection ?? null;
         if (channel === "arkme-device-lock:available") return options.deviceLockAvailable ?? false;
         if (channel === "arkme-runtime:page-ready-nonce") return options.harnessReadyNonce ?? null;
@@ -253,6 +255,7 @@ describe("desktop notification preload", () => {
       "arkme:desktop-notification:permission-state",
       "arkme-desktop:attention-capabilities",
       "arkme-runtime:page-ready-nonce",
+      "arkme-desktop:presentation-preferences",
       "arkme-desktop:branding-snapshot",
       "arkme-device-lock:available",
       "arkme-app-update:app-version",
@@ -922,4 +925,14 @@ describe('runtime update sidebar bridge', () => {
     emit('arkme:runtime-update-notice:changed', { ...state, visible: true });
     expect(listener).toHaveBeenCalledTimes(1);
   });
+});
+
+it('seeds durable language and time zone before renderer code and exposes the save acknowledgement', async () => {
+  const values = new Map<string, string>();
+  const reply = { ok: true, value: { locale: 'en', displayTimeZone: 'Asia/Shanghai' } };
+  const result = await executePreload('0.1.0', { presentation: reply, storage: { getItem: key => values.get(key) ?? null, setItem: (key, value) => { values.set(key, value); }, removeItem: key => { values.delete(key); } } });
+  expect(values.get('dsh:locale')).toBe('en'); expect(values.get('arkme.display-time-zone.v1')).toBe('Asia/Shanghai');
+  const bridge = (result.exposed.arkmeDesktop as { presentationPreferences: { set(patch: unknown): unknown } }).presentationPreferences;
+  expect(bridge.set({ locale: 'zh-CN' })).toEqual(reply);
+  expect(result.syncCalls.at(-1)).toEqual({ channel: 'arkme-desktop:presentation-preferences', args: [{ locale: 'zh-CN' }] });
 });
