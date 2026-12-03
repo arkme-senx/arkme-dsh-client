@@ -253,3 +253,9 @@ test('Androws updates select the transaction before invoking an older uninstalle
  const shell=path.join(process.env.SystemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe');
  expect(execFileSync(shell,['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',path.resolve('tests/windows-migration/legacy-layout.ps1')],{encoding:'utf8'})).toContain('Windows legacy layout fixtures passed');
  });
+
+test.skipIf(process.platform !== 'win32')('exit diagnostics preserve process identity context and survive report truncation', () => {
+ const shell=path.join(process.env.SystemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe');
+ const output=execFileSync(shell,['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',path.resolve('tests/windows-migration/exit-diagnostics.ps1')],{encoding:'utf8'});
+ expect(output).toContain('Exit diagnostic fixtures passed.');
+}, 60_000);

@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/desktop-preferences-and-upload-directory.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import { contextBridge, ipcRenderer, webUtils } from "electron";
 
 // This runs before either the root Harness runtime or its same-origin iframe.
@@ -534,9 +535,23 @@ contextBridge.exposeInMainWorld("arkmeExternalAi", Object.freeze({
   focusApp: () => ipcRenderer.invoke("arkme-external-ai:focus-app") as Promise<boolean>
 }));
 
+const presentationReply = ipcRenderer.sendSync('arkme-desktop:presentation-preferences') as { ok?: boolean; value?: { locale?: string; displayTimeZone?: string } } | undefined;
+const presentationBootstrap = presentationReply?.ok ? presentationReply.value ?? {} : {};
+// Seed the renderer's existing owners before module evaluation; the application file is authoritative.
+try {
+  if (presentationBootstrap.locale) localStorage.setItem('dsh:locale', presentationBootstrap.locale);
+  if (presentationBootstrap.displayTimeZone) localStorage.setItem('arkme.display-time-zone.v1', presentationBootstrap.displayTimeZone);
+} catch { /* The bridge remains usable if browser storage is unavailable. */ }
+
 contextBridge.exposeInMainWorld(
   "arkmeDesktop",
   Object.freeze({
+    presentationPreferences: Object.freeze({
+      version: 1,
+      current: Object.freeze({ ...presentationBootstrap }),
+      read: () => ipcRenderer.sendSync('arkme-desktop:presentation-preferences') as unknown,
+      set: (patch: unknown) => ipcRenderer.sendSync('arkme-desktop:presentation-preferences', patch) as unknown,
+    }),
     localChatRead: (accountKey: string, input: unknown) => ipcRenderer.invoke('arkme-chat:read-local', accountKey, input),
     videoClipboard: Object.freeze({
       version: 1,
