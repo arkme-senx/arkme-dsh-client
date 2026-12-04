@@ -282,4 +282,13 @@ describe('runtime data transactions', () => {
       expect((await stat(transaction!.record.journalPath)).mode & 0o777).toBe(0o600)
     }
   })
+
+  it('reports whether any Harness container has ever committed in this environment', async () => {
+    const { dshHome, store } = await fixture()
+    expect(await store.hasCommittedContainers()).toBe(false)
+    const transaction = await store.begin({ dshHome, releaseId: 'r-hist', harnessIdentity: 'h-hist' })
+    await transaction!.markCommitDecided()
+    await transaction!.complete()
+    expect(await store.hasCommittedContainers()).toBe(true)
+  })
 })

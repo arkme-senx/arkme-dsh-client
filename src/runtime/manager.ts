@@ -92,7 +92,8 @@ interface RuntimeManagerDependencies {
   installRelease: (
     manifest: ElectronRuntimeManifest,
     stagingPath: string,
-    progress?: (state: RuntimeInstallProgress) => void
+    progress?: (state: RuntimeInstallProgress) => void,
+    options?: { reuseHarnessFromReleasePath?: string }
   ) => Promise<void>;
   installPluginOnly?: (
     manifest: ElectronRuntimeManifest,
@@ -120,6 +121,13 @@ interface RuntimeManagerOptions extends RuntimeManagerDependencies {
   initialBaseline?: ElectronRuntimeManifest;
   readInitialBaseline?: () => Promise<ElectronRuntimeManifest | undefined>;
   profileRecoveryKey?: () => Promise<string>;
+  /**
+   * Returns true if this userData profile has previously committed a Harness
+   * runtime data container (e.g. `committed-containers.json`), allowing
+   * auto-recovery for existing Harness users whose `state.json` lost
+   * `harnessProvisioned` after clicking "重置环境" in v3.0.42.
+   */
+  hasHistoricalHarnessCommitment?: () => Promise<boolean>;
 }
 
 const RELEASE_ENVIRONMENT_RECEIPT = "runtime-environment.json";
@@ -408,7 +416,17 @@ export class ElectronRuntimeManager {
       return "staged";
     }
     const installMode = this.shouldInstallPluginOnly(freshBeforeInstall, baseline) ? "plugin-only" : "full";
-    await this.install(candidate, progress, installMode);
+    const reuseHarnessFromReleasePath = installMode === "full"
+      && baseline.harnessInstalled
+      && baseline.manifest.artifacts.harness.sha256 === candidate.artifacts.harness.sha256
+      ? baseline.releasePath
+      : undefined;
+    await this.install(
+      candidate,
+      progress,
+      installMode,
+      reuseHarnessFromReleasePath === undefined ? undefined : { reuseHarnessFromReleasePath }
+    );
     return await this.runStateCommit(async () => {
       const latestState = await this.readState();
       if (latestState.activeReleaseId !== state.activeReleaseId || latestState.candidateReleaseId !== undefined) {
@@ -704,6 +722,15 @@ export class ElectronRuntimeManager {
         }
       }
     }
+    if (
+      !wasHarnessProvisioned
+      && options.clearHarnessProvisioned !== true
+      && previous.harnessProvisioned !== false
+      && this.options.hasHistoricalHarnessCommitment !== undefined
+      && await this.options.hasHistoricalHarnessCommitment().catch(() => false)
+    ) {
+      wasHarnessProvisioned = true;
+    }
     let baseline = await this.readAcquisition();
     const releaseId = previous.candidateReleaseId ?? previous.activeReleaseId;
     if (releaseId !== undefined) {
@@ -724,6 +751,8 @@ export class ElectronRuntimeManager {
     const state = createEmptyRuntimeState(this.options.environment);
     if (wasHarnessProvisioned) {
       state.harnessProvisioned = true;
+    } else if (options.clearHarnessProvisioned === true) {
+      state.harnessProvisioned = false;
     }
     // Keep the selected compatible baseline durable across interruption of cleanup.
     await this.writeAcquisition(manifest);
@@ -802,7 +831,8 @@ export class ElectronRuntimeManager {
   private async install(
     manifest: ElectronRuntimeManifest,
     progress?: (state: RuntimeInstallProgress) => void,
-    mode: "full" | "plugin-only" = "full"
+    mode: "full" | "plugin-only" = "full",
+    options?: { reuseHarnessFromReleasePath?: string }
   ): Promise<void> {
     // Persist the selected pair before downloading either archive. A retry may
     // finish entirely from local verified archives without reaching the feed.
@@ -825,7 +855,7 @@ export class ElectronRuntimeManager {
       if (mode === "plugin-only" && this.options.installPluginOnly !== undefined) {
         await this.options.installPluginOnly(manifest, stagingPath, progress);
       } else {
-        await this.options.installRelease(manifest, stagingPath, progress);
+        await this.options.installRelease(manifest, stagingPath, progress, options);
       }
       await writeFile(
         path.join(stagingPath, RELEASE_ENVIRONMENT_RECEIPT),
@@ -1187,6 +1217,15 @@ export class ElectronRuntimeManager {
       try {
         const parsed = parseRuntimeInstallState(document, this.options.environment);
         if (healLegacyReceiptFalseQuarantines(parsed)) {
+          this.stateNeedsPersistence = true;
+        }
+        if (
+          parsed.harnessProvisioned === undefined
+          && (parsed.activeReleaseId !== undefined || parsed.candidateReleaseId !== undefined)
+          && this.options.hasHistoricalHarnessCommitment !== undefined
+          && await this.options.hasHistoricalHarnessCommitment().catch(() => false)
+        ) {
+          parsed.harnessProvisioned = true;
           this.stateNeedsPersistence = true;
         }
         return parsed;

@@ -436,4 +436,134 @@ describe("Two-stage plugin-only + on-demand Harness installation", () => {
       code: "INTEGRITY_MISMATCH"
     });
   });
+
+  test("ignores OS metadata noise in standalone-chunks and reuses verified local Harness when downloads cache is missing", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "runtime-installer-reuse-"));
+    temporaryDirectories.push(root);
+    const metadata = JSON.stringify({
+      schemaVersion: 1,
+      component: "electron-harness",
+      version: "0.2.1-rc.2",
+      buildId: "electron-build-reuse",
+      target: { os: "darwin", arch: "arm64" },
+      runtime: { kind: "electron", electronVersion: "43.2.0", electronMajor: 43, modulesAbi: 148 },
+      pnpmVersion: "11.19.0"
+    });
+    const harness = await archive([
+      { name: "harness/runtime-metadata.json", body: metadata },
+      { name: "harness/node_modules/@deepseek-ai/dsh/package.json", body: JSON.stringify({ name: "@deepseek-ai/dsh", version: "0.2.1-rc.2" }) },
+      { name: "harness/node_modules/@deepseek-ai/dsh/lib/bin.js", body: "dsh-v1" },
+      { name: "harness/node_modules/pnpm/package.json", body: JSON.stringify({ name: "pnpm", version: "11.19.0" }) },
+      { name: "harness/node_modules/pnpm/bin/pnpm.cjs", body: "pnpm" },
+      { name: "harness/node_modules/.bin/pnpm", body: "pnpm" },
+      { name: "harness/node_modules/.bin/node", body: "node" }
+    ]);
+    const pluginV1 = await archive([
+      { name: "package.json", body: JSON.stringify({ name: "@senguoyun/dsh-arkme", version: "3.0.99" }) },
+      { name: "cordis.patch.yml", body: "[]" },
+      { name: "lib/index.js", body: "plugin-v1" },
+      { name: "lib/client.js", body: "client-v1" },
+      { name: "lib/standalone-core.js", body: "core-v1" },
+      { name: "lib/standalone-shell.js", body: "shell-v1" },
+      { name: "lib/standalone-chunks/app-v1.js", body: "chunk-v1" }
+    ]);
+    const pluginV2 = await archive([
+      { name: "package.json", body: JSON.stringify({ name: "@senguoyun/dsh-arkme", version: "3.0.101" }) },
+      { name: "cordis.patch.yml", body: "[]" },
+      { name: "lib/index.js", body: "plugin-v2" },
+      { name: "lib/client.js", body: "client-v2" },
+      { name: "lib/standalone-core.js", body: "core-v2" },
+      { name: "lib/standalone-shell.js", body: "shell-v2" },
+      { name: "lib/standalone-chunks/app-v2.js", body: "chunk-v2" }
+    ]);
+    const harnessArt = artifact(harness, "https://d.jiwo.cc/harness.tar.zst");
+    const makeManifest = (releaseId: string, pluginBytes: Buffer, pluginVersion: string, pluginCode: number): ElectronRuntimeManifest => ({
+      schemaVersion: 1,
+      releaseId,
+      channel: "stable",
+      publishedAt: "2026-12-04T00:00:00Z",
+      target: { os: "darwin", arch: "arm64" },
+      minShellVersion: "0.2.0",
+      runtimeApiVersion: 1,
+      dataSchemaVersion: 1,
+      electron: { major: 43, modulesAbi: 148 },
+      pnpmVersion: "11.19.0",
+      artifacts: {
+        harness: {
+          version: "0.2.1-rc.2",
+          versionCode: 4,
+          modulesAbi: 148,
+          ...harnessArt,
+          entry: "harness/node_modules/@deepseek-ai/dsh/lib/bin.js",
+          metadata: "harness/runtime-metadata.json"
+        },
+        requiredPlugin: {
+          version: pluginVersion,
+          versionCode: pluginCode,
+          ...artifact(pluginBytes, `https://d.jiwo.cc/plugin-${pluginVersion}.tar.zst`),
+          name: "@senguoyun/dsh-arkme",
+          target: "harness/node_modules/@senguoyun/dsh-arkme"
+        }
+      }
+    });
+
+    const m1 = makeManifest("electron-runtime-v1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", pluginV1, "3.0.99", 163);
+    const m2 = makeManifest("electron-runtime-v1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", pluginV2, "3.0.101", 165);
+    const downloadsPath = path.join(root, "downloads");
+    const releaseV1 = path.join(root, "release-v1");
+    await installElectronRuntimeRelease(m1, releaseV1, {
+      downloadsPath,
+      fetcher: async input => {
+        const url = String(input);
+        return new Response(new Uint8Array(url.includes("harness") ? harness : pluginV1));
+      }
+    });
+    await writeFile(path.join(releaseV1, "release.json"), `${JSON.stringify(m1, null, 2)}\n`);
+
+    // 1. OS metadata files inside standalone-chunks must not trigger false INTEGRITY_RECEIPT_INVALID.
+    const chunksDir = path.join(releaseV1, "harness", "node_modules", "@senguoyun", "dsh-arkme", "lib", "standalone-chunks");
+    await writeFile(path.join(chunksDir, ".DS_Store"), "finder-meta");
+    await writeFile(path.join(chunksDir, "._app-v1.js"), "apple-double");
+    await writeFile(path.join(chunksDir, "Thumbs.db"), "win-thumbs");
+    await writeFile(path.join(chunksDir, "desktop.ini"), "win-desktop");
+    await validateInstalledElectronRuntime(m1, releaseV1);
+
+    // 2. Delete harness archive from downloads/ (simulating disk cleaner) and install plugin v2 reusing local Harness.
+    await rm(path.join(downloadsPath, `${harnessArt.sha256}.tar.zst`));
+    const fetchedUrls: string[] = [];
+    const progressEvents: Array<{ phase: string; harnessPercent: number; pluginPercent: number }> = [];
+    const releaseV2 = path.join(root, "release-v2");
+    await installElectronRuntimeRelease(m2, releaseV2, {
+      downloadsPath,
+      reuseHarnessFromReleasePath: releaseV1,
+      onProgress: p => progressEvents.push({ phase: p.phase, harnessPercent: p.harnessPercent, pluginPercent: p.pluginPercent }),
+      fetcher: async input => {
+        const url = String(input);
+        fetchedUrls.push(url);
+        if (url.includes("harness")) throw new Error("Harness archive should have been reused from releaseV1!");
+        return new Response(new Uint8Array(pluginV2));
+      }
+    });
+    expect(fetchedUrls).toEqual(["https://d.jiwo.cc/plugin-3.0.101.tar.zst"]);
+    expect(progressEvents.some(e => e.phase === "download" && e.harnessPercent === 100)).toBe(true);
+    await validateInstalledElectronRuntime(m2, releaseV2);
+    expect(await readFile(path.join(releaseV2, "harness", "node_modules", "@senguoyun", "dsh-arkme", "lib", "index.js"), "utf8")).toBe("plugin-v2");
+    await expect(readFile(path.join(releaseV2, "harness", "node_modules", "@senguoyun", "dsh-arkme", "lib", "standalone-chunks", "app-v1.js"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+
+    // 3. If source release Harness is tampered, reuse rejects it and falls back cleanly to downloading Harness.
+    await writeFile(path.join(releaseV1, "harness", "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js"), "tampered-dsh");
+    const fallbackUrls: string[] = [];
+    const releaseV2Fallback = path.join(root, "release-v2-fallback");
+    await installElectronRuntimeRelease(m2, releaseV2Fallback, {
+      downloadsPath,
+      reuseHarnessFromReleasePath: releaseV1,
+      fetcher: async input => {
+        const url = String(input);
+        fallbackUrls.push(url);
+        return new Response(new Uint8Array(url.includes("harness") ? harness : pluginV2));
+      }
+    });
+    expect(fallbackUrls).toContain("https://d.jiwo.cc/harness.tar.zst");
+    await validateInstalledElectronRuntime(m2, releaseV2Fallback);
+  });
 });

@@ -1,10 +1,10 @@
 // PARITY_SPEC: docs/feature-parity/on-demand-harness-install.md
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { access, cp, mkdir, readdir, readFile, rename, rm, statfs, writeFile } from "node:fs/promises";
+import { access, cp, lstat, mkdir, readdir, readFile, rename, rm, statfs, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { extractTarZstd } from "./archive.js";
-import { downloadRuntimeArtifact } from "./download.js";
+import { downloadRuntimeArtifact, isCachedRuntimeArtifact } from "./download.js";
 import { RuntimeArtifactValidationError } from "./errors.js";
 import type { ElectronRuntimeManifest } from "./manifest.js";
 import type { RuntimeInstallProgress } from "./manager.js";
@@ -18,9 +18,11 @@ interface InstallElectronRuntimeOptions {
   fetcher: typeof fetch;
   signal?: AbortSignal;
   onProgress?: (progress: RuntimeInstallProgress) => void;
+  reuseHarnessFromReleasePath?: string;
 }
 
 const DISK_SAFETY_RESERVE = 512 * 1024 * 1024;
+const IGNORED_OS_METADATA_FILES = new Set([".ds_store", "thumbs.db", "desktop.ini"]);
 const RESERVED_RUNTIME_FILES = [
   "runtime-environment.json",
   "release.json",
@@ -48,20 +50,13 @@ export async function installElectronRuntimeRelease(
   notify("download");
   const harnessDownload = path.join(options.downloadsPath, `${manifest.artifacts.harness.sha256}.tar.zst`);
   const pluginDownload = path.join(options.downloadsPath, `${manifest.artifacts.requiredPlugin.sha256}.tar.zst`);
+  const harnessArchiveCached = await isCachedRuntimeArtifact(harnessDownload, manifest.artifacts.harness);
+  const reusableHarness = !harnessArchiveCached && options.reuseHarnessFromReleasePath !== undefined
+    ? await resolveVerifiedReusableHarness(options.reuseHarnessFromReleasePath, manifest)
+    : undefined;
   const downloads = new AbortController();
   let downloadFailure: unknown;
-  const results = await Promise.allSettled([
-    downloadRuntimeArtifact({
-      artifact: manifest.artifacts.harness,
-      destination: harnessDownload,
-      fetcher: options.fetcher,
-      signal: downloads.signal,
-      retryDelaysMs: [0],
-      onProgress: percent => {
-        progress.harnessPercent = percent;
-        notify("download");
-      }
-    }),
+  const downloadTasks: Array<Promise<unknown>> = [
     downloadRuntimeArtifact({
       artifact: manifest.artifacts.requiredPlugin,
       destination: pluginDownload,
@@ -73,7 +68,24 @@ export async function installElectronRuntimeRelease(
         notify("download");
       }
     })
-  ].map(async task => {
+  ];
+  if (reusableHarness !== undefined) {
+    progress.harnessPercent = 100;
+    notify("download");
+  } else {
+    downloadTasks.unshift(downloadRuntimeArtifact({
+      artifact: manifest.artifacts.harness,
+      destination: harnessDownload,
+      fetcher: options.fetcher,
+      signal: downloads.signal,
+      retryDelaysMs: [0],
+      onProgress: percent => {
+        progress.harnessPercent = percent;
+        notify("download");
+      }
+    }));
+  }
+  const results = await Promise.allSettled(downloadTasks.map(async task => {
     try { return await task; }
     catch (error) {
       if (downloadFailure === undefined) downloadFailure = error;
@@ -84,10 +96,37 @@ export async function installElectronRuntimeRelease(
   if (results.some(result => result.status === "rejected")) throw downloadFailure;
   notify("verify");
 
-  await extractTarZstd(harnessDownload, stagingPath, {
-    maxEntries: 500_000,
-    maxUnpackedBytes: manifest.artifacts.harness.unpackedSize
-  });
+  let reusedLocalHarness = false;
+  if (reusableHarness !== undefined) {
+    try {
+      await copyVerifiedLocalHarness(reusableHarness, manifest, stagingPath);
+      reusedLocalHarness = true;
+    } catch {
+      // Fall back to downloading the pristine Harness archive if local reuse fails
+      // (for example, due to a transient antivirus/file lock on Windows).
+      await rm(path.join(stagingPath, "harness"), { recursive: true, force: true }).catch(() => undefined);
+      progress.harnessPercent = 0;
+      notify("download");
+      await downloadRuntimeArtifact({
+        artifact: manifest.artifacts.harness,
+        destination: harnessDownload,
+        fetcher: options.fetcher,
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+        retryDelaysMs: [0],
+        onProgress: percent => {
+          progress.harnessPercent = percent;
+          notify("download");
+        }
+      });
+      notify("verify");
+    }
+  }
+  if (!reusedLocalHarness) {
+    await extractTarZstd(harnessDownload, stagingPath, {
+      maxEntries: 500_000,
+      maxUnpackedBytes: manifest.artifacts.harness.unpackedSize
+    });
+  }
   const pluginTarget = path.join(stagingPath, ...manifest.artifacts.requiredPlugin.target.split("/"));
   if (await exists(pluginTarget)) {
     throw new RuntimeArtifactValidationError("HARNESS_CONTAINS_PLUGIN", "Electron Harness artifact must not contain the Arkme plugin package", "install");
@@ -424,10 +463,9 @@ async function verifyIntegrityReceipt(manifest: ElectronRuntimeManifest, root: s
   }
 }
 
-function integrityPaths(manifest: ElectronRuntimeManifest): string[] {
+function harnessIntegrityPaths(manifest: ElectronRuntimeManifest): string[] {
   const binName = manifest.target.os === "windows" ? "pnpm.cmd" : "pnpm";
   const nodeShim = manifest.target.os === "windows" ? "node.cmd" : "node";
-  const pluginTarget = manifest.artifacts.requiredPlugin.target;
   return [
     manifest.artifacts.harness.metadata,
     manifest.artifacts.harness.entry,
@@ -435,12 +473,112 @@ function integrityPaths(manifest: ElectronRuntimeManifest): string[] {
     "harness/node_modules/pnpm/package.json",
     "harness/node_modules/pnpm/bin/pnpm.cjs",
     `harness/node_modules/.bin/${binName}`,
-    `harness/node_modules/.bin/${nodeShim}`,
+    `harness/node_modules/.bin/${nodeShim}`
+  ];
+}
+
+function integrityPaths(manifest: ElectronRuntimeManifest): string[] {
+  const pluginTarget = manifest.artifacts.requiredPlugin.target;
+  return [
+    ...harnessIntegrityPaths(manifest),
     `${pluginTarget}/package.json`,
     `${pluginTarget}/cordis.patch.yml`,
     `${pluginTarget}/lib/index.js`,
     `${pluginTarget}/lib/client.js`
   ];
+}
+
+interface VerifiedReusableHarness {
+  readonly sourceReleasePath: string;
+  readonly expectedHarnessHashes: Record<string, string>;
+}
+
+async function resolveVerifiedReusableHarness(
+  sourceReleasePath: string,
+  targetManifest: ElectronRuntimeManifest
+): Promise<VerifiedReusableHarness | undefined> {
+  try {
+    const sourceManifest = await readJson(path.join(sourceReleasePath, "release.json"));
+    const sourceTarget = objectValue(sourceManifest.target);
+    const sourceArtifacts = objectValue(sourceManifest.artifacts);
+    const sourceHarness = objectValue(sourceArtifacts.harness);
+    if (
+      typeof sourceManifest.releaseId !== "string"
+      || sourceTarget.os !== targetManifest.target.os
+      || sourceTarget.arch !== targetManifest.target.arch
+      || sourceManifest.pnpmVersion !== targetManifest.pnpmVersion
+      || sourceHarness.sha256 !== targetManifest.artifacts.harness.sha256
+      || sourceHarness.versionCode !== targetManifest.artifacts.harness.versionCode
+      || sourceHarness.version !== targetManifest.artifacts.harness.version
+      || sourceHarness.entry !== targetManifest.artifacts.harness.entry
+      || sourceHarness.metadata !== targetManifest.artifacts.harness.metadata
+    ) {
+      return undefined;
+    }
+    const receipt = await readJson(path.join(sourceReleasePath, FULL_RUNTIME_RECEIPT_FILE));
+    const files = objectValue(receipt.files);
+    if (receipt.schemaVersion !== 1 || receipt.releaseId !== sourceManifest.releaseId) {
+      return undefined;
+    }
+    const expectedHarnessHashes: Record<string, string> = {};
+    for (const relativePath of harnessIntegrityPaths(targetManifest)) {
+      const expected = files[relativePath];
+      if (typeof expected !== "string" || !/^[a-f0-9]{64}$/.test(expected)) {
+        return undefined;
+      }
+      const actual = await sha256File(path.join(sourceReleasePath, ...relativePath.split("/")));
+      if (actual !== expected) return undefined;
+      expectedHarnessHashes[relativePath] = expected;
+    }
+    return { sourceReleasePath, expectedHarnessHashes };
+  } catch {
+    return undefined;
+  }
+}
+
+async function copyVerifiedLocalHarness(
+  reusable: VerifiedReusableHarness,
+  manifest: ElectronRuntimeManifest,
+  stagingPath: string
+): Promise<void> {
+  const sourceHarnessDir = path.resolve(reusable.sourceReleasePath, "harness");
+  const excludedPluginDir = path.resolve(
+    reusable.sourceReleasePath,
+    ...manifest.artifacts.requiredPlugin.target.split("/")
+  );
+  const normalizeForCompare = (value: string) => (
+    process.platform === "win32" ? path.resolve(value).toLowerCase() : path.resolve(value)
+  );
+  const excludedNormalized = normalizeForCompare(excludedPluginDir);
+  const excludedPrefix = `${excludedNormalized}${path.sep}`;
+  await cp(sourceHarnessDir, path.join(stagingPath, "harness"), {
+    recursive: true,
+    filter: async src => {
+      const normalized = normalizeForCompare(src);
+      if (normalized === excludedNormalized || normalized.startsWith(excludedPrefix)) {
+        return false;
+      }
+      if (isIgnoredOsMetadataName(path.basename(src))) {
+        return false;
+      }
+      const info = await lstat(src);
+      if (info.isSymbolicLink()) return false;
+      return true;
+    }
+  });
+  for (const [relativePath, expected] of Object.entries(reusable.expectedHarnessHashes)) {
+    const actual = await sha256File(path.join(stagingPath, ...relativePath.split("/")));
+    if (actual !== expected) {
+      throw new RuntimeArtifactValidationError(
+        "INTEGRITY_MISMATCH",
+        `Reused Electron Harness integrity mismatch: ${relativePath}`
+      );
+    }
+  }
+}
+
+function isIgnoredOsMetadataName(name: string): boolean {
+  return IGNORED_OS_METADATA_FILES.has(name.toLowerCase()) || name.startsWith("._");
 }
 
 async function fullIntegrityPaths(manifest: ElectronRuntimeManifest, root: string): Promise<string[]> {
@@ -594,6 +732,7 @@ async function collectRelativeFilesSorted(directory: string, relativePrefix: str
   }
   const results: string[] = [];
   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+    if (isIgnoredOsMetadataName(entry.name)) continue;
     const childRelative = `${relativePrefix}/${entry.name}`;
     const childAbsolute = path.join(directory, entry.name);
     if (entry.isDirectory()) {

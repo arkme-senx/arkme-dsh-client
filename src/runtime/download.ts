@@ -55,7 +55,10 @@ async function downloadRuntimeArtifactOnce(
 ): Promise<string> {
   const { artifact, destination, fetcher } = options;
   await mkdir(path.dirname(destination), { recursive: true });
-  if (await fileMatches(destination, artifact)) return destination;
+  if (await isCachedRuntimeArtifact(destination, artifact)) {
+    options.onProgress?.(100);
+    return destination;
+  }
   const partialPath = `${destination}.part`;
   let offset = await fileSize(partialPath);
   if (offset === artifact.size) {
@@ -191,6 +194,13 @@ export class RuntimeNetworkWaitingError extends RuntimeDownloadError {
     this.name = "RuntimeNetworkWaitingError";
     if (options?.cause !== undefined) this.cause = options.cause;
   }
+}
+
+export async function isCachedRuntimeArtifact(
+  filePath: string,
+  artifact: DownloadArtifactIdentity
+): Promise<boolean> {
+  return await fileMatches(filePath, artifact);
 }
 
 async function fileMatches(filePath: string, artifact: DownloadArtifactIdentity): Promise<boolean> {
