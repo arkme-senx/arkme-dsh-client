@@ -2826,10 +2826,13 @@ async function resolveLaunchRuntime(userDataPath: string, shellVersionCode: numb
   const fetcher = ((input: string | URL | Request, init?: RequestInit) => (
     net.fetch(typeof input === "string" ? input : input instanceof URL ? input.href : input, init)
   )) as unknown as typeof fetch;
+  runtimeDataStore = new RuntimeDataTransactionStore({userDataPath, environment: runtimeEnvironment});
+  const dataStore = runtimeDataStore;
   runtimeManager = new ElectronRuntimeManager({
     root,
     cacheEpoch: RUNTIME_CACHE_EPOCH,
     profileRecoveryKey: () => profileCoreRecoveryKey(userDataPath),
+    hasHistoricalHarnessCommitment: () => dataStore.hasCommittedContainers(),
     environment: runtimeEnvironment,
     preferPluginOnlyInstall: process.env.ARKME_UPRIGHT_SHELL !== "0",
     manifestContext: {
@@ -2857,11 +2860,12 @@ async function resolveLaunchRuntime(userDataPath: string, shellVersionCode: numb
       ...(baseline === undefined ? {} : { baseline }),
       fetcher
     }),
-    installRelease: async (manifest, stagingPath, progress) => {
+    installRelease: async (manifest, stagingPath, progress, options) => {
       await installElectronRuntimeRelease(manifest, stagingPath, {
         downloadsPath: path.join(root, "downloads"),
         fetcher,
-        ...(progress === undefined ? {} : { onProgress: progress })
+        ...(progress === undefined ? {} : { onProgress: progress }),
+        ...(options?.reuseHarnessFromReleasePath === undefined ? {} : { reuseHarnessFromReleasePath: options.reuseHarnessFromReleasePath })
       });
     },
     installPluginOnly: async (manifest, stagingPath, progress) => {
@@ -2880,7 +2884,6 @@ async function resolveLaunchRuntime(userDataPath: string, shellVersionCode: numb
       });
     }
   });
-  runtimeDataStore = new RuntimeDataTransactionStore({userDataPath, environment: runtimeEnvironment});
   if (await runtimeDataStore.hasPendingRecovery()) {
     await ensurePreviousHarnessExitedOnce(userDataPath);
   }

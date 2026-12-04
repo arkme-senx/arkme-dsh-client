@@ -307,6 +307,11 @@ export class RuntimeDataTransactionStore {
     await rename(staging, target)
   }
 
+  async hasCommittedContainers(): Promise<boolean> {
+    const registry = await this.readCommitted()
+    return Object.keys(registry.containers).length > 0
+  }
+
   async recordCommitted(dshHome: string, target: RuntimeDataIdentity): Promise<void> {
     const canonicalHome = await this.validateDataPath(dshHome, false)
     if (!this.validIdentity(target)) throw new Error('invalid committed runtime data identity')
