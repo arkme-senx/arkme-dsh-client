@@ -1,3 +1,4 @@
+import { archiveFailureDiagnostic } from "./archive-diagnostics.js";
 // Only fixed error codes and syscall names enter startup telemetry; never paths/messages.
 function errorFields(error: unknown): Record<string, string> {
   const value = error as { code?: unknown; syscall?: unknown } | null;
@@ -22,7 +23,7 @@ export async function withStagingCleanup(operation: () => Promise<void>, cleanup
         if (error instanceof Error) {
           const diagnostic = JSON.stringify({ operation: "staging-cleanup", elapsedMs: Date.now() - started,
             operationFailed: failed, primary: failed ? errorFields(primary) : null, cleanup: errorFields(error) });
-          error.stack = `${error.name}: ${error.message}\n[runtime-cleanup] ${diagnostic}\n${error.stack ?? ""}`;
+          error.stack = `${archiveFailureDiagnostic(primary) ? archiveFailureDiagnostic(primary) + "\n" : ""}${error.name}: ${error.message}\n[runtime-cleanup] ${diagnostic}\n${error.stack ?? ""}`;
         }
       } catch { /* Diagnostics must not replace the cleanup error. */ }
       throw error;
