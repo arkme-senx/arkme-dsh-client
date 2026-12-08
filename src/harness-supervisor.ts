@@ -1,3 +1,4 @@
+import { StartupProcessDiagnostics } from "./startup-process-diagnostics.js";
 // PARITY_SPEC: docs/feature-parity/desktop-dsh-login-path-and-miniapp-ux.md (跨端对齐必读：仅在真正启动 DSH 子进程时补齐用户登录 Shell PATH，不触碰桌面冷启动)
 import {harnessFailureDiagnostic} from './harness-process-lifetime.js';
 import { activationFailurePackages } from "./web-boot-failure.js";
@@ -173,6 +174,7 @@ interface SupervisorDependencies {
 }
 
 interface RunningHarness {
+  startupDiagnostic: StartupProcessDiagnostics;
   processGeneration?: string;
   authAbort: AbortController;
   auth?: HarnessAuthSession;
@@ -670,6 +672,7 @@ export class HarnessProcessSupervisor {
       throw error;
     }
     const running: RunningHarness = {
+      startupDiagnostic: new StartupProcessDiagnostics(this.dependencies.now),
       authAbort: new AbortController(),
       output: { stdout: new HarnessLaunchOutput(url), stderr: new HarnessLaunchOutput(url) },
       child,
@@ -710,7 +713,7 @@ export class HarnessProcessSupervisor {
       return { running, url };
     } catch (error) {
       const diagnostic = harnessFailureDiagnostic(error);
-      this.recordLifecycle(running, "startup-operation-failed", {failureKind: error instanceof Error && error.message.startsWith("Harness did not become ready within ") ? "readiness-timeout" : "startup-error", ...diagnostic});
+      this.recordLifecycle(running, "startup-operation-failed", {failureKind: error instanceof Error && error.message.startsWith("Harness did not become ready within ") ? "readiness-timeout" : "startup-error", ...diagnostic, ...running.startupDiagnostic.snapshot()});
       try { await this.stopRunningProcess(running, false); }
       catch (cleanupError) {
         this.recordLifecycle(running, "process-cleanup-failed", {...harnessFailureDiagnostic(cleanupError)});
@@ -920,6 +923,7 @@ export class HarnessProcessSupervisor {
     chunk: Buffer | string
   ): void {
     if (this.current !== running || running.authAbort.signal.aborted) return;
+    running.startupDiagnostic.output(stream, chunk);
     const parsed = running.output[stream].push(chunk.toString());
     if (parsed.launchUrl !== undefined && running.auth === undefined) running.launchUrl = parsed.launchUrl;
     const text = parsed.text;
@@ -1001,6 +1005,7 @@ export class HarnessProcessSupervisor {
     }
     this.recordLifecycle(running, "startup-timeout", {
       timeoutMs,
+      ...running.startupDiagnostic.snapshot(),
       healthChecks,
       pollCount,
       phase,

@@ -1339,3 +1339,20 @@ test('records both signal and exit wait outcomes without changing failed cleanup
  expect(log).toContain('process-cleanup-failed');
  h.child.exit(1);await h.supervisor.stop('quit');
 });
+
+
+test('retains safe child-output diagnostics in the upload lifecycle after missing dependency failure', async () => {
+  const { supervisor, children, root } = await createHarness({ noLaunchUrl: true,
+    sleep: async () => {
+      children[0]!.stderr.write("Cannot find package 'C:\\Users\\private\\node_modules\\ali-oss\\index.js' ERR_MODULE_NOT_FOUND");
+      children[0]!.exit(1);
+    }
+  });
+  await expect(supervisor.start('/private/workspace', { timeoutMs: 500 })).rejects.toThrow();
+  const { startupLifecycleTail } = await import('../src/startup-diagnostics.js');
+  const tail = await startupLifecycleTail(path.join(root, "logs", "harness.log"));
+  expect(tail).toContain('"moduleError":"ERR_MODULE_NOT_FOUND"');
+  expect(tail).toContain('"missingDependency":"ali-oss"');
+  expect(tail).toMatch(/"stderrBytes":[1-9]/);
+  expect(tail).not.toContain('private');
+});
