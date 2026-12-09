@@ -42,10 +42,12 @@ export function patchInstallSection(source) {
   const route = (native, migration) => '${If} $JiwoNativeUpdate == "1"\n' + native + '\n${Else}\n' + migration + '\n${EndIf}';
   return source.replace('!insertmacro setLinkVars', '!insertmacro setLinkVars\n${If} $JiwoNativeUpdate == "1"\n  !insertmacro windowsMigrationRun UpdateCheck\n  ${If} $JiwoPreserveAndrowsDesktop == "1"\n    StrCpy $JiwoNativeUpdate "0"\n  ${EndIf}\n${EndIf}')
     .replace(icon, route(icon, ''))
-    .replace(uninstall, route(uninstall, '!insertmacro windowsMigrationPrepare'))
+    .replace(uninstall, route('StrCpy $JiwoDiagnosticPhase "native-uninstall"\n'+uninstall, '!insertmacro windowsMigrationPrepare'))
     .replace('!insertmacro installApplicationFiles', '!insertmacro windowsMigrationStage')
+    .replace('!insertmacro registryAddInstallInfo', 'StrCpy $JiwoDiagnosticPhase "registration"\n!insertmacro registryAddInstallInfo')
+    .replace('!insertmacro registerFileAssociations', 'StrCpy $JiwoDiagnosticPhase "associations"\n  !insertmacro registerFileAssociations')
     .replace(shortcuts, '')
-    .replace(commit, commit+'\n${If} $JiwoPreserveShortcuts != "1"\n${AndIf} $JiwoPreserveAndrowsDesktop != "1"\n'+shortcuts+'\n${EndIf}\n!insertmacro windowsMigrationFinalize')
+    .replace(commit, commit+'\n${If} $JiwoPreserveShortcuts != "1"\n${AndIf} $JiwoPreserveAndrowsDesktop != "1"\nStrCpy $JiwoDiagnosticPhase "shortcuts"\n'+shortcuts+'\n${EndIf}\n!insertmacro windowsMigrationFinalize')
     .replaceAll('!insertmacro CHECK_APP_RUNNING', route('!insertmacro CHECK_APP_RUNNING', '!insertmacro windowsMigrationGracefulCheck'))
     .replace(assistedLaunch, `!ifmacrodef jiwoFinishVisibleUpdate
   !insertmacro jiwoFinishVisibleUpdate

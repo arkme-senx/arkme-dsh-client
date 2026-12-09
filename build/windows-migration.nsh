@@ -19,6 +19,12 @@ Var JiwoFailureHandle
 Var JiwoFailureLine
 Var JiwoMigrationCancelled
 Var JiwoFailureContext
+Var JiwoDiagnosticPhase
+Var JiwoDiagnosticHelperAction
+Var JiwoDiagnosticHelperExit
+Var JiwoDiagnosticHelperLaunchFailed
+Var JiwoDiagnosticErrorFlag
+Var JiwoDiagnosticExitCode
 Var JiwoMigrationCommitted
 !endif
 
@@ -27,6 +33,10 @@ Var JiwoMigrationCommitted
 !endif
 
 !macro customInit
+  StrCpy $JiwoDiagnosticPhase "init"
+  StrCpy $JiwoDiagnosticHelperAction "unknown"
+  StrCpy $JiwoDiagnosticHelperExit "unknown"
+  StrCpy $JiwoDiagnosticHelperLaunchFailed "unknown"
   StrCpy $JiwoMigrationCancelled "0"
   StrCpy $JiwoMigrationCommitted "0"
   StrCpy $JiwoNativeUpdate "0"
@@ -185,6 +195,10 @@ Var JiwoMigrationCommitted
 !macroend
 
 !macro windowsMigrationRun ACTION
+  StrCpy $JiwoDiagnosticPhase "helper-${ACTION}"
+  StrCpy $JiwoDiagnosticHelperAction "${ACTION}"
+  StrCpy $JiwoDiagnosticHelperExit "unknown"
+  StrCpy $JiwoDiagnosticHelperLaunchFailed "unknown"
   StrCpy $JiwoMigrationScope current
   ${If} $installMode == "all"
     StrCpy $JiwoMigrationScope all
@@ -195,6 +209,12 @@ Var JiwoMigrationCommitted
   ClearErrors
   StrCpy $0 "-1"
   ExecWait '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$PLUGINSDIR\windows-migration.ps1" -Action ${ACTION} -Destination "$INSTDIR" -Scope "$JiwoMigrationScope" -Manifest "$PLUGINSDIR\windows-migration-manifest.json" -Stage "$PLUGINSDIR\jiwo-stage" -UninstallerName "${UNINSTALL_FILENAME}" -InstallerPath "$EXEPATH" -ShortcutPolicyFile "$PLUGINSDIR\jiwo-shortcuts.ini" -CompletionFile "$PLUGINSDIR\jiwo-committed.txt" -ErrorFile "$JiwoFailureFile"' $0
+  ; Snapshot ExecWait before any diagnostics or dialog can overwrite $0/errors.
+  StrCpy $JiwoDiagnosticHelperExit $0
+  StrCpy $JiwoDiagnosticHelperLaunchFailed "0"
+  ${If} ${Errors}
+    StrCpy $JiwoDiagnosticHelperLaunchFailed "1"
+  ${EndIf}
   ; MSI's cancellation code is emitted only for an explicit user cancellation.
   ${IfNot} ${Errors}
   ${AndIf} $0 == 1602
@@ -206,6 +226,7 @@ Var JiwoMigrationCommitted
     !insertmacro windowsMigrationShowFailure "${ACTION}" "$0"
     Abort
   ${EndIf}
+  StrCpy $JiwoDiagnosticPhase "helper-${ACTION}-completed"
   ReadINIStr $JiwoPreserveAndrowsDesktop "$PLUGINSDIR\jiwo-shortcuts.ini" "Shortcuts" "PreserveAndrowsDesktop"
   ReadINIStr $JiwoPreserveShortcuts "$PLUGINSDIR\jiwo-shortcuts.ini" "Shortcuts" "Preserve"
 !macroend
@@ -225,7 +246,9 @@ Var JiwoMigrationCommitted
     StrCpy $INSTDIR "$PLUGINSDIR\jiwo-stage"
   ${EndIf}
   SetOutPath $INSTDIR
+  StrCpy $JiwoDiagnosticPhase "payload-extract"
   !insertmacro installApplicationFiles
+  StrCpy $JiwoDiagnosticPhase "payload-extracted"
   !ifdef UNINSTALLER_ICON
     File /oname=uninstallerIcon.ico "${UNINSTALLER_ICON}"
   !endif
@@ -249,6 +272,7 @@ Var JiwoMigrationCommitted
     StrCpy $JiwoMigrationCommitted "1"
   ${Else}
   !insertmacro windowsMigrationRun Finalize
+  StrCpy $JiwoDiagnosticPhase "completion-marker"
   FileOpen $0 "$PLUGINSDIR\jiwo-committed.txt" r
   IfErrors jiwo_commit_failed
   FileRead $0 $1
@@ -264,6 +288,7 @@ Var JiwoMigrationCommitted
     Abort
   jiwo_commit_ready:
   ${EndIf}
+  StrCpy $JiwoDiagnosticPhase "finalized"
   ; WScript reconciliation can replace the link property store; restore the stable AUMI.
   ${If} $JiwoPreserveShortcuts != "1"
   ${If} ${FileExists} "$newStartMenuLink"
@@ -286,6 +311,12 @@ Function JiwoMigrationOnUserAbort
 FunctionEnd
 
 Function .onInstFailed
+  ; Preserve the failure-time NSIS flag and process errorlevel, not Win32 errno.
+  StrCpy $JiwoDiagnosticErrorFlag "0"
+  ${If} ${Errors}
+    StrCpy $JiwoDiagnosticErrorFlag "1"
+  ${EndIf}
+  GetErrorLevel $JiwoDiagnosticExitCode
   StrCpy $JiwoFailureContext "NSIS"
   ${If} $JiwoMigrationCancelled == "1"
     StrCpy $JiwoFailureContext "Cancelled"
@@ -297,14 +328,14 @@ Function .onInstFailed
     ${If} $installMode == "all"
       StrCpy $JiwoMigrationScope all
     ${EndIf}
-    ExecWait '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$PLUGINSDIR\windows-migration.ps1" -Action Report -FailureContext NSIS -Destination "$INSTDIR" -Scope "$JiwoMigrationScope" -Manifest "$PLUGINSDIR\windows-migration-manifest.json"' $0
+    ExecWait '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$PLUGINSDIR\windows-migration.ps1" -Action Report -FailureContext NSIS -Destination "$INSTDIR" -Scope "$JiwoMigrationScope" -Manifest "$PLUGINSDIR\windows-migration-manifest.json" -NsisPhase "$JiwoDiagnosticPhase" -NsisHelperAction "$JiwoDiagnosticHelperAction" -NsisHelperExit "$JiwoDiagnosticHelperExit" -NsisHelperLaunchFailed "$JiwoDiagnosticHelperLaunchFailed" -NsisErrorFlag "$JiwoDiagnosticErrorFlag" -NsisExitCode "$JiwoDiagnosticExitCode" -NsisNativeUpdate "$JiwoNativeUpdate"' $0
   ${EndIf}
   ${If} $JiwoMigrationDestination != ""
     GetTempFileName $JiwoFailureFile
     Delete "$JiwoFailureFile"
     ClearErrors
     StrCpy $0 "-1"
-    ExecWait '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$PLUGINSDIR\windows-migration.ps1" -Action Rollback -FailureContext "$JiwoFailureContext" -Destination "$JiwoMigrationDestination" -Scope "$JiwoMigrationScope" -Manifest "$PLUGINSDIR\windows-migration-manifest.json" -ErrorFile "$JiwoFailureFile"' $0
+    ExecWait '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "$PLUGINSDIR\windows-migration.ps1" -Action Rollback -FailureContext "$JiwoFailureContext" -Destination "$JiwoMigrationDestination" -Scope "$JiwoMigrationScope" -Manifest "$PLUGINSDIR\windows-migration-manifest.json" -ErrorFile "$JiwoFailureFile" -NsisPhase "$JiwoDiagnosticPhase" -NsisHelperAction "$JiwoDiagnosticHelperAction" -NsisHelperExit "$JiwoDiagnosticHelperExit" -NsisHelperLaunchFailed "$JiwoDiagnosticHelperLaunchFailed" -NsisErrorFlag "$JiwoDiagnosticErrorFlag" -NsisExitCode "$JiwoDiagnosticExitCode" -NsisNativeUpdate "$JiwoNativeUpdate"' $0
     ${If} ${Errors}
     ${OrIf} $0 != 0
       !insertmacro windowsMigrationShowFailure "Rollback" "$0"

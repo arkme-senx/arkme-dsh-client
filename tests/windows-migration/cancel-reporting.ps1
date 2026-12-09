@@ -35,10 +35,13 @@ try {
    @{name='real-report';action='Report';context='NSIS';code=0;reports=1},
    @{name='cancel-rollback';action='Rollback';context='Cancelled';code=0;reports=0},
    @{name='rollback-failure';action='Rollback';context='Cancelled';code=1;reports=1},
-   @{name='ordinary-failure';action='Check';context='';code=1;reports=1}
+   @{name='ordinary-failure';action='Check';context='';code=1;reports=1},
+   @{name='real-rollback';action='Rollback';context='NSIS';code=0;reports=1},
+   @{name='no-journal';action='Rollback';context='NSIS';code=0;reports=1}
  )) {
   $directory=Join-Path $root $case.name
   $null=New-Item -ItemType Directory (Join-Path $directory 'journal') -Force
+  if($case.name -eq 'no-journal'){Remove-Item (Join-Path $directory 'journal')}
   $worker=Join-Path $directory 'worker.ps1'
   Set-Content -LiteralPath $worker -Value $source -Encoding UTF8
   $env:JIWO_CANCEL_FIXTURE=$case.name
@@ -51,6 +54,12 @@ try {
   if(Test-Path $sent){$reports=@(Get-Content $sent | ForEach-Object {$_ | ConvertFrom-Json})}
   if($reports.Count -ne $case.reports){throw "$($case.name): unexpected upload count $($reports.Count); $directory"}
   foreach($report in $reports){if($report.result -ne 'failure' -or $report.error_code -ne 'INSTALL_FAILED'){throw 'Actual failure was classified as cancellation'}}
+  if($case.name -in @('real-rollback','no-journal','rollback-failure')) {
+   $line=@($reports[0].log -split "`n"|Where-Object { $_.StartsWith('[installer-recovery] ') })[0]
+   $observed=$line.Substring('[installer-recovery] '.Length)|ConvertFrom-Json
+   $expected=if($case.name -eq 'no-journal'){'not-needed'}elseif($case.name -eq 'rollback-failure'){'failed'}else{'completed'}
+   if($observed.outcome -ne $expected -or $observed.journalPresent -ne ($case.name -ne 'no-journal') -or $observed.attempted -ne ($case.name -ne 'no-journal')){throw 'Recovery observation incorrect'}
+  }
   Write-Output "$($case.name): exit=$($case.code) uploads=$($reports.Count)"
  }
  $passed=$true

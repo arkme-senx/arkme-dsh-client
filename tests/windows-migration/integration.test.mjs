@@ -181,7 +181,7 @@ test('manual installer verifies final payload before retirement and durable comp
 
  test('shared Flutter preservation guards stock shortcut writers and final AUMID writes', () => {
  const patched=patchInstallSection(readFileSync(path.join(nsisTemplatesDir,'installSection.nsh'),'utf8'));
- expect(patched).toContain('${If} $JiwoPreserveShortcuts != "1"\n${AndIf} $JiwoPreserveAndrowsDesktop != "1"\n!insertmacro addStartMenuLink $keepShortcuts\n!insertmacro addDesktopLink $keepShortcuts\n${EndIf}');
+ expect(patched).toContain('${If} $JiwoPreserveShortcuts != "1"\n${AndIf} $JiwoPreserveAndrowsDesktop != "1"\nStrCpy $JiwoDiagnosticPhase "shortcuts"\n!insertmacro addStartMenuLink $keepShortcuts\n!insertmacro addDesktopLink $keepShortcuts\n${EndIf}');
  const hooks=readFileSync('build/windows-migration.nsh','utf8');
  expect(hooks).toContain('${If} $JiwoPreserveShortcuts != "1"\n  ${If} ${FileExists} "$newStartMenuLink"');
  expect(hooks).toContain('ShortcutName "$oldShortcutName"');
@@ -259,3 +259,9 @@ test.skipIf(process.platform !== 'win32')('exit diagnostics preserve process ide
  const output=execFileSync(shell,['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',path.resolve('tests/windows-migration/exit-diagnostics.ps1')],{encoding:'utf8'});
  expect(output).toContain('Exit diagnostic fixtures passed.');
 }, 60_000);
+
+ test.skipIf(process.platform !== 'win32')('NSIS failure snapshots and recovery observations survive redaction and queue limits', () => {
+ const shell=path.join(process.env.SystemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe');
+ const output=execFileSync(shell,['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',path.resolve('tests/windows-migration/nsis-diagnostics.ps1')],{encoding:'utf8'});
+ expect(output).toContain('NSIS diagnostic fixtures passed.');
+ });
