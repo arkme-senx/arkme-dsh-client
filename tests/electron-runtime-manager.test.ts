@@ -2107,5 +2107,10 @@ describe("On-demand Harness provisioning lifecycle", () => {
     currentFeed = v3NewHarness;
     expect(await manager.stageLatest()).toBe("staged");
     expect(reuseHints[2]).toBeUndefined();
+    expect(await manager.stagedCandidateReleaseId()).toBe(v3NewHarness.releaseId);
+    await manager.prepareForLaunch();
+    expect(await manager.stagedCandidateReleaseId()).toBeUndefined();
+    await manager.completeCandidate();
+    expect(await manager.stagedCandidateReleaseId()).toBeUndefined();
   });
 });

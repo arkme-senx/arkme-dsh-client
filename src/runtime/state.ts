@@ -49,6 +49,19 @@ export interface RuntimeInstallState {
   previousReleaseId?: string;
   candidateReleaseId?: string;
   candidateAttemptedAt?: string;
+  /**
+   * True once `candidateReleaseId` passed Standalone Core validation under
+   * `dshLazyMode` and is only awaiting a deferred Harness trial. Allows newer
+   * plugin releases to supersede it while preserving `activeReleaseId` as the
+   * verified full-Harness rollback baseline.
+   */
+  candidateStandaloneVerified?: boolean;
+  /**
+   * Previous lazy-deferred candidate still running in memory after a newer
+   * candidate superseded it in `candidateReleaseId`. Kept referenced until the
+   * newer candidate launches (or this release completes/fails Harness trial).
+   */
+  supersededCandidateReleaseId?: string;
   /** True once the user has installed the local DeepSeek Harness runtime at least once. */
   harnessProvisioned?: boolean;
   badReleases: BadRuntimeRelease[];
@@ -92,6 +105,53 @@ export function beginRuntimeCandidate(
   }
   state.candidateReleaseId = releaseId;
   delete state.candidateAttemptedAt;
+  delete state.candidateStandaloneVerified;
+}
+
+export function supersedeDeferredRuntimeCandidate(
+  state: RuntimeInstallState,
+  releaseId: string
+): string | undefined {
+  if (state.activeReleaseId === releaseId) {
+    throw new Error("The active Electron runtime release cannot also be a candidate");
+  }
+  const previousCandidate = state.candidateReleaseId;
+  if (previousCandidate !== undefined && (state.candidateStandaloneVerified !== true || state.candidateAttemptedAt !== undefined)) {
+    throw new Error("An Electron runtime candidate is already pending validation");
+  }
+  if (previousCandidate !== undefined && previousCandidate !== releaseId) {
+    state.supersededCandidateReleaseId = previousCandidate;
+  }
+  state.candidateReleaseId = releaseId;
+  delete state.candidateAttemptedAt;
+  delete state.candidateStandaloneVerified;
+  return previousCandidate;
+}
+
+export function completeSupersededRuntimeRelease(
+  state: RuntimeInstallState,
+  releaseId: string
+): void {
+  if (state.activeReleaseId === releaseId) {
+    if (state.supersededCandidateReleaseId === releaseId) {
+      delete state.supersededCandidateReleaseId;
+    }
+    return;
+  }
+  if (state.candidateReleaseId === releaseId) {
+    completeRuntimeCandidate(state);
+    return;
+  }
+  if (state.supersededCandidateReleaseId !== releaseId) {
+    throw new Error("Expected Electron runtime release is not pending validation");
+  }
+  if (state.activeReleaseId === undefined) delete state.previousReleaseId;
+  else state.previousReleaseId = state.activeReleaseId;
+  state.activeReleaseId = releaseId;
+  delete state.supersededCandidateReleaseId;
+  state.badReleases = state.badReleases.filter(item => item.releaseId !== releaseId);
+  state.deferredReleases = state.deferredReleases.filter(item => item.releaseId !== releaseId);
+  delete state.lastError;
 }
 
 export function markRuntimeCandidateAttempted(
@@ -114,6 +174,8 @@ export function completeRuntimeCandidate(state: RuntimeInstallState): string {
   state.activeReleaseId = candidate;
   delete state.candidateReleaseId;
   delete state.candidateAttemptedAt;
+  delete state.candidateStandaloneVerified;
+  delete state.supersededCandidateReleaseId;
   state.badReleases = state.badReleases.filter(item => item.releaseId !== candidate);
   state.deferredReleases = state.deferredReleases.filter(item => item.releaseId !== candidate);
   delete state.lastError;
@@ -135,6 +197,8 @@ export function rollbackRuntimeCandidate(
   };
   delete state.candidateReleaseId;
   delete state.candidateAttemptedAt;
+  delete state.candidateStandaloneVerified;
+  delete state.supersededCandidateReleaseId;
   state.deferredReleases = [
     ...state.deferredReleases.filter(item => item.releaseId !== candidate),
     record
@@ -155,7 +219,11 @@ export function quarantineRuntimeRelease(
   ].slice(-20);
   state.deferredReleases = state.deferredReleases.filter(item => item.releaseId !== releaseId);
   if (state.candidateReleaseId === releaseId) delete state.candidateReleaseId;
-  if (state.candidateReleaseId === undefined) delete state.candidateAttemptedAt;
+  if (state.supersededCandidateReleaseId === releaseId) delete state.supersededCandidateReleaseId;
+  if (state.candidateReleaseId === undefined) {
+    delete state.candidateAttemptedAt;
+    delete state.candidateStandaloneVerified;
+  }
   if (state.activeReleaseId === releaseId) delete state.activeReleaseId;
   state.lastError = { message: failure.reason, occurredAt: failure.failedAt };
 }
@@ -193,12 +261,23 @@ export function parseRuntimeInstallState(
       `Electron runtime state environment mismatch: expected ${expectedEnvironment}, received ${String(state.environment)}`
     );
   }
-  validateReleaseIds(state, ["activeReleaseId", "previousReleaseId", "candidateReleaseId"]);
+  validateReleaseIds(state, [
+    "activeReleaseId",
+    "previousReleaseId",
+    "candidateReleaseId",
+    "supersededCandidateReleaseId"
+  ]);
   if (
     state.candidateAttemptedAt !== undefined
     && (typeof state.candidateAttemptedAt !== "string" || state.candidateReleaseId === undefined)
   ) {
     throw new Error("Electron runtime state contains an invalid candidate attempt");
+  }
+  if (
+    state.candidateStandaloneVerified !== undefined
+    && (typeof state.candidateStandaloneVerified !== "boolean" || state.candidateReleaseId === undefined)
+  ) {
+    throw new Error("Electron runtime state contains an invalid candidateStandaloneVerified flag");
   }
   if (state.harnessProvisioned !== undefined && typeof state.harnessProvisioned !== "boolean") {
     throw new Error("Electron runtime state contains an invalid harnessProvisioned flag");

@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v3
+# 跨端功能契约与避坑索引 v4
 
-> 最新编辑时间：2026-12-03 10:26 (UTC-08:00)
+> 最新编辑时间：2026-12-04 16:22 (UTC+08:00)
 
 本目录沉淀桌面宿主仓（`arkme-dsh-client`）的关键架构红线与运行环境约定。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| Arkme 运行环境客户端内热刷新（免重启激活） | 本地单测与类型检查通过，待打包实机验收 | v1 | [runtime-inplace-refresh.md](./runtime-inplace-refresh.md) | `src/main.ts`, `src/runtime-update-notice.ts`, `src/standalone-core-supervisor.ts`, `src/call-window.ts`, `src/preload.cts`, `src/runtime/manager.ts` | 2026-12-04 16:22 |
 | 桌面语言、时区与录音上传目录持久保存 | 本地设置实测通过，原生目录定位待实测 | v1 | [desktop-preferences-and-upload-directory.md](./desktop-preferences-and-upload-directory.md) | 通用设置 owner、preload、原生录音 picker | 2026-12-03 10:26 |
 | DSH 按需 PATH 补齐与 Mac 318 独立发布验收 | 待 Mac 发布验收 | v2 | [desktop-dsh-login-path-and-miniapp-ux.md](./desktop-dsh-login-path-and-miniapp-ux.md) | `src/login-shell-path.ts`, `src/harness-supervisor.ts`, `scripts/ci/recover-macos-318.mjs`, `.github/workflows/recover-macos-318.yml` | 2026-11-28 01:01 |
 | 首次安装跳过 DeepSeek Harness 与按需补装契约 | 待实机验收 | v1 | [on-demand-harness-install.md](./on-demand-harness-install.md) | `src/runtime/installer.ts`, `src/runtime/manager.ts`, `src/main.ts`, `src/standalone-core-supervisor.ts`, `src/desktop-capability-bridge.ts`, `src/desktop-image-processor.ts` | 2026-12-01 18:20 |
