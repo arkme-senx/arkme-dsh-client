@@ -6,6 +6,7 @@ import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { RotatingLog } from "./rotating-log.js";
+import { StartupProcessDiagnostics } from "./startup-process-diagnostics.js";
 
 const execFileAsync = promisify(nodeExecFile);
 const READY_PREFIX = "ARKME_STANDALONE_CORE_READY ";
@@ -362,11 +363,14 @@ export class StandaloneCoreSupervisor {
       })
     };
 
+    const diagnostic = new StartupProcessDiagnostics();
+    let spawned = false;
     const child = spawn(this.config.execPath, [this.config.entryPath], {
       env,
       stdio: ["ignore", "pipe", "pipe"]
     });
     this.child = child;
+    child.once("spawn", () => { spawned = true; });
 
     const timeoutMs = this.config.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
     const stderrTail: string[] = [];
@@ -380,6 +384,9 @@ export class StandaloneCoreSupervisor {
         settled = true;
         clearTimeout(timer);
         this.deactivateBridge();
+        const line = `[standalone-startup] ${JSON.stringify({schema: 1, ...diagnostic.snapshot(), spawned, timeoutMs, exitCode: child.exitCode, signalCode: child.signalCode})}`;
+        error.stack = `${line}\n${error.stack ?? error.message}`;
+        if (!log.destroyed) log.write(`${line}\n`);
         reject(error);
       };
 
@@ -394,6 +401,7 @@ export class StandaloneCoreSupervisor {
       }, timeoutMs);
 
       child.stdout?.on("data", (chunk: Buffer) => {
+        diagnostic.output("stdout", chunk);
         const text = chunk.toString("utf8");
         if (!log.destroyed) log.write(text);
         if (settled) return;
@@ -423,6 +431,7 @@ export class StandaloneCoreSupervisor {
       });
 
       child.stderr?.on("data", (chunk: Buffer) => {
+        diagnostic.output("stderr", chunk);
         const text = chunk.toString("utf8");
         if (!log.destroyed) log.write(text);
         if (stderrTail.length < 32) stderrTail.push(text);
