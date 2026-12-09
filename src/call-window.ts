@@ -145,5 +145,8 @@ export function installCallWindow(options: {
     notify(active, 'message', value);
   });
   ipcMain.on('arkme-call:dismiss', event => { if (active && fromView(event)) notify(active, 'cancel'); });
-  return { dispose };
+  function isVisible(): boolean {
+    return Boolean(active && (active.wantsVisible || active.window?.isVisible()));
+  }
+  return { dispose, isVisible };
 }

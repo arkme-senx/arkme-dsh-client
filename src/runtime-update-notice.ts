@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/runtime-inplace-refresh.md
 import type { ArkmeAppUpdateSnapshot } from "./app-update.js";
 import type { RuntimeInstallProgress } from "./runtime/manager.js";
 
@@ -6,15 +7,27 @@ export const RUNTIME_UPDATE_NOTICE_CHANGED_CHANNEL = "arkme:runtime-update-notic
 export const RUNTIME_UPDATE_NOTICE_DISMISS_CHANNEL = "arkme:runtime-update-notice:dismiss";
 export const RUNTIME_UPDATE_NOTICE_OPEN_CHANNEL = "arkme:runtime-update-notice:open";
 export const RUNTIME_UPDATE_NOTICE_RESTART_CHANNEL = "arkme:runtime-update-notice:restart";
+export const RUNTIME_UPDATE_NOTICE_PAGE_STATE_CHANNEL = "arkme:runtime-update-notice:page-state";
+export const RUNTIME_UPDATE_NOTICE_REFRESH_GUARD_CHANNEL = "arkme:runtime-update-notice:refresh-guard";
+export const RUNTIME_UPDATE_NOTICE_REFRESH_GUARD_REPLY_CHANNEL = "arkme:runtime-update-notice:refresh-guard-reply";
 
-export type RuntimeUpdateNoticeKind = "installing" | "installed" | "failed";
+export type RuntimeUpdateNoticeKind = "installing" | "installed" | "refreshing" | "failed";
+export type RuntimeUpdateNoticeActivationMode = "restart" | "refresh";
 
 export interface RuntimeUpdateNoticeSnapshot {
   schemaVersion: 1;
   messageId: string;
   kind: RuntimeUpdateNoticeKind;
   visible: boolean;
+  activationMode?: RuntimeUpdateNoticeActivationMode;
+  detail?: string;
 }
+
+export type RuntimeUpdateInPlaceRefreshResult =
+  | { ok: true; outcome?: "applied" | "already-active" }
+  | { ok: false; outcome: "rolled-back"; detail: string }
+  | { ok: false; outcome: "recovery-failed"; detail: string }
+  | { ok: false; outcome?: "blocked"; blockedReason?: string; fallbackToRestart?: boolean };
 
 export interface RuntimeUpdateNativeNotification {
   show(): void;
@@ -33,7 +46,7 @@ export interface RuntimeUpdateNoticeWindow {
   restore(): void;
   show(): void;
   focus(): void;
-  send(channel: string, snapshot: RuntimeUpdateNoticeSnapshot): void;
+  send(channel: string, snapshot: RuntimeUpdateNoticeSnapshot | null): void;
 }
 
 interface RuntimeUpdateNoticeCoordinatorOptions {
@@ -42,9 +55,24 @@ interface RuntimeUpdateNoticeCoordinatorOptions {
   createNotification(options: { title: string; body: string }): RuntimeUpdateNativeNotification | undefined;
   relaunch(): void;
   quit(): void;
+  canRefreshInPlace?(): boolean;
+  refreshInPlace?(): Promise<RuntimeUpdateInPlaceRefreshResult>;
   applicationName?: string;
   diagnostic?(
-    event: "installing" | "dismissed" | "opened" | "installed" | "failed" | "restart-requested" | "native-notification-failed",
+    event:
+      | "installing"
+      | "dismissed"
+      | "opened"
+      | "installed"
+      | "refreshing"
+      | "refresh-requested"
+      | "refreshed"
+      | "refresh-rolled-back"
+      | "refresh-recovery-failed"
+      | "refresh-blocked"
+      | "failed"
+      | "restart-requested"
+      | "native-notification-failed",
     details: { messageId: string; error?: string }
   ): void;
 }
@@ -85,23 +113,45 @@ export class RuntimeUpdateNoticeCoordinator {
     this.suppressedByAppUpdate = suppressed;
     this.publish();
     if (suppressed) {
-      for (const [notification, messageId] of this.nativeNotifications) {
-        try { notification.close(); }
-        catch (error) { this.nativeNotificationFailed(messageId, error); }
-      }
-      this.nativeNotifications.clear();
+      this.closeAllNativeNotifications();
     }
     // Restoring the page notice must not replay old native notifications.
   }
 
+  isSuppressedByAppUpdate(): boolean {
+    return this.suppressedByAppUpdate;
+  }
+
+  private supportsInPlaceRefresh(): boolean {
+    return this.options.refreshInPlace !== undefined && (this.options.canRefreshInPlace?.() ?? true);
+  }
+
   private displaySnapshot(snapshot: RuntimeUpdateNoticeSnapshot): RuntimeUpdateNoticeSnapshot {
     // Keep the user's dismissal separate from temporary client-update suppression.
-    return { ...snapshot, visible: snapshot.visible && !this.suppressedByAppUpdate };
+    const activationMode = snapshot.kind === "installed" && this.supportsInPlaceRefresh()
+      ? ("refresh" as const)
+      : snapshot.activationMode;
+    return {
+      ...snapshot,
+      ...(activationMode === undefined ? {} : { activationMode }),
+      visible: snapshot.visible && !this.suppressedByAppUpdate
+    };
   }
 
   snapshot(senderUrl: string): RuntimeUpdateNoticeSnapshot | null {
     if (!this.isCurrentHarnessPage(senderUrl) || this.current === undefined) return null;
     return this.displaySnapshot(this.current);
+  }
+
+  clear(): void {
+    const hadCurrent = this.current !== undefined;
+    this.currentAttemptId = undefined;
+    this.current = undefined;
+    this.restartRequested = false;
+    this.closeAllNativeNotifications();
+    if (hadCurrent) {
+      this.publishNull();
+    }
   }
 
   beginInstallation(attemptId: string): RuntimeUpdateNoticeSnapshot {
@@ -123,7 +173,7 @@ export class RuntimeUpdateNoticeCoordinator {
 
   dismiss(senderUrl: string, messageId: unknown): boolean {
     if (!this.isCurrentHarnessPage(senderUrl) || typeof messageId !== "string") return false;
-    if (this.current?.messageId !== messageId || !this.current.visible) return false;
+    if (this.current?.messageId !== messageId || !this.current.visible || this.current.kind === "refreshing") return false;
     this.current = { ...this.current, visible: false };
     this.publish();
     this.options.diagnostic?.("dismissed", { messageId });
@@ -133,7 +183,10 @@ export class RuntimeUpdateNoticeCoordinator {
   open(senderUrl: string, messageId: unknown): boolean {
     if (!this.isCurrentHarnessPage(senderUrl) || typeof messageId !== "string"
       || this.current === undefined || this.current.messageId !== messageId
-      || this.suppressedByAppUpdate || this.restartRequested) return false;
+      || this.suppressedByAppUpdate) return false;
+    // Allow reopening the visible progress card while refreshing in place,
+    // while keeping legacy restart transitions locked after relaunch starts.
+    if (this.restartRequested && this.current.kind !== "refreshing") return false;
     this.current = { ...this.current, visible: true };
     this.publish();
     this.options.diagnostic?.("opened", { messageId });
@@ -149,10 +202,97 @@ export class RuntimeUpdateNoticeCoordinator {
       || this.restartRequested
     ) return false;
     this.restartRequested = true;
+    if (this.supportsInPlaceRefresh()) {
+      const attemptId = this.currentAttemptId;
+      const installedMessageId = messageId;
+      this.options.diagnostic?.("refresh-requested", { messageId: installedMessageId });
+      this.closeAllNativeNotifications();
+      this.current = {
+        schemaVersion: 1,
+        messageId: `${attemptId ?? installedMessageId}:refreshing`,
+        kind: "refreshing",
+        visible: true,
+        activationMode: "refresh"
+      };
+      this.publish();
+      this.options.diagnostic?.("refreshing", { messageId: this.current.messageId });
+      void Promise.resolve().then(() => this.options.refreshInPlace!()).then(
+        result => {
+          if (this.currentAttemptId !== attemptId) return;
+          if (result.ok) {
+            this.options.diagnostic?.("refreshed", { messageId: installedMessageId });
+            this.clear();
+            return;
+          }
+          if (result.outcome === "rolled-back" || result.outcome === "recovery-failed") {
+            const fallbackDetail = result.outcome === "recovery-failed"
+              ? "新版本启用失败，且旧版本恢复未完成，请点击重试或重启应用。"
+              : "新版本校验失败，已自动回退到当前版本。";
+            const detail = result.detail.trim() || fallbackDetail;
+            this.restartRequested = false;
+            this.current = {
+              schemaVersion: 1,
+              messageId: `${attemptId ?? installedMessageId}:failed`,
+              kind: "failed",
+              visible: true,
+              detail
+            };
+            this.publish();
+            this.options.diagnostic?.(
+              result.outcome === "recovery-failed" ? "refresh-recovery-failed" : "refresh-rolled-back",
+              { messageId: installedMessageId, error: detail }
+            );
+            return;
+          }
+          if (result.fallbackToRestart === true) {
+            this.options.diagnostic?.("restart-requested", { messageId: installedMessageId });
+            this.options.relaunch();
+            this.options.quit();
+            return;
+          }
+          const blockedReason = result.blockedReason?.trim() || "当前暂无法刷新，请稍后重试。";
+          this.restartRequested = false;
+          this.current = {
+            schemaVersion: 1,
+            messageId: installedMessageId,
+            kind: "installed",
+            visible: true,
+            activationMode: "refresh",
+            detail: blockedReason
+          };
+          this.publish();
+          this.options.diagnostic?.("refresh-blocked", { messageId: installedMessageId, error: blockedReason });
+        },
+        error => {
+          if (this.currentAttemptId !== attemptId) return;
+          const reason = error instanceof Error ? error.message : String(error);
+          this.restartRequested = false;
+          this.current = {
+            schemaVersion: 1,
+            messageId: installedMessageId,
+            kind: "installed",
+            visible: true,
+            activationMode: "refresh",
+            detail: "刷新未完成，请稍后重试或手动重启应用。"
+          };
+          this.publish();
+          this.options.diagnostic?.("refresh-blocked", { messageId: installedMessageId, error: reason });
+        }
+      );
+      return true;
+    }
     this.options.diagnostic?.("restart-requested", { messageId });
     this.options.relaunch();
     this.options.quit();
     return true;
+  }
+
+  private closeAllNativeNotifications(): void {
+    for (const [notification, messageId] of this.nativeNotifications) {
+      try { notification.close(); }
+      catch (error) { this.nativeNotificationFailed(messageId, error); }
+    }
+    this.nativeNotifications.clear();
   }
 
   private transition(attemptId: string, kind: RuntimeUpdateNoticeKind): RuntimeUpdateNoticeSnapshot {
@@ -164,7 +304,7 @@ export class RuntimeUpdateNoticeCoordinator {
     };
     this.publish();
     this.options.diagnostic?.(kind, { messageId: this.current.messageId });
-    this.showNativeNotificationIfNeeded(this.current);
+    this.showNativeNotificationIfNeeded(this.displaySnapshot(this.current));
     return this.displaySnapshot(this.current);
   }
 
@@ -177,6 +317,16 @@ export class RuntimeUpdateNoticeCoordinator {
       || !this.isCurrentHarnessPage(window.getCurrentUrl())
     ) return;
     window.send(RUNTIME_UPDATE_NOTICE_CHANGED_CHANNEL, this.displaySnapshot(this.current));
+  }
+
+  private publishNull(): void {
+    const window = this.options.getWindow();
+    if (
+      window === null
+      || window.isDestroyed()
+      || !this.isCurrentHarnessPage(window.getCurrentUrl())
+    ) return;
+    window.send(RUNTIME_UPDATE_NOTICE_CHANGED_CHANNEL, null);
   }
 
   private showNativeNotificationIfNeeded(snapshot: RuntimeUpdateNoticeSnapshot): void {
@@ -193,7 +343,7 @@ export class RuntimeUpdateNoticeCoordinator {
     try {
       notification = this.options.createNotification({
         title: this.options.applicationName ?? "arkme",
-        body: notificationBody(snapshot.kind)
+        body: notificationBody(snapshot.kind, snapshot.activationMode)
       });
     } catch (error) {
       this.nativeNotificationFailed(snapshot.messageId, error);
@@ -305,9 +455,17 @@ function sameOrigin(candidateUrl: string, expectedOrigin: string): boolean {
   }
 }
 
-function notificationBody(kind: RuntimeUpdateNoticeKind): string {
+function notificationBody(
+  kind: RuntimeUpdateNoticeKind,
+  activationMode?: RuntimeUpdateNoticeActivationMode
+): string {
   if (kind === "installing") return "已检测到新版，正在后台安装…";
-  if (kind === "installed") return "新版本已安装，重启后激活。";
+  if (kind === "refreshing") return "正在刷新至新版本…";
+  if (kind === "installed") {
+    return activationMode === "refresh"
+      ? "新版本已就绪，点击刷新即可生效。"
+      : "新版本已安装，重启后激活。";
+  }
   return "更新失败，当前版本可继续使用，下次启动自动重试。";
 }
 

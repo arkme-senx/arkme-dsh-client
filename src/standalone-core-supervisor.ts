@@ -1,15 +1,18 @@
-import { spawn, type ChildProcess } from "node:child_process";
+// PARITY_SPEC: docs/feature-parity/runtime-inplace-refresh.md
+import { execFile as nodeExecFile, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
+import { promisify } from "node:util";
 import { RotatingLog } from "./rotating-log.js";
-
 import { StartupProcessDiagnostics } from "./startup-process-diagnostics.js";
 
+const execFileAsync = promisify(nodeExecFile);
 const READY_PREFIX = "ARKME_STANDALONE_CORE_READY ";
 const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
 const STOP_TIMEOUT_MS = 3_000;
+const FORCE_STOP_TIMEOUT_MS = 3_000;
 
 export type DesktopDshEngineStatus =
   | "not-installed"
@@ -129,6 +132,101 @@ export interface StandaloneCoreReadyInfo {
   readonly port: number;
   readonly pid: number;
   readonly controlToken: string;
+  readonly supportsInPlaceRefresh: boolean;
+}
+
+export type StandaloneCoreBusyReason =
+  | "recording-sync"
+  | "recording-import"
+  | "realtime-dictation"
+  | "active-request";
+
+export class StandaloneCoreBusyError extends Error {
+  constructor(readonly reasons: readonly StandaloneCoreBusyReason[]) {
+    super(formatStandaloneCoreBusyReason(reasons));
+    this.name = "StandaloneCoreBusyError";
+  }
+}
+
+export type StandaloneCoreBusyStatus =
+  | { readonly status: "idle" }
+  | { readonly status: "busy"; readonly reasons: readonly StandaloneCoreBusyReason[] }
+  | { readonly status: "unsupported" }
+  | { readonly status: "error"; readonly reason: string };
+
+const VALID_BUSY_REASONS = new Set<StandaloneCoreBusyReason>([
+  "recording-sync",
+  "recording-import",
+  "realtime-dictation",
+  "active-request"
+]);
+
+export function formatStandaloneCoreBusyReason(reasons: readonly StandaloneCoreBusyReason[]): string {
+  const labels: string[] = [];
+  for (const reason of reasons) {
+    if (reason === "recording-sync") labels.push("录音笔同步");
+    else if (reason === "recording-import") labels.push("录音上传");
+    else if (reason === "realtime-dictation") labels.push("实时听写");
+    else if (reason === "active-request") labels.push("本地请求处理");
+  }
+  if (labels.length === 0) return "当前有进行中的本地任务，请完成后再刷新";
+  return `正在进行${labels.join("、")}，请完成后再刷新`;
+}
+
+/**
+ * Preserves query/hash route state on the standalone shell document across an
+ * in-place refresh while guaranteeing we never navigate to a non-shell path.
+ */
+export function resolveInPlaceRefreshUrl(
+  currentUrl: string,
+  currentOrigin: string | null,
+  nextOrigin: string
+): string {
+  const fallback = `${nextOrigin.replace(/\/+$/, "")}/`;
+  if (!currentUrl || currentOrigin === null) return fallback;
+  try {
+    const parsed = new URL(currentUrl);
+    if (parsed.origin !== currentOrigin) return fallback;
+    if (
+      (parsed.pathname === "/" || parsed.pathname === "/index.html")
+      && parsed.searchParams.get("arkme-harness-embed") !== "1"
+    ) {
+      return `${nextOrigin.replace(/\/+$/, "")}${parsed.pathname}${parsed.search}${parsed.hash}`;
+    }
+    return fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export type StandaloneLaunchNavigationMode = "load" | "reload" | "hash-then-reload";
+
+/**
+ * Determines how Electron should navigate `mainWindow` to `targetUrl` after
+ * launching a fresh Standalone Core. Chromium treats `loadURL()` to the exact
+ * same document URL (especially with a `#hash`) as a same-document fragment
+ * no-op and never reloads the updated `standalone-shell.js` bundle; using
+ * `reloadIgnoringCache()` guarantees a full document fetch from the new Core.
+ */
+export function resolveStandaloneLaunchNavigationMode(
+  currentUrl: string,
+  targetUrl: string,
+  rendererCrashed = false
+): StandaloneLaunchNavigationMode {
+  if (rendererCrashed) return "load";
+  try {
+    const curr = new URL(currentUrl);
+    const next = new URL(targetUrl);
+    if (curr.origin !== next.origin || curr.pathname !== next.pathname || curr.search !== next.search) {
+      return "load";
+    }
+    if (curr.hash === next.hash) {
+      return "reload";
+    }
+    return next.hash !== "" ? "hash-then-reload" : "load";
+  } catch {
+    return "load";
+  }
 }
 
 export interface StandaloneCoreSupervisorConfig {
@@ -137,6 +235,8 @@ export interface StandaloneCoreSupervisorConfig {
   readonly environment: "prod" | "test";
   readonly dshHome: string;
   readonly logPath: string;
+  /** Optional loopback port to reuse across in-place refreshes (falls back to ephemeral port if busy). */
+  readonly preferredPort?: number;
   readonly inheritedEnv?: NodeJS.ProcessEnv;
   readonly directoryPickerBridge?: { readonly url: string; readonly token: string };
   readonly desktopCapabilityBridge?: {
@@ -146,6 +246,8 @@ export interface StandaloneCoreSupervisorConfig {
     deactivateSession(sessionId: string): void;
   };
   readonly startupTimeoutMs?: number;
+  readonly stopTimeoutMs?: number;
+  readonly forceStopTimeoutMs?: number;
   readonly onExit?: (details: { code: number | null; signal: NodeJS.Signals | null }) => void;
 }
 
@@ -166,13 +268,14 @@ export function hasStandaloneCoreBundle(arkmePluginPath: string): boolean {
 
 export function parseStandaloneCoreReadyLine(
   line: string
-): { url: string; port: number; pid: number } | undefined {
+): { url: string; port: number; pid: number; supportsInPlaceRefresh: boolean } | undefined {
   if (!line.startsWith(READY_PREFIX)) return undefined;
   try {
     const parsed = JSON.parse(line.slice(READY_PREFIX.length)) as {
       url?: unknown;
       port?: unknown;
       pid?: unknown;
+      inPlaceRefresh?: unknown;
     };
     if (
       typeof parsed.url !== "string"
@@ -183,7 +286,12 @@ export function parseStandaloneCoreReadyLine(
     ) {
       return undefined;
     }
-    return { url: parsed.url, port: parsed.port, pid: parsed.pid };
+    return {
+      url: parsed.url,
+      port: parsed.port,
+      pid: parsed.pid,
+      supportsInPlaceRefresh: parsed.inPlaceRefresh === true
+    };
   } catch {
     return undefined;
   }
@@ -200,11 +308,17 @@ export class StandaloneCoreSupervisor {
   private readyInfo: StandaloneCoreReadyInfo | null = null;
   private desktopBridgeSessionId: string | undefined;
   private stopping = false;
+  private stopPromise: Promise<void> | null = null;
+  private conditionalStopPromise: Promise<void> | null = null;
 
   constructor(private readonly config: StandaloneCoreSupervisorConfig) {}
 
   get info(): StandaloneCoreReadyInfo | null {
     return this.readyInfo;
+  }
+
+  get hasUnexitedChild(): boolean {
+    return this.child !== null && !hasChildExited(this.child);
   }
 
   async start(): Promise<StandaloneCoreReadyInfo> {
@@ -223,12 +337,21 @@ export class StandaloneCoreSupervisor {
       this.desktopBridgeSessionId = bridgeSessionId;
     }
 
+    const preferredPort = this.config.preferredPort;
+    const validPreferredPort = preferredPort !== undefined
+      && Number.isSafeInteger(preferredPort)
+      && preferredPort > 0
+      && preferredPort <= 65_535
+      ? preferredPort
+      : undefined;
+
     const env: NodeJS.ProcessEnv = {
       ...(this.config.inheritedEnv ?? process.env),
       ELECTRON_RUN_AS_NODE: "1",
       DSH_HOME: this.config.dshHome,
       ARKME_CORE_ENV: this.config.environment,
       ARKME_CORE_CONTROL_TOKEN: controlToken,
+      ...(validPreferredPort === undefined ? {} : { ARKME_CORE_PREFERRED_PORT: String(validPreferredPort) }),
       ...(this.config.directoryPickerBridge === undefined ? {} : {
         ARKME_DIRECTORY_PICKER_BRIDGE_URL: this.config.directoryPickerBridge.url,
         ARKME_DIRECTORY_PICKER_BRIDGE_TOKEN: this.config.directoryPickerBridge.token
@@ -296,7 +419,8 @@ export class StandaloneCoreSupervisor {
               origin: new URL(parsed.url).origin,
               port: parsed.port,
               pid: parsed.pid,
-              controlToken
+              controlToken,
+              supportsInPlaceRefresh: parsed.supportsInPlaceRefresh
             };
             this.readyInfo = info;
             resolve(info);
@@ -362,34 +486,173 @@ export class StandaloneCoreSupervisor {
     }
   }
 
-  async stop(): Promise<void> {
-    this.stopping = true;
-    const child = this.child;
-    this.child = null;
-    this.readyInfo = null;
-    this.deactivateBridge();
-
-    if (child !== null && child.exitCode === null && !child.killed) {
-      await new Promise<void>(resolve => {
-        let done = false;
-        const finish = () => {
-          if (done) return;
-          done = true;
-          clearTimeout(forceKill);
-          resolve();
-        };
-        const forceKill = setTimeout(() => {
-          try { child.kill("SIGKILL"); } catch { /* ignore */ }
-          finish();
-        }, STOP_TIMEOUT_MS);
-        child.once("exit", finish);
-        try {
-          child.kill("SIGTERM");
-        } catch {
-          finish();
-        }
+  async getBusyStatus(timeoutMs = 1_500): Promise<StandaloneCoreBusyStatus> {
+    const info = this.readyInfo;
+    if (info === null) return { status: "error", reason: "Standalone core is not running" };
+    try {
+      const response = await fetch(`${info.origin}/_arkme-core/busy-status`, {
+        method: "GET",
+        headers: {
+          "x-arkme-core-control-token": info.controlToken
+        },
+        signal: AbortSignal.timeout(timeoutMs)
       });
+      if (response.status === 404) {
+        return { status: "unsupported" };
+      }
+      if (!response.ok) {
+        return { status: "error", reason: `HTTP ${String(response.status)}` };
+      }
+      const payload = await response.json() as { ok?: unknown; busy?: unknown; reasons?: unknown } | null;
+      if (
+        payload === null
+        || typeof payload !== "object"
+        || payload.ok !== true
+        || typeof payload.busy !== "boolean"
+        || !Array.isArray(payload.reasons)
+      ) {
+        return { status: "error", reason: "Malformed busy-status payload" };
+      }
+      const reasons = payload.reasons.filter((item): item is StandaloneCoreBusyReason => (
+        typeof item === "string" && VALID_BUSY_REASONS.has(item as StandaloneCoreBusyReason)
+      ));
+      if (payload.busy || reasons.length > 0) {
+        return { status: "busy", reasons };
+      }
+      return { status: "idle" };
+    } catch (error) {
+      return {
+        status: "error",
+        reason: error instanceof Error ? error.message : String(error)
+      };
     }
+  }
+
+  stop(options?: { onlyIfIdle?: boolean }): Promise<void> {
+    if (this.stopPromise !== null) return this.stopPromise;
+    if (options?.onlyIfIdle === true) {
+      if (this.conditionalStopPromise !== null) return this.conditionalStopPromise;
+      const task = this.performStop(true).finally(() => {
+        if (this.conditionalStopPromise === task) this.conditionalStopPromise = null;
+      });
+      this.conditionalStopPromise = task;
+      return task;
+    }
+    const pendingConditional = this.conditionalStopPromise;
+    const task = (async () => {
+      if (pendingConditional !== null) {
+        await pendingConditional.catch(() => undefined);
+      }
+      await this.performStop(false);
+    })().finally(() => {
+      if (this.stopPromise === task) this.stopPromise = null;
+    });
+    this.stopPromise = task;
+    return task;
+  }
+
+  private async performStop(onlyIfIdle: boolean): Promise<void> {
+    const child = this.child;
+    const info = this.readyInfo;
+
+    const stopTimeoutMs = this.config.stopTimeoutMs ?? STOP_TIMEOUT_MS;
+    const forceStopTimeoutMs = this.config.forceStopTimeoutMs ?? FORCE_STOP_TIMEOUT_MS;
+
+    if (child !== null && !hasChildExited(child)) {
+      let httpShutdownAccepted = false;
+      if (onlyIfIdle) {
+        if (info === null) {
+          throw new Error("Standalone core is not ready for conditional shutdown");
+        }
+        let response: Response;
+        try {
+          response = await fetch(`${info.origin}/_arkme-core/shutdown`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-arkme-core-control-token": info.controlToken
+            },
+            body: JSON.stringify({ onlyIfIdle: true }),
+            signal: AbortSignal.timeout(Math.min(1_500, Math.max(50, stopTimeoutMs)))
+          });
+        } catch (error) {
+          if (!hasChildExited(child)) {
+            throw error instanceof Error ? error : new Error(String(error));
+          }
+          response = new Response(null, { status: 200 });
+        }
+        if (response.status === 409) {
+          const payload = await response.json().catch(() => null) as { reasons?: unknown } | null;
+          const reasons = Array.isArray(payload?.reasons)
+            ? payload.reasons.filter((item): item is StandaloneCoreBusyReason => (
+              typeof item === "string" && VALID_BUSY_REASONS.has(item as StandaloneCoreBusyReason)
+            ))
+            : [];
+          throw new StandaloneCoreBusyError(reasons);
+        }
+        if (!response.ok && !hasChildExited(child)) {
+          throw new Error(`Standalone core conditional shutdown rejected with HTTP ${String(response.status)}`);
+        }
+        if (response.ok && !hasChildExited(child)) {
+          const payload = await response.json().catch(() => null) as { ok?: unknown; shuttingDown?: unknown } | null;
+          if (payload?.ok !== true || payload?.shuttingDown !== true) {
+            throw new Error("Standalone core conditional shutdown returned unexpected acknowledgement");
+          }
+        }
+        httpShutdownAccepted = true;
+        this.stopping = true;
+        this.deactivateBridge();
+      } else {
+        this.stopping = true;
+        this.deactivateBridge();
+        if (info !== null && info.supportsInPlaceRefresh) {
+          try {
+            const response = await fetch(`${info.origin}/_arkme-core/shutdown`, {
+              method: "POST",
+              headers: {
+                "x-arkme-core-control-token": info.controlToken
+              },
+              signal: AbortSignal.timeout(Math.min(1_500, Math.max(50, stopTimeoutMs)))
+            });
+            if (response.ok) {
+              const payload = await response.json().catch(() => null) as { ok?: unknown; shuttingDown?: unknown } | null;
+              httpShutdownAccepted = payload?.ok === true && payload?.shuttingDown === true;
+            }
+          } catch {
+            httpShutdownAccepted = false;
+          }
+        }
+      }
+
+      if (!httpShutdownAccepted && !hasChildExited(child) && process.platform !== "win32") {
+        try { child.kill("SIGTERM"); } catch { /* ignore */ }
+      }
+
+      let exited = await waitForChildExit(
+        child,
+        httpShutdownAccepted || process.platform !== "win32" ? stopTimeoutMs : 50
+      );
+
+      if (!exited && !hasChildExited(child)) {
+        if (process.platform === "win32" && child.pid !== undefined) {
+          await execFileAsync("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"]).catch(() => undefined);
+        }
+        try { child.kill("SIGKILL"); } catch { /* ignore */ }
+        exited = await waitForChildExit(child, forceStopTimeoutMs);
+        if (!exited && !hasChildExited(child)) {
+          // Process was force-killed and is no longer healthy/ready, while child handle
+          // stays intact so callers can retry stop() and refuse concurrent fallback boot.
+          if (this.readyInfo === info) this.readyInfo = null;
+          throw new Error(`Arkme standalone core process ${String(child.pid ?? "unknown")} did not exit after force stop`);
+        }
+      }
+    } else {
+      this.stopping = true;
+      this.deactivateBridge();
+    }
+
+    if (this.child === child) this.child = null;
+    if (this.readyInfo === info) this.readyInfo = null;
 
     const log = this.log;
     this.log = null;
@@ -406,4 +669,25 @@ export class StandaloneCoreSupervisor {
     this.desktopBridgeSessionId = undefined;
     this.config.desktopCapabilityBridge?.deactivateSession(sessionId);
   }
+}
+
+function hasChildExited(child: ChildProcess): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
+function waitForChildExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
+  if (hasChildExited(child)) return Promise.resolve(true);
+  return new Promise<boolean>(resolve => {
+    let settled = false;
+    const finish = (exited: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.off("exit", onExit);
+      resolve(exited);
+    };
+    const onExit = () => { finish(true); };
+    const timer = setTimeout(() => { finish(hasChildExited(child)); }, Math.max(1, timeoutMs));
+    child.once("exit", onExit);
+  });
 }
