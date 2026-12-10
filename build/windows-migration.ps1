@@ -1691,6 +1691,31 @@ function Get-NsisFailureDiagnostic {
   } catch { return '' }
 }
 
+function Get-InstallerExecutionDiagnostic {
+  # Observe this reporting helper, not the earlier NSIS process or failed API.
+  # Local token/CLR queries only: no paths, account names or external probes.
+  try {
+    $elevated=$null
+    try {
+      $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
+      try {
+        $principal=New-Object Security.Principal.WindowsPrincipal($identity)
+        $elevated=$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+      } finally { $identity.Dispose() }
+    } catch {}
+    $actions=@('Check','Prepare','Apply','Commit','Finalize','Rollback','UpdateCheck','Report')
+    $data=[ordered]@{
+      action=$(if($Action -cin $actions){$Action}else{'unknown'})
+      scope=$(if($Scope -cin @('current','all')){$Scope}else{'unknown'})
+      elevated=$elevated
+      process64Bit=[Environment]::Is64BitProcess
+      os64Bit=[Environment]::Is64BitOperatingSystem
+      nsisContextProvided=![string]::IsNullOrWhiteSpace($NsisPhase)
+    }
+    return ('[installer-context] '+($data|ConvertTo-Json -Compress))
+  } catch { return '' }
+}
+
 # Best-effort diagnostics. Never throw through an installer/rollback boundary.
 function Protect-InstallerDiagnosticText([string]$Text,[int]$Limit=12000) {
   $rules=@(
@@ -1785,8 +1810,9 @@ function Complete-InstallerDiagnostic([string]$Result,[string]$Recovery,[string]
     }
     if($Result -eq 'failure'){
       $nsisDiagnostic=Get-NsisFailureDiagnostic
+      $executionDiagnostic=Get-InstallerExecutionDiagnostic
       $recoveryDiagnostic='[installer-recovery] '+($script:MigrationRecoveryDiagnostic|ConvertTo-Json -Compress)
-      $diagnosticLog=(@($nsisDiagnostic,$script:MigrationProcessFailureDiagnostic,$script:MigrationExitFailureDiagnostic,$recoveryDiagnostic,$diagnosticLog) | Where-Object {$_}) -join "`n"
+      $diagnosticLog=(@($nsisDiagnostic,$script:MigrationProcessFailureDiagnostic,$script:MigrationExitFailureDiagnostic,$recoveryDiagnostic,$executionDiagnostic,$diagnosticLog) | Where-Object {$_}) -join "`n"
     }
     $report=[ordered]@{schema=1;event_id=[guid]::NewGuid().ToString('N');platform='windows';os_version=[Environment]::OSVersion.Version.ToString();architecture='x64';version=[string]$meta.version;build=[long]$meta.versionCode;stage=$Action;result=$Result;error_code=$code;recovery=$Recovery;scope=$Scope;elapsed_ms=$Elapsed;details=$Details;log=$diagnosticLog}
     $directory=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Jiwo Installer Reports'

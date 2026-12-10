@@ -46,14 +46,22 @@ try {
   Set-Content -LiteralPath $worker -Value $source -Encoding UTF8
   $env:JIWO_CANCEL_FIXTURE=$case.name
   $arguments=@('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$worker,'-Action',$case.action,'-Destination',$directory)
+  if ($case.name -eq 'real-report') {$arguments+=@('-Scope','all')}
   if ($case.context) {$arguments+=@('-FailureContext',$case.context)}
-  $process=Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentList ($arguments | ForEach-Object {'"'+$_+'"'}) -Wait -PassThru -RedirectStandardOutput (Join-Path $directory 'output.log') -RedirectStandardError (Join-Path $directory 'error.log')
+  $process=Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList ($arguments | ForEach-Object {'"'+$_+'"'}) -Wait -PassThru -RedirectStandardOutput (Join-Path $directory 'output.log') -RedirectStandardError (Join-Path $directory 'error.log')
   if ($process.ExitCode -ne $case.code) {throw "$($case.name): expected exit $($case.code), got $($process.ExitCode); $directory"}
   $sent=Join-Path $directory 'sent.jsonl'
   $reports=@()
   if(Test-Path $sent){$reports=@(Get-Content $sent | ForEach-Object {$_ | ConvertFrom-Json})}
   if($reports.Count -ne $case.reports){throw "$($case.name): unexpected upload count $($reports.Count); $directory"}
   foreach($report in $reports){if($report.result -ne 'failure' -or $report.error_code -ne 'INSTALL_FAILED'){throw 'Actual failure was classified as cancellation'}}
+  if($case.name -eq 'real-report') {
+   $lines=@($reports[0].log -split "`n"|Where-Object { $_.StartsWith('[installer-context] ') })
+   if($lines.Count -ne 1){throw 'Report-only execution context missing'}
+   $context=$lines[0].Substring('[installer-context] '.Length)|ConvertFrom-Json
+   if($context.action -ne 'Report' -or $context.scope -ne 'all' -or $context.process64Bit -ne [Environment]::Is64BitProcess -or $context.elevated -isnot [bool] -or $context.nsisContextProvided){throw 'Report-only execution context incorrect'}
+   Write-Output ('Report context: '+($context|ConvertTo-Json -Compress))
+  }
   if($case.name -in @('real-rollback','no-journal','rollback-failure')) {
    $line=@($reports[0].log -split "`n"|Where-Object { $_.StartsWith('[installer-recovery] ') })[0]
    $observed=$line.Substring('[installer-recovery] '.Length)|ConvertFrom-Json
