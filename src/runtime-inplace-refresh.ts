@@ -69,6 +69,7 @@ export interface InPlaceRuntimeRefreshPorts<TRuntime, TRelease extends InPlaceRe
   isDshEngineStarting(): boolean;
   hasOpenLongArticleWindows(): boolean;
   hasOpenConversationWindows(): boolean;
+  hasOpenMiniAppWindows?(): boolean;
   isCallWindowVisible(): boolean;
   getPageState(): RuntimeRefreshPageState;
   acquireRendererRefreshGuard(): Promise<RendererRefreshGuardResult>;
@@ -191,6 +192,9 @@ export async function executeInPlaceRuntimeRefresh<TRuntime, TRelease extends In
     }
     if (ports.hasOpenConversationWindows()) {
       return { ok: false, outcome: "blocked", blockedReason: "请先关闭独立会话窗口后再刷新" };
+    }
+    if (ports.hasOpenMiniAppWindows?.()) {
+      return { ok: false, outcome: "blocked", blockedReason: "请先关闭小程序窗口后再刷新" };
     }
     if (ports.isCallWindowVisible()) {
       return { ok: false, outcome: "blocked", blockedReason: "请先结束当前通话后再刷新" };
@@ -348,6 +352,10 @@ export async function executeInPlaceRuntimeRefresh<TRuntime, TRelease extends In
       if (ports.hasOpenConversationWindows()) {
         ports.restoreDshIdleAfterAbortedStop();
         return earlyAbort("请先关闭独立会话窗口后再刷新");
+      }
+      if (ports.hasOpenMiniAppWindows?.()) {
+        ports.restoreDshIdleAfterAbortedStop();
+        return earlyAbort("请先关闭小程序窗口后再刷新");
       }
       if (ports.isCallWindowVisible()) {
         ports.restoreDshIdleAfterAbortedStop();

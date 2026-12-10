@@ -133,6 +133,13 @@ app.whenReady().then(async () => {
         && typeof window.arkmeDesktopEngine?.restart === "function"
         && typeof window.arkmeDesktopEngine?.repairSafeMode === "function"
         && typeof window.arkmeDesktopEngine?.setLazy === "function",
+      miniAppBridgeFrozen: Object.isFrozen(window.arkmeMiniApp),
+      miniAppBridgeVersion: window.arkmeMiniApp?.version,
+      miniAppBridgeControlsAvailable: typeof window.arkmeMiniApp?.open === "function"
+        && typeof window.arkmeMiniApp?.focusExisting === "function"
+        && typeof window.arkmeMiniApp?.context === "function"
+        && typeof window.arkmeMiniApp?.setBounds === "function"
+        && typeof window.arkmeMiniApp?.prefillArko === "function",
     })`);
     if (
       !result.present
@@ -157,6 +164,9 @@ app.whenReady().then(async () => {
       || result.desktopEngineState?.upright !== true
       || result.desktopEngineState?.status !== "idle"
       || !result.desktopEngineControlsAvailable
+      || !result.miniAppBridgeFrozen
+      || result.miniAppBridgeVersion !== 1
+      || !result.miniAppBridgeControlsAvailable
     ) {
       const details = preloadErrors.length > 0 ? `\n${preloadErrors.join("\n")}` : "";
       throw new Error(`Arkme desktop capability was not exposed: ${JSON.stringify(result)}${details}`);

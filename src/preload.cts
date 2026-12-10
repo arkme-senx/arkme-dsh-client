@@ -1243,4 +1243,41 @@ if (window.top === window) {
     repairSafeMode: () => ipcRenderer.invoke(enginePrefix + "repair-safe-mode"),
     setLazy: (lazy: boolean) => ipcRenderer.invoke(enginePrefix + "set-lazy", lazy === true)
   }));
+
+  // Dedicated, versioned miniapp window bridge; never expose generic IPC to web content.
+  const miniAppPrefix = "arkme-miniapp:";
+  contextBridge.exposeInMainWorld("arkmeMiniApp", Object.freeze({
+    version: 1,
+    account: (account: string | null) => ipcRenderer.invoke(miniAppPrefix + "account", account),
+    focusExisting: (accountKey: string, windowKey: string, expectedSessionId?: string) =>
+      ipcRenderer.invoke(miniAppPrefix + "focus-existing", accountKey, windowKey, expectedSessionId),
+    open: (target: unknown) => ipcRenderer.invoke(miniAppPrefix + "open", target),
+    context: () => ipcRenderer.invoke(miniAppPrefix + "context"),
+    active: () => ipcRenderer.invoke(miniAppPrefix + "active"),
+    visitStarted: (info: unknown) => ipcRenderer.invoke(miniAppPrefix + "visit-started", info),
+    setTitle: (title: string) => ipcRenderer.invoke(miniAppPrefix + "set-title", title),
+    setBounds: (bounds: unknown) => ipcRenderer.invoke(miniAppPrefix + "set-bounds", bounds),
+    prefillArko: (prompt: string) => ipcRenderer.invoke(miniAppPrefix + "prefill-arko", prompt),
+    close: () => ipcRenderer.invoke(miniAppPrefix + "close"),
+    onContextChanged: (listener: (value: unknown) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, value: unknown) => listener(value);
+      ipcRenderer.on(miniAppPrefix + "context-changed", handler);
+      return () => { ipcRenderer.removeListener(miniAppPrefix + "context-changed", handler); };
+    },
+    onInvalidated: (listener: () => void) => {
+      const handler = () => listener();
+      ipcRenderer.on(miniAppPrefix + "invalidated", handler);
+      return () => { ipcRenderer.removeListener(miniAppPrefix + "invalidated", handler); };
+    },
+    onPrefillArko: (listener: (value: unknown) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, value: unknown) => listener(value);
+      ipcRenderer.on(miniAppPrefix + "prefill-arko", handler);
+      return () => { ipcRenderer.removeListener(miniAppPrefix + "prefill-arko", handler); };
+    },
+    onClosed: (listener: (value: unknown) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, value: unknown) => listener(value);
+      ipcRenderer.on(miniAppPrefix + "closed", handler);
+      return () => { ipcRenderer.removeListener(miniAppPrefix + "closed", handler); };
+    },
+  }));
 }

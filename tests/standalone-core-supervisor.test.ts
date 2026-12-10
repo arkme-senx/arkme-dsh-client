@@ -341,6 +341,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
       deferredAccountScopeRelaunch: false,
       holdCandidateNavigation: false,
       longArticleWindows: { size: 0 },
+        miniAppWindows: { size: 0, setAccount: vi.fn(), closeAll: vi.fn() },
       conversationWindows: { prepareToClose: vi.fn(async () => undefined) },
       desktopSessionSelection: { invalidate: vi.fn(), flush: vi.fn(async () => undefined) },
       app: { getPath: () => "/tmp/user-data" },
@@ -610,6 +611,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
       deferredAccountScopeRelaunch: false,
       holdCandidateNavigation: false,
       longArticleWindows: { size: 0 },
+        miniAppWindows: { size: 0, setAccount: vi.fn(), closeAll: vi.fn() },
       conversationWindows: { prepareToClose: vi.fn(async () => undefined), flush: vi.fn(async () => undefined) },
       desktopSessionSelection: { invalidate: vi.fn(), flush: vi.fn(async () => undefined) },
       accountScopeStore: { launch: vi.fn(async () => ({ dshHome: "/tmp/new", logPath: "/tmp/new.log" })) },
@@ -768,6 +770,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
       deferredAccountScopeRelaunch: false,
       holdCandidateNavigation: false,
       longArticleWindows: { size: 0 },
+        miniAppWindows: { size: 0, setAccount: vi.fn(), closeAll: vi.fn() },
       conversationWindows: { prepareToClose: vi.fn(async () => undefined), flush: vi.fn(async () => undefined) },
       desktopSessionSelection: { invalidate: vi.fn(), flush: vi.fn(async () => undefined) },
       app: { getPath: () => userDataPath },
@@ -904,6 +907,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
           desktopCapabilityBridge: { close: vi.fn(async () => undefined) },
           harnessCookieInstaller: { idle: vi.fn(async () => undefined) },
           longArticleWindows: { size: 0 },
+        miniAppWindows: { size: 0, setAccount: vi.fn(), closeAll: vi.fn() },
           conversationWindows: { prepareToClose: vi.fn(async () => undefined) },
           desktopSessionSelection: { invalidate: vi.fn(), flush: vi.fn(async () => undefined) },
           desktopDshEngineState: { upright: mode, status: "ready", lazy: false },
@@ -2564,6 +2568,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         activeHarnessOrigin: shellOrigin,
         mainWindow: { isDestroyed: () => false, webContents: { id: 18, isCrashed: () => false } },
         longArticleWindows: { size: 0 },
+        miniAppWindows: { size: 0, setAccount: vi.fn(), closeAll: vi.fn() },
         harnessCookieInstaller: { idle: vi.fn(async () => undefined) },
         desktopSessionSelection: { invalidate: vi.fn(), flush: vi.fn(async () => undefined) },
         conversationWindows: { prepareToClose: vi.fn(async () => undefined) },
@@ -2623,6 +2628,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
       if (trigger === "quit") {
         expect(r8Ctx.appExitRequested).toBe(true);
         expect(r8Ctx.conversationQuitPrepared).toBe(true);
+        expect((r8Ctx.miniAppWindows as { closeAll: ReturnType<typeof vi.fn> }).closeAll).toHaveBeenCalledOnce();
       } else {
         expect(launchCalls).toBe(2);
         expect((r8Ctx.desktopDshEngineState as { status: string }).status).toBe("ready");

@@ -466,6 +466,7 @@ describe("in-place runtime refresh transactions", () => {
       { name: "DSH engine starting", overrides: { isDshEngineStarting: () => true }, expectReasonContains: "本地引擎正在启动" },
       { name: "long article window open", overrides: { hasOpenLongArticleWindows: () => true }, expectReasonContains: "长文窗口" },
       { name: "conversation window open (P2 #8)", overrides: { hasOpenConversationWindows: () => true }, expectReasonContains: "独立会话窗口" },
+      { name: "miniapp window open", overrides: { hasOpenMiniAppWindows: () => true }, expectReasonContains: "小程序窗口" },
       { name: "call window visible", overrides: { isCallWindowVisible: () => true }, expectReasonContains: "当前通话" },
       {
         name: "page state unknown fail-closed (R4)",

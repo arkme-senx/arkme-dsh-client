@@ -64,6 +64,7 @@ import { ConversationDraftSaveError, installConversationWindowIpc } from './conv
 import { installAttachmentPreviewNative } from "./attachment-preview-native.js";
 import { installDayReviewConfirmationWindow } from "./day-review-confirmation-window.js";
 import { installLongArticleWindowIpc } from "./long-article-window-ipc.js";
+import { installMiniAppWindowIpc } from "./miniapp-window-ipc.js";
 import { DesktopSessionSelection } from "./session-selection.js";
 import { DesktopRecordingFiles, type RecordingFilesContext } from './recording-import-files.js';
 import { NativeRecordingPicker } from './recording-file-picker.js';
@@ -1240,6 +1241,7 @@ async function stopHarnessForExit(): Promise<void> {
   desktopSessionSelection.invalidate();
   await desktopSessionSelection.flush();
   appExitRequested = true;
+  miniAppWindows.closeAll();
   runtimeRefreshAbort?.abort();
   const pendingRefresh = runtimeRefreshInFlight;
   if (pendingRefresh !== null) {
@@ -2390,6 +2392,7 @@ async function performApplyStagedRuntimeInPlace(signal: AbortSignal): Promise<Ru
     isDshEngineStarting: () => dshEngineStartPromise !== null || desktopDshEngineState.status === "starting",
     hasOpenLongArticleWindows: () => longArticleWindows.size > 0,
     hasOpenConversationWindows: () => conversationWindows.size > 0,
+    hasOpenMiniAppWindows: () => miniAppWindows.size > 0,
     isCallWindowVisible: () => callWindow.isVisible(),
     getPageState: () => rendererRuntimePageState,
     acquireRendererRefreshGuard: () => requestRendererRefreshGuard("acquire"),
@@ -3102,7 +3105,13 @@ async function attestDesktopAccountScope(
     // the actual rename, including recovery after commit but before migration.
     const result = await store.reconcile(identity, {deferLegacyMigration: true, relaunchOnAccountClaim: process.env.ARKME_LOCAL_SESSION_TAKEOVER === "1"});
     if (runtimeRefreshActive) throw new Error("正在刷新运行环境，请稍后再切换账号");
-    if (result.status !== "ready") await renderAccountScopeWaiting();
+    if (result.status !== "ready") {
+      if (typeof miniAppWindows !== "undefined") {
+        miniAppWindows.setAccount(null);
+        miniAppWindows.closeAll();
+      }
+      await renderAccountScopeWaiting();
+    }
     if (runtimeRefreshActive) throw new Error("正在刷新运行环境，请稍后再切换账号");
     activeAccountScope = result.launch;
     accountScopeReady = result.status === "ready";
@@ -3130,6 +3139,10 @@ async function prepareDesktopAccountScope(
     return await accountScopeTransitions.prepare(identity, {
       enter: async () => {
         if (runtimeRefreshActive) throw new Error("正在刷新运行环境，请稍后再切换账号");
+        if (typeof miniAppWindows !== "undefined") {
+          miniAppWindows.setAccount(null);
+          miniAppWindows.closeAll();
+        }
         await renderAccountScopeWaiting();
         accountScopeReady = false;
       },
@@ -3158,6 +3171,12 @@ async function commitDesktopAccountScope(
     const result = await store.reconcile(transition.identity, {deferLegacyMigration: true, relaunchOnAccountClaim: process.env.ARKME_LOCAL_SESSION_TAKEOVER === "1"});
     if (runtimeRefreshActive) throw new Error("正在刷新运行环境，请稍后再切换账号");
     accountScopeTransitions.complete(transitionRef);
+    if (transition.identity.kind === "guest" || result.status !== "ready") {
+      if (typeof miniAppWindows !== "undefined") {
+        miniAppWindows.setAccount(null);
+        miniAppWindows.closeAll();
+      }
+    }
     if (transition.identity.kind === "guest" && desktopDeviceLock?.snapshot().sessionEnded) await desktopDeviceLock.completeLocalLogout();
     activeAccountScope = result.launch;
     accountScopeReady = result.status === "ready";
@@ -3192,6 +3211,10 @@ async function revealAttestedHarness(): Promise<void> {
 }
 
 async function renderAccountScopeWaiting(): Promise<void> {
+  if (typeof miniAppWindows !== "undefined") {
+    miniAppWindows.setAccount(null);
+    miniAppWindows.closeAll();
+  }
   if (uprightShellMode) return;
   if (activeHarnessOrigin !== null) await conversationWindows.prepareToClose();
   desktopSessionSelection.invalidate();
@@ -3234,6 +3257,10 @@ async function switchAccountScopeRuntime(): Promise<void> {
   standaloneCoreCrashRecovery.reset();
   dshProfileRecoveredScope = null;
   await conversationWindows.flush();
+  if (typeof miniAppWindows !== "undefined") {
+    miniAppWindows.setAccount(null);
+    miniAppWindows.closeAll();
+  }
   desktopSessionSelection.invalidate();
   const store = accountScopeStore;
   if (store === null || activeLaunchRuntime === null) throw new Error("DSH account scope runtime is unavailable");
@@ -4195,6 +4222,21 @@ const longArticleWindows = installLongArticleWindowIpc({
   preload: () => resolveArkmePreloadPath(moduleDirectory, app.isPackaged, process.resourcesPath),
 });
 
+const miniAppWindows = installMiniAppWindowIpc({
+  conversationSender: id => conversationWindows.isActive(id),
+  main: () => mainWindow,
+  origin: () => activeHarnessOrigin,
+  scope: () => JSON.stringify([activeHarnessOrigin, activeAccountScope?.dshHome, accountScopeReady]),
+  preload: () => resolveArkmePreloadPath(moduleDirectory, app.isPackaged, process.resourcesPath),
+  appName: () => appName,
+  canOpen: () => {
+    if (appExitRequested) return { ok: false, reason: "应用正在退出，无法打开小程序" };
+    if (desktopDeviceLock?.protected === true) return { ok: false, reason: "设备已锁定，请解锁后再打开小程序" };
+    if (runtimeRefreshActive) return { ok: false, reason: "正在刷新运行环境，请稍后再试" };
+    return { ok: true };
+  },
+});
+
 ipcMain.on("arkme-session-selection:bootstrap", event => {
   event.returnValue = desktopSessionSelection.bootstrap(appUpdateSender(event));
 });
@@ -4486,6 +4528,9 @@ function createMainWindow(): void {
   mainWindow.on('closed', () => conversationWindows.closeAll());
   mainWindow.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => { if (mainFrame && !inPlace) conversationWindows.closeAll(); });
   mainWindow.webContents.on('render-process-gone', () => conversationWindows.closeAll());
+  mainWindow.on('closed', () => miniAppWindows.closeAll());
+  mainWindow.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => { if (mainFrame && !inPlace) miniAppWindows.closeAll(); });
+  mainWindow.webContents.on('render-process-gone', () => miniAppWindows.closeAll());
   installNavigationPolicy(mainWindow);
   registerMacWindowDragRegionReinstall(process.platform, mainWindow, error => {
     logDiagnostic("mac-window-drag-region-failed", error);
