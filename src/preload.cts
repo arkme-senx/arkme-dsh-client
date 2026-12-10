@@ -1289,6 +1289,15 @@ if (window.top === window) {
     getShortcut: () => ipcRenderer.invoke(arkoFloatPrefix + "shortcut-get"),
     setShortcut: (accelerator: string) => ipcRenderer.invoke(arkoFloatPrefix + "shortcut-set", accelerator),
     captureWindowPage: () => ipcRenderer.invoke(arkoFloatPrefix + "capture-page"),
+    probeLongPage: () => ipcRenderer.invoke(arkoFloatPrefix + "probe-long-page"),
+    captureLongPage: (options?: { maxScreens?: number; captureId?: string }) =>
+      ipcRenderer.invoke(arkoFloatPrefix + "capture-long-page", options),
+    abortLongPage: (captureId?: string) => ipcRenderer.invoke(arkoFloatPrefix + "abort-long-page", captureId),
+    onLongCaptureProgress: (listener: (progress: unknown) => void) => {
+      const handler = (_event: unknown, progress: unknown) => listener(progress);
+      ipcRenderer.on(arkoFloatPrefix + "long-capture-progress", handler);
+      return () => { ipcRenderer.removeListener(arkoFloatPrefix + "long-capture-progress", handler); };
+    },
     copyImage: (base64Png: string) => ipcRenderer.invoke(arkoFloatPrefix + "copy-image", base64Png),
     saveImage: (base64Png: string, suggestedName?: string) =>
       ipcRenderer.invoke(arkoFloatPrefix + "save-image", base64Png, suggestedName),
