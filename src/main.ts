@@ -62,6 +62,7 @@ import { ConversationDraftSaveError, installConversationWindowIpc } from './conv
 import { installAttachmentPreviewNative } from "./attachment-preview-native.js";
 import { installDayReviewConfirmationWindow } from "./day-review-confirmation-window.js";
 import { installLongArticleWindowIpc } from "./long-article-window-ipc.js";
+import { installArkoQuickWindow } from "./arko-quick-window.js";
 import { DesktopSessionSelection } from "./session-selection.js";
 import { DesktopRecordingFiles, type RecordingFilesContext } from './recording-import-files.js';
 import { NativeRecordingPicker } from './recording-file-picker.js';
@@ -1058,6 +1059,7 @@ function handleMainFrameDocumentNavigation(url: string): void {
 async function stopHarnessForExit(): Promise<void> {
   if (longArticleWindows.size > 0) throw new Error("请先保存并关闭长文窗口，再重试更新或退出");
   await conversationWindows.prepareToClose();
+  arkoQuickWindow.invalidate();
   desktopSessionSelection.invalidate();
   await desktopSessionSelection.flush();
   appExitRequested = true;
@@ -1541,6 +1543,7 @@ async function recoverUprightStandaloneCore(expectedRecoveryGeneration?: number)
     if (activeHarnessOrigin !== null) {
       // Drain unsaved drafts from any still-live editors while activeHarnessOrigin still authorizes them.
       await conversationWindows.prepareToClose();
+  arkoQuickWindow.invalidate();
     }
     if (appExitRequested || !uprightShellMode) return;
     if (!hasStandaloneCoreBundle(runtime.standalonePluginPath)) {
@@ -2131,6 +2134,7 @@ async function ensureBackgroundDshEngineStarted(): Promise<void> {
       if (coreNeedsSwitch) {
         if (activeHarnessOrigin !== null) {
           await conversationWindows.prepareToClose();
+  arkoQuickWindow.invalidate();
         }
         assertDshGenerationActive(generation);
         if (hasStandaloneCoreBundle(updatedStandalonePluginPath)) {
@@ -2353,6 +2357,7 @@ async function attestDesktopAccountScope(
   const store = accountScopeStore;
   if (store === null) throw new Error("DSH account scope store is unavailable");
   await conversationWindows.prepareToClose();
+  arkoQuickWindow.invalidate();
   // Reconciliation only plans legacy moves. The stopped-process relaunch owns
   // the actual rename, including recovery after commit but before migration.
   const result = await store.reconcile(identity, {deferLegacyMigration: true, relaunchOnAccountClaim: process.env.ARKME_LOCAL_SESSION_TAKEOVER === "1"});
@@ -2378,6 +2383,7 @@ async function prepareDesktopAccountScope(
     enter: async () => {
       await renderAccountScopeWaiting();
       accountScopeReady = false;
+      arkoQuickWindow.invalidate();
     },
     restore: async () => {
       accountScopeReady = previousReady;
@@ -3420,6 +3426,18 @@ const longArticleWindows = installLongArticleWindowIpc({
   preload: () => resolveArkmePreloadPath(moduleDirectory, app.isPackaged, process.resourcesPath),
 });
 
+const arkoQuickWindow = installArkoQuickWindow({
+  main: () => mainWindow,
+  origin: () => activeHarnessOrigin,
+  preload: () => resolveArkmePreloadPath(moduleDirectory, app.isPackaged, process.resourcesPath),
+  isBlocked: () => desktopDeviceLock?.protected === true || !accountScopeReady,
+  isAllowedWindow: id =>
+    desktopDeviceLock?.protected !== true
+    && accountScopeReady
+    && (id === mainWindow?.webContents.id || conversationWindows.isActive(id)),
+  onLog: (event, detail) => logDiagnostic(event, detail),
+});
+
 ipcMain.on("arkme-session-selection:bootstrap", event => {
   event.returnValue = desktopSessionSelection.bootstrap(appUpdateSender(event));
 });
@@ -3708,9 +3726,9 @@ function createMainWindow(): void {
   mainWindow.on('closed', () => callWindow.dispose());
   mainWindow.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => { if (mainFrame && !inPlace) callWindow.dispose(); });
   mainWindow.webContents.on('render-process-gone', () => callWindow.dispose());
-  mainWindow.on('closed', () => conversationWindows.closeAll());
-  mainWindow.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => { if (mainFrame && !inPlace) conversationWindows.closeAll(); });
-  mainWindow.webContents.on('render-process-gone', () => conversationWindows.closeAll());
+  mainWindow.on('closed', () => { conversationWindows.closeAll(); arkoQuickWindow.invalidate(); });
+  mainWindow.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => { if (mainFrame && !inPlace) { conversationWindows.closeAll(); arkoQuickWindow.invalidate(); } });
+  mainWindow.webContents.on('render-process-gone', () => { conversationWindows.closeAll(); arkoQuickWindow.invalidate(); });
   installNavigationPolicy(mainWindow);
   registerMacWindowDragRegionReinstall(process.platform, mainWindow, error => {
     logDiagnostic("mac-window-drag-region-failed", error);
@@ -4126,6 +4144,7 @@ function installApplicationMenu(): void {
               return;
             }
             await conversationWindows.prepareToClose();
+  arkoQuickWindow.invalidate();
             await controller?.retry();
           })
         },
@@ -4243,6 +4262,7 @@ async function handleAppAction(action: AppAction): Promise<void> {
 
 async function reloadCurrentRuntimeEnvironment(): Promise<void> {
   await conversationWindows.prepareToClose();
+  arkoQuickWindow.invalidate();
   const manager = runtimeManager;
   if (!app.isPackaged || masChannel || manager === null) {
     throw new Error("当前客户端没有可重置的运行环境");
