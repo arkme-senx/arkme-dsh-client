@@ -1,6 +1,7 @@
 // PARITY_SPEC: docs/feature-parity/on-demand-harness-install.md
 import { withStagingCleanup } from "./cleanup-diagnostics.js";
 import { randomUUID } from "node:crypto";
+import { renameSync } from "node:fs";
 import { access, lstat, mkdir, open, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
@@ -19,12 +20,14 @@ import {
 import {
   beginRuntimeCandidate,
   completeRuntimeCandidate,
+  completeSupersededRuntimeRelease,
   createEmptyRuntimeState,
   markRuntimeCandidateAttempted,
   parseRuntimeInstallState,
   quarantineRuntimeRelease,
   recordRuntimeLaunchFailure,
   rollbackRuntimeCandidate,
+  supersedeDeferredRuntimeCandidate,
   type RuntimeFailurePhase,
   type RuntimeFailureScope,
   type RuntimeInstallState
@@ -92,7 +95,8 @@ interface RuntimeManagerDependencies {
   installRelease: (
     manifest: ElectronRuntimeManifest,
     stagingPath: string,
-    progress?: (state: RuntimeInstallProgress) => void
+    progress?: (state: RuntimeInstallProgress) => void,
+    options?: { reuseHarnessFromReleasePath?: string }
   ) => Promise<void>;
   installPluginOnly?: (
     manifest: ElectronRuntimeManifest,
@@ -120,6 +124,13 @@ interface RuntimeManagerOptions extends RuntimeManagerDependencies {
   initialBaseline?: ElectronRuntimeManifest;
   readInitialBaseline?: () => Promise<ElectronRuntimeManifest | undefined>;
   profileRecoveryKey?: () => Promise<string>;
+  /**
+   * Returns true if this userData profile has previously committed a Harness
+   * runtime data container (e.g. `committed-containers.json`), allowing
+   * auto-recovery for existing Harness users whose `state.json` lost
+   * `harnessProvisioned` after clicking "重置环境" in v3.0.42.
+   */
+  hasHistoricalHarnessCommitment?: () => Promise<boolean>;
 }
 
 const RELEASE_ENVIRONMENT_RECEIPT = "runtime-environment.json";
@@ -213,6 +224,7 @@ export class ElectronRuntimeManager {
           const candidate = await this.resolveRelease(candidateId, true);
           await this.runStateCommit(async () => {
             if (candidate.harnessInstalled) state.harnessProvisioned = true;
+            delete state.candidateStandaloneVerified;
             await this.markProfileCandidateAttempted(state);
             await this.writeState(state);
           });
@@ -399,19 +411,44 @@ export class ElectronRuntimeManager {
       if (!/^[a-f0-9]{64}$/.test(recoveryKey)) throw new Error("Invalid Profile recovery key");
       if (state.profileRecoveryAttempts?.some(item => item.releaseId === candidate.releaseId && item.key === recoveryKey)) return "deferred";
     }
-    // Preserve an existing candidate even if the feed has advanced. This state
-    // snapshot may also predate a concurrent commit/rollback; never write it
-    // back or install a second candidate. A later check uses the settled state.
-    if (state.candidateReleaseId !== undefined) return "staged";
+    // Preserve an unlaunched candidate even if the feed has advanced. Only a
+    // candidate that already passed Standalone Core validation under
+    // `dshLazyMode` (awaiting a deferred Harness trial) may be superseded so
+    // non-DSH users can continue receiving newer plugin updates while keeping
+    // `activeReleaseId` as the verified full-Harness rollback baseline.
+    const canSupersedeDeferredCandidate = state.candidateReleaseId !== undefined
+      && state.candidateStandaloneVerified === true
+      && state.candidateAttemptedAt === undefined;
+    if (state.candidateReleaseId !== undefined && !canSupersedeDeferredCandidate) return "staged";
     const freshBeforeInstall = await this.readState();
-    if (freshBeforeInstall.candidateReleaseId !== undefined || freshBeforeInstall.activeReleaseId !== state.activeReleaseId) {
+    const expectedCandidateStillEligible = canSupersedeDeferredCandidate
+      ? freshBeforeInstall.candidateReleaseId === state.candidateReleaseId
+        && freshBeforeInstall.candidateStandaloneVerified === true
+        && freshBeforeInstall.candidateAttemptedAt === undefined
+      : freshBeforeInstall.candidateReleaseId === undefined;
+    if (!expectedCandidateStillEligible || freshBeforeInstall.activeReleaseId !== state.activeReleaseId) {
       return "staged";
     }
     const installMode = this.shouldInstallPluginOnly(freshBeforeInstall, baseline) ? "plugin-only" : "full";
-    await this.install(candidate, progress, installMode);
+    const reuseHarnessFromReleasePath = installMode === "full"
+      && baseline.harnessInstalled
+      && baseline.manifest.artifacts.harness.sha256 === candidate.artifacts.harness.sha256
+      ? baseline.releasePath
+      : undefined;
+    await this.install(
+      candidate,
+      progress,
+      installMode,
+      reuseHarnessFromReleasePath === undefined ? undefined : { reuseHarnessFromReleasePath }
+    );
     return await this.runStateCommit(async () => {
       const latestState = await this.readState();
-      if (latestState.activeReleaseId !== state.activeReleaseId || latestState.candidateReleaseId !== undefined) {
+      const canCommitCandidate = canSupersedeDeferredCandidate
+        ? latestState.candidateReleaseId === state.candidateReleaseId
+          && latestState.candidateStandaloneVerified === true
+          && latestState.candidateAttemptedAt === undefined
+        : latestState.candidateReleaseId === undefined;
+      if (latestState.activeReleaseId !== state.activeReleaseId || !canCommitCandidate) {
         await this.cleanupUnreferencedCandidate(latestState, candidate.releaseId);
         return "staged";
       }
@@ -422,7 +459,11 @@ export class ElectronRuntimeManager {
         await this.cleanupUnreferencedCandidate(latestState, candidate.releaseId);
         return "deferred";
       }
-      beginRuntimeCandidate(latestState, candidate.releaseId);
+      if (canSupersedeDeferredCandidate) {
+        supersedeDeferredRuntimeCandidate(latestState, candidate.releaseId);
+      } else {
+        beginRuntimeCandidate(latestState, candidate.releaseId);
+      }
       await this.writeState(latestState);
       return "staged";
     });
@@ -502,6 +543,7 @@ export class ElectronRuntimeManager {
           const staleCandidateId = latestState.candidateReleaseId;
           delete latestState.candidateReleaseId;
           delete latestState.candidateAttemptedAt;
+          delete latestState.candidateStandaloneVerified;
           await rm(path.join(this.releasesPath, staleCandidateId), { recursive: true, force: true }).catch(() => undefined);
         }
       }
@@ -565,13 +607,17 @@ export class ElectronRuntimeManager {
       throw new Error("Cannot recover a committed runtime while another operation is running");
     }
     const state = await this.readState();
-    if (state.activeReleaseId !== releaseId && state.candidateReleaseId !== releaseId) {
+    if (
+      state.activeReleaseId !== releaseId
+      && state.candidateReleaseId !== releaseId
+      && state.supersededCandidateReleaseId !== releaseId
+    ) {
       throw new Error("Committed runtime release does not match the local active or candidate release");
     }
     // Never resolve another epoch or silently fall back for a committed decision.
     await this.resolveRelease(releaseId, false);
     if (state.activeReleaseId === releaseId) return;
-    await this.completeCandidate();
+    await this.completeCandidate(releaseId);
   }
 
   /**
@@ -580,14 +626,29 @@ export class ElectronRuntimeManager {
    * user actually starts Harness so closing the app without touching Harness
    * does not falsely roll back the candidate.
    */
-  async deferCandidateTrialUntilHarnessStart(releaseId: string): Promise<void> {
-    await this.runStateCommit(async () => {
+  async deferCandidateTrialUntilHarnessStart(
+    releaseId: string,
+    options?: { readonly assertCanCommit?: () => void }
+  ): Promise<void> {
+    const committed = await this.runStateCommit(async () => {
+      options?.assertCanCommit?.();
       const state = await this.readState();
-      if (state.candidateReleaseId !== releaseId) return;
-      if (state.candidateAttemptedAt === undefined) return;
+      options?.assertCanCommit?.();
+      if (state.candidateReleaseId !== releaseId) return undefined;
+      if (
+        state.candidateAttemptedAt === undefined
+        && state.candidateStandaloneVerified === true
+        && state.supersededCandidateReleaseId === undefined
+      ) return undefined;
       delete state.candidateAttemptedAt;
-      await this.writeState(state);
+      delete state.supersededCandidateReleaseId;
+      state.candidateStandaloneVerified = true;
+      await this.writeState(state, options?.assertCanCommit);
+      return state;
     });
+    if (committed !== undefined) {
+      await this.pruneUnreferencedRuntimeData(committed).catch(() => undefined);
+    }
   }
 
   /**
@@ -599,16 +660,39 @@ export class ElectronRuntimeManager {
       const state = await this.readState();
       if (state.candidateReleaseId !== releaseId) return;
       if (state.candidateAttemptedAt !== undefined) return;
+      delete state.candidateStandaloneVerified;
       await this.markProfileCandidateAttempted(state);
       await this.writeState(state);
     });
   }
 
-  async completeCandidate(): Promise<void> {
+  async completeCandidate(
+    expectedReleaseId?: string,
+    options?: { readonly assertCanCommit?: () => void }
+  ): Promise<void> {
     const state = await this.runStateCommit(async () => {
+      options?.assertCanCommit?.();
       const latest = await this.readState();
+      options?.assertCanCommit?.();
+      if (expectedReleaseId !== undefined && latest.candidateReleaseId !== expectedReleaseId) {
+        if (latest.activeReleaseId === expectedReleaseId) {
+          if (latest.supersededCandidateReleaseId === expectedReleaseId) {
+            delete latest.supersededCandidateReleaseId;
+            await this.writeState(latest, options?.assertCanCommit);
+          }
+          return latest;
+        }
+        if (latest.supersededCandidateReleaseId === expectedReleaseId) {
+          await this.resolveRelease(expectedReleaseId, false);
+          options?.assertCanCommit?.();
+          completeSupersededRuntimeRelease(latest, expectedReleaseId);
+          await this.writeState(latest, options?.assertCanCommit);
+          return latest;
+        }
+        throw new Error(`Expected Electron runtime candidate ${expectedReleaseId} is not awaiting validation`);
+      }
       completeRuntimeCandidate(latest);
-      await this.writeState(latest);
+      await this.writeState(latest, options?.assertCanCommit);
       return latest;
     });
     try {
@@ -622,13 +706,30 @@ export class ElectronRuntimeManager {
   }
 
   async rollbackCandidate(
-    failure: RuntimeCandidateFailure
+    failure: RuntimeCandidateFailure,
+    expectedReleaseId?: string
   ): Promise<ResolvedElectronRuntime | undefined> {
     const state = await this.runStateCommit(async () => {
       const latest = await this.readState();
+      const occurredAt = this.now().toISOString();
+      if (expectedReleaseId !== undefined && latest.candidateReleaseId !== expectedReleaseId) {
+        if (latest.supersededCandidateReleaseId === expectedReleaseId) {
+          delete latest.supersededCandidateReleaseId;
+          const record = { releaseId: expectedReleaseId, ...failure, occurredAt, retryable: true as const };
+          latest.deferredReleases = [
+            ...latest.deferredReleases.filter(item => item.releaseId !== expectedReleaseId),
+            record
+          ].slice(-20);
+          latest.launchFailures = [...latest.launchFailures, record].slice(-50);
+          latest.lastError = { message: failure.reason, occurredAt };
+          await this.writeState(latest);
+          return latest;
+        }
+        throw new Error(`Expected Electron runtime candidate ${expectedReleaseId} is not awaiting validation`);
+      }
       rollbackRuntimeCandidate(latest, {
         ...failure,
-        occurredAt: this.now().toISOString()
+        occurredAt
       });
       await this.writeState(latest);
       return latest;
@@ -640,11 +741,24 @@ export class ElectronRuntimeManager {
   }
 
   async quarantineCandidate(
-    failure: { code: string; reason: string }
+    failure: { code: string; reason: string },
+    expectedReleaseId?: string
   ): Promise<ResolvedElectronRuntime | undefined> {
     const { state, releaseId } = await this.runStateCommit(async () => {
       const latest = await this.readState();
-      const candidateId = latest.candidateReleaseId;
+      let candidateId: string | undefined;
+      if (expectedReleaseId !== undefined && latest.candidateReleaseId !== expectedReleaseId) {
+        if (latest.supersededCandidateReleaseId === expectedReleaseId) {
+          candidateId = expectedReleaseId;
+        } else {
+          throw new Error(`Expected Electron runtime candidate ${expectedReleaseId} is not awaiting validation`);
+        }
+      } else {
+        candidateId = latest.candidateReleaseId;
+        if (candidateId !== undefined) {
+          delete latest.supersededCandidateReleaseId;
+        }
+      }
       if (candidateId === undefined) throw new Error("No Electron runtime candidate is awaiting validation");
       quarantineRuntimeRelease(latest, candidateId, {
         ...failure,
@@ -704,6 +818,15 @@ export class ElectronRuntimeManager {
         }
       }
     }
+    if (
+      !wasHarnessProvisioned
+      && options.clearHarnessProvisioned !== true
+      && previous.harnessProvisioned !== false
+      && this.options.hasHistoricalHarnessCommitment !== undefined
+      && await this.options.hasHistoricalHarnessCommitment().catch(() => false)
+    ) {
+      wasHarnessProvisioned = true;
+    }
     let baseline = await this.readAcquisition();
     const releaseId = previous.candidateReleaseId ?? previous.activeReleaseId;
     if (releaseId !== undefined) {
@@ -724,6 +847,8 @@ export class ElectronRuntimeManager {
     const state = createEmptyRuntimeState(this.options.environment);
     if (wasHarnessProvisioned) {
       state.harnessProvisioned = true;
+    } else if (options.clearHarnessProvisioned === true) {
+      state.harnessProvisioned = false;
     }
     // Keep the selected compatible baseline durable across interruption of cleanup.
     await this.writeAcquisition(manifest);
@@ -755,6 +880,26 @@ export class ElectronRuntimeManager {
       }
     }
     return false;
+  }
+
+  async stagedCandidateReleaseId(): Promise<string | undefined> {
+    const state = await this.readState();
+    return state.candidateReleaseId !== undefined
+      && state.candidateAttemptedAt === undefined
+      && state.candidateStandaloneVerified !== true
+      ? state.candidateReleaseId
+      : undefined;
+  }
+
+  async activeCandidateReleaseId(): Promise<string | undefined> {
+    const state = await this.readState();
+    return state.candidateReleaseId;
+  }
+
+  async resolveActiveRelease(): Promise<ResolvedElectronRuntime | undefined> {
+    const state = await this.readState();
+    if (state.activeReleaseId === undefined) return undefined;
+    return await this.resolveRelease(state.activeReleaseId, false);
   }
 
   async reloadCurrentEnvironment(
@@ -802,7 +947,8 @@ export class ElectronRuntimeManager {
   private async install(
     manifest: ElectronRuntimeManifest,
     progress?: (state: RuntimeInstallProgress) => void,
-    mode: "full" | "plugin-only" = "full"
+    mode: "full" | "plugin-only" = "full",
+    options?: { reuseHarnessFromReleasePath?: string }
   ): Promise<void> {
     // Persist the selected pair before downloading either archive. A retry may
     // finish entirely from local verified archives without reaching the feed.
@@ -825,7 +971,7 @@ export class ElectronRuntimeManager {
       if (mode === "plugin-only" && this.options.installPluginOnly !== undefined) {
         await this.options.installPluginOnly(manifest, stagingPath, progress);
       } else {
-        await this.options.installRelease(manifest, stagingPath, progress);
+        await this.options.installRelease(manifest, stagingPath, progress, options);
       }
       await writeFile(
         path.join(stagingPath, RELEASE_ENVIRONMENT_RECEIPT),
@@ -1075,6 +1221,7 @@ export class ElectronRuntimeManager {
       state.activeReleaseId,
       state.previousReleaseId,
       state.candidateReleaseId,
+      state.supersededCandidateReleaseId,
       ...state.deferredReleases.map(item => item.releaseId)
     ].filter((releaseId): releaseId is string => releaseId !== undefined));
     const referencedDownloads = new Set<string>();
@@ -1189,6 +1336,15 @@ export class ElectronRuntimeManager {
         if (healLegacyReceiptFalseQuarantines(parsed)) {
           this.stateNeedsPersistence = true;
         }
+        if (
+          parsed.harnessProvisioned === undefined
+          && (parsed.activeReleaseId !== undefined || parsed.candidateReleaseId !== undefined)
+          && this.options.hasHistoricalHarnessCommitment !== undefined
+          && await this.options.hasHistoricalHarnessCommitment().catch(() => false)
+        ) {
+          parsed.harnessProvisioned = true;
+          this.stateNeedsPersistence = true;
+        }
         return parsed;
       } catch (error) {
         if (!/environment mismatch/i.test(errorMessage(error))) throw error;
@@ -1202,8 +1358,8 @@ export class ElectronRuntimeManager {
     }
   }
 
-  private async writeState(state: RuntimeInstallState): Promise<void> {
-    await writeDurableJson(this.statePath, state);
+  private async writeState(state: RuntimeInstallState, assertBeforeCommit?: () => void): Promise<void> {
+    await writeDurableJson(this.statePath, state, assertBeforeCommit);
   }
 
   private async persistMigratedStateIfNeeded(state: RuntimeInstallState): Promise<void> {
@@ -1257,13 +1413,31 @@ function systemErrorCode(error: unknown): string | undefined {
 }
 
 
-async function writeDurableJson(destination: string, value: unknown): Promise<void> {
+async function writeDurableJson(
+  destination: string,
+  value: unknown,
+  assertBeforeCommit?: () => void
+): Promise<void> {
+  assertBeforeCommit?.();
   const temporaryPath = `${destination}.${process.pid}.${randomUUID()}.tmp`;
   try {
     const handle = await open(temporaryPath, "wx", 0o600);
-    try { await handle.writeFile(`${JSON.stringify(value, null, 2)}\n`); await handle.sync(); }
-    finally { await handle.close(); }
-    await rename(temporaryPath, destination);
+    try {
+      assertBeforeCommit?.();
+      await handle.writeFile(`${JSON.stringify(value, null, 2)}\n`);
+      assertBeforeCommit?.();
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    if (assertBeforeCommit !== undefined) {
+      // Indivisible in the JS event loop: final validity check + atomic rename occur
+      // synchronously in the same turn with zero intervening awaits (P1-A).
+      assertBeforeCommit();
+      renameSync(temporaryPath, destination);
+    } else {
+      await rename(temporaryPath, destination);
+    }
   } finally {
     // Rename is the commit point; cleanup must never report it as a failed write.
     await rm(temporaryPath, {force:true}).catch(() => undefined);

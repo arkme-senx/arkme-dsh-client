@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import vm from "node:vm";
@@ -12,8 +12,12 @@ import { hasCompletedPackagedRuntimeStartup } from "../scripts/packaged-smoke-li
 import {
   DeferredDshWarmupScheduler,
   DshEngineLaunchCancelledError,
+  formatStandaloneCoreBusyReason,
   resolveEffectiveDshLazyMode,
+  resolveInPlaceRefreshUrl,
   resolveNativeWindowBackgroundColor,
+  resolveStandaloneLaunchNavigationMode,
+  StandaloneCoreBusyError,
   StandaloneCoreCrashRecoveryPolicy,
   StandaloneCoreSupervisor,
   hasStandaloneCoreBundle,
@@ -43,7 +47,16 @@ describe("StandaloneCoreSupervisor", () => {
     ).toEqual({
       url: "http://127.0.0.1:41234/",
       port: 41234,
-      pid: 999
+      pid: 999,
+      supportsInPlaceRefresh: false
+    });
+    expect(
+      parseStandaloneCoreReadyLine('ARKME_STANDALONE_CORE_READY {"url":"http://127.0.0.1:41234/","port":41234,"pid":999,"inPlaceRefresh":true}')
+    ).toEqual({
+      url: "http://127.0.0.1:41234/",
+      port: 41234,
+      pid: 999,
+      supportsInPlaceRefresh: true
     });
   });
 
@@ -287,7 +300,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
     const ctx: Record<string, unknown> = {
       URL,
       DshEngineLaunchCancelledError,
-      appExitRequested: false,
+      appExitRequested: false, runtimeRefreshActive: false, runtimeRefreshAbort: null, runtimeRefreshInFlight: null,
       uprightShellMode: true,
       dshLazyMode: false,
       dshEngineGeneration: 0,
@@ -328,6 +341,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
       deferredAccountScopeRelaunch: false,
       holdCandidateNavigation: false,
       longArticleWindows: { size: 0 },
+        miniAppWindows: { size: 0, setAccount: vi.fn(), closeAll: vi.fn() },
       conversationWindows: { prepareToClose: vi.fn(async () => undefined) },
       desktopSessionSelection: { invalidate: vi.fn(), flush: vi.fn(async () => undefined) },
       app: { getPath: () => "/tmp/user-data" },
@@ -430,7 +444,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
     const ctx: Record<string, unknown> = {
       URL,
       DshEngineLaunchCancelledError,
-      appExitRequested: false,
+      appExitRequested: false, runtimeRefreshActive: false, runtimeRefreshAbort: null, runtimeRefreshInFlight: null,
       uprightShellMode: true,
       dshLazyMode: false,
       dshEngineGeneration: 1,
@@ -558,7 +572,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
     let releaseCleanupFail!: () => void;
     const ctx1: Record<string, unknown> = {
       DshEngineLaunchCancelledError,
-      appExitRequested: false,
+      appExitRequested: false, runtimeRefreshActive: false, runtimeRefreshAbort: null, runtimeRefreshInFlight: null,
       uprightShellMode: true,
       dshLazyMode: false,
       dshEngineGeneration: 1,
@@ -597,6 +611,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
       deferredAccountScopeRelaunch: false,
       holdCandidateNavigation: false,
       longArticleWindows: { size: 0 },
+        miniAppWindows: { size: 0, setAccount: vi.fn(), closeAll: vi.fn() },
       conversationWindows: { prepareToClose: vi.fn(async () => undefined), flush: vi.fn(async () => undefined) },
       desktopSessionSelection: { invalidate: vi.fn(), flush: vi.fn(async () => undefined) },
       accountScopeStore: { launch: vi.fn(async () => ({ dshHome: "/tmp/new", logPath: "/tmp/new.log" })) },
@@ -700,7 +715,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
       URL,
       DshAccountScopeStore,
       DshEngineLaunchCancelledError,
-      appExitRequested: false,
+      appExitRequested: false, runtimeRefreshActive: false, runtimeRefreshAbort: null, runtimeRefreshInFlight: null,
       uprightShellMode: true,
       dshLazyMode: false,
       masChannel: false,
@@ -718,6 +733,8 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
       standaloneCoreCrashRecovery: new StandaloneCoreCrashRecoveryPolicy(),
       dshProfileRecoveredScope: null,
       accountScopeStore: null,
+      accountScopeOperationsInFlight: 0,
+      throwIfRefreshCancelled: () => undefined,
       accountScopeChoices: [],
       activeAccountScope: null,
       accountScopeReady: false,
@@ -753,6 +770,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
       deferredAccountScopeRelaunch: false,
       holdCandidateNavigation: false,
       longArticleWindows: { size: 0 },
+        miniAppWindows: { size: 0, setAccount: vi.fn(), closeAll: vi.fn() },
       conversationWindows: { prepareToClose: vi.fn(async () => undefined), flush: vi.fn(async () => undefined) },
       desktopSessionSelection: { invalidate: vi.fn(), flush: vi.fn(async () => undefined) },
       app: { getPath: () => userDataPath },
@@ -859,7 +877,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
           masChannel: false,
           uprightShellMode: mode,
           dshLazyMode: false,
-          appExitRequested: false,
+          appExitRequested: false, runtimeRefreshActive: false, runtimeRefreshAbort: null, runtimeRefreshInFlight: null,
           conversationQuitPrepared: false,
           dshEngineGeneration: 1,
           dshEngineStartPromise: null,
@@ -889,6 +907,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
           desktopCapabilityBridge: { close: vi.fn(async () => undefined) },
           harnessCookieInstaller: { idle: vi.fn(async () => undefined) },
           longArticleWindows: { size: 0 },
+        miniAppWindows: { size: 0, setAccount: vi.fn(), closeAll: vi.fn() },
           conversationWindows: { prepareToClose: vi.fn(async () => undefined) },
           desktopSessionSelection: { invalidate: vi.fn(), flush: vi.fn(async () => undefined) },
           desktopDshEngineState: { upright: mode, status: "ready", lazy: false },
@@ -993,7 +1012,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
           BadRuntimeReleaseBlockedError: class extends Error {},
           RuntimePluginReadinessError: class extends Error { code = "PLUGIN_UNHEALTHY"; },
           path,
-          appExitRequested: false,
+          appExitRequested: false, runtimeRefreshActive: false, runtimeRefreshAbort: null, runtimeRefreshInFlight: null,
           uprightShellMode: true,
           dshLazyMode: true,
           dshEngineGeneration: 1,
@@ -1227,7 +1246,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         RuntimePluginReadinessError: class extends Error { code = "PLUGIN_UNHEALTHY"; },
         path,
         harnessPageReadiness: readiness,
-        appExitRequested: false,
+        appExitRequested: false, runtimeRefreshActive: false, runtimeRefreshAbort: null, runtimeRefreshInFlight: null,
         uprightShellMode: true,
         dshLazyMode: false,
         dshEngineGeneration: 1,
@@ -1354,7 +1373,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         RuntimePluginReadinessError: class extends Error { code = "PLUGIN_UNHEALTHY"; },
         path,
         harnessPageReadiness: new HarnessPageReadiness(),
-        appExitRequested: false,
+        appExitRequested: false, runtimeRefreshActive: false, runtimeRefreshAbort: null, runtimeRefreshInFlight: null,
         uprightShellMode: true,
         dshLazyMode: false,
         dshEngineGeneration: 1,
@@ -1591,7 +1610,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         RuntimePluginReadinessError: class extends Error { code = "PLUGIN_UNHEALTHY"; },
         path,
         harnessPageReadiness: new HarnessPageReadiness(),
-        appExitRequested: false,
+        appExitRequested: false, runtimeRefreshActive: false, runtimeRefreshAbort: null, runtimeRefreshInFlight: null,
         uprightShellMode: true,
         dshLazyMode: false,
         dshEngineGeneration: 1,
@@ -1714,7 +1733,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         RuntimePluginReadinessError: class extends Error { code = "PLUGIN_UNHEALTHY"; },
         path,
         harnessPageReadiness: readiness,
-        appExitRequested: false,
+        appExitRequested: false, runtimeRefreshActive: false, runtimeRefreshAbort: null, runtimeRefreshInFlight: null,
         uprightShellMode: true,
         dshLazyMode: false,
         dshEngineGeneration: 1,
@@ -1864,7 +1883,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         AbortController,
         AbortSignal,
         DshEngineLaunchCancelledError,
-        appExitRequested: false,
+        appExitRequested: false, runtimeRefreshActive: false, runtimeRefreshAbort: null, runtimeRefreshInFlight: null,
         uprightShellMode: true,
         dshLazyMode: false,
         dshEngineGeneration: 1,
@@ -1947,7 +1966,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         AbortSignal,
         DshEngineLaunchCancelledError,
         harnessPageReadiness: readiness,
-        appExitRequested: false,
+        appExitRequested: false, runtimeRefreshActive: false, runtimeRefreshAbort: null, runtimeRefreshInFlight: null,
         uprightShellMode: true,
         dshLazyMode: false,
         dshEngineGeneration: 1,
@@ -2121,7 +2140,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         AbortController,
         AbortSignal,
         DshEngineLaunchCancelledError,
-        appExitRequested: false,
+        appExitRequested: false, runtimeRefreshActive: false, runtimeRefreshAbort: null, runtimeRefreshInFlight: null,
         uprightShellMode: true,
         dshLazyMode: false,
         dshEngineGeneration: 1,
@@ -2222,7 +2241,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         AbortController,
         AbortSignal,
         DshEngineLaunchCancelledError,
-        appExitRequested: false,
+        appExitRequested: false, runtimeRefreshActive: false, runtimeRefreshAbort: null, runtimeRefreshInFlight: null,
         uprightShellMode: true,
         dshLazyMode: false,
         dshEngineGeneration: 1,
@@ -2321,7 +2340,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         AbortController,
         AbortSignal,
         DshEngineLaunchCancelledError,
-        appExitRequested: false,
+        appExitRequested: false, runtimeRefreshActive: false, runtimeRefreshAbort: null, runtimeRefreshInFlight: null,
         uprightShellMode: true,
         dshLazyMode: false,
         dshEngineGeneration: 1,
@@ -2415,7 +2434,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         AbortController,
         AbortSignal,
         DshEngineLaunchCancelledError,
-        appExitRequested: false,
+        appExitRequested: false, runtimeRefreshActive: false, runtimeRefreshAbort: null, runtimeRefreshInFlight: null,
         uprightShellMode: true,
         dshLazyMode: false,
         dshEngineGeneration: 1,
@@ -2517,7 +2536,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         AbortController,
         AbortSignal,
         DshEngineLaunchCancelledError,
-        appExitRequested: false,
+        appExitRequested: false, runtimeRefreshActive: false, runtimeRefreshAbort: null, runtimeRefreshInFlight: null,
         conversationQuitPrepared: false,
         uprightShellMode: true,
         dshLazyMode: false,
@@ -2549,6 +2568,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         activeHarnessOrigin: shellOrigin,
         mainWindow: { isDestroyed: () => false, webContents: { id: 18, isCrashed: () => false } },
         longArticleWindows: { size: 0 },
+        miniAppWindows: { size: 0, setAccount: vi.fn(), closeAll: vi.fn() },
         harnessCookieInstaller: { idle: vi.fn(async () => undefined) },
         desktopSessionSelection: { invalidate: vi.fn(), flush: vi.fn(async () => undefined) },
         conversationWindows: { prepareToClose: vi.fn(async () => undefined) },
@@ -2608,6 +2628,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
       if (trigger === "quit") {
         expect(r8Ctx.appExitRequested).toBe(true);
         expect(r8Ctx.conversationQuitPrepared).toBe(true);
+        expect((r8Ctx.miniAppWindows as { closeAll: ReturnType<typeof vi.fn> }).closeAll).toHaveBeenCalledOnce();
       } else {
         expect(launchCalls).toBe(2);
         expect((r8Ctx.desktopDshEngineState as { status: string }).status).toBe("ready");
@@ -2656,7 +2677,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
     };
 
     const ctx: Record<string, unknown> = {
-      appExitRequested: false,
+      appExitRequested: false, runtimeRefreshActive: false, runtimeRefreshAbort: null, runtimeRefreshInFlight: null,
       uprightShellMode: true,
       runtimeFailureVisible: false,
       mainWindow: mockWindow,
@@ -2901,7 +2922,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
       UPRIGHT_DSH_WARMUP_DELAY_MS: 2200,
       DshEngineLaunchCancelledError,
       uprightShellMode: true,
-      appExitRequested: false,
+      appExitRequested: false, runtimeRefreshActive: false, runtimeRefreshAbort: null, runtimeRefreshInFlight: null,
       dshLazyMode: false,
       dshEngineGeneration: 1,
       dshEngineStartPromise: null,
@@ -3057,7 +3078,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
       UPRIGHT_DSH_WARMUP_DELAY_MS: 2200,
       DshEngineLaunchCancelledError,
       uprightShellMode: true,
-      appExitRequested: false,
+      appExitRequested: false, runtimeRefreshActive: false, runtimeRefreshAbort: null, runtimeRefreshInFlight: null,
       dshLazyMode: true,
       dshEngineGeneration: 1,
       dshEngineStartPromise: null,
@@ -3147,5 +3168,219 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
     await installAndHangStart;
     expect(stopControllerSpy).toHaveBeenCalled();
     expect(ctx.controller).toBeNull();
+  });
+
+  it("passes preferredPort, distinguishes idle/busy/unsupported/error busy-status, and enforces strict shutdown barriers", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "arkme-standalone-inplace-"));
+    let sup: StandaloneCoreSupervisor | undefined;
+    try {
+      const scriptPath = path.join(dir, "busy-core.mjs");
+      writeFileSync(
+        scriptPath,
+        `
+import { writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+const token = process.env.ARKME_CORE_CONTROL_TOKEN;
+let mode = process.env.TEST_BUSY_MODE ?? "busy";
+const shutdownDelayMs = Number(process.env.TEST_SHUTDOWN_DELAY_MS ?? "0");
+let shutdownCalls = 0;
+const server = createServer(async (req, res) => {
+  if (req.url === "/_arkme-core/busy-status" && req.method === "GET") {
+    if (req.headers["x-arkme-core-control-token"] !== token) {
+      res.writeHead(403).end();
+      return;
+    }
+    if (mode === "legacy-404") {
+      res.writeHead(404).end();
+      return;
+    }
+    if (mode === "error-500") {
+      res.writeHead(500).end("boom");
+      return;
+    }
+    if (mode === "malformed") {
+      res.writeHead(200, { "content-type": "application/json" }).end("{not-json");
+      return;
+    }
+    if (mode === "timeout") {
+      return;
+    }
+    if (mode === "idle") {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, busy: false, reasons: [] }));
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+      ok: true,
+      busy: true,
+      reasons: ["recording-sync", "realtime-dictation"]
+    }));
+    return;
+  }
+  if (req.url === "/_arkme-core/shutdown" && req.method === "POST") {
+    if (process.env.TEST_SHUTDOWN_LOG) {
+      writeFileSync(process.env.TEST_SHUTDOWN_LOG, "called", "utf8");
+    }
+    if (req.headers["x-arkme-core-control-token"] !== token) {
+      res.writeHead(403).end();
+      return;
+    }
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const bodyText = Buffer.concat(chunks).toString("utf8").trim();
+    const parsed = bodyText ? JSON.parse(bodyText) : {};
+    if (parsed.onlyIfIdle === true && mode === "busy") {
+      res.writeHead(409, { "content-type": "application/json" }).end(JSON.stringify({
+        ok: false,
+        busy: true,
+        reasons: ["recording-import"]
+      }));
+      return;
+    }
+    if (mode === "shutdown-500") {
+      res.writeHead(500).end("fail");
+      return;
+    }
+    shutdownCalls += 1;
+    res.writeHead(200, { "content-type": "application/json", connection: "close" })
+      .end(JSON.stringify({ ok: true, shuttingDown: true }), () => {
+        setTimeout(() => {
+          server.close(() => process.exit(0));
+          server.closeAllConnections?.();
+        }, shutdownDelayMs);
+      });
+    return;
+  }
+  if (req.url === "/set-mode" && req.method === "POST") {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    mode = Buffer.concat(chunks).toString("utf8");
+    res.writeHead(200).end("ok");
+    return;
+  }
+  if (req.url === "/env") {
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+      preferredPort: process.env.ARKME_CORE_PREFERRED_PORT ?? null,
+      shutdownCalls
+    }));
+    return;
+  }
+  res.writeHead(200).end("ok");
+});
+server.listen(0, "127.0.0.1", () => {
+  const { port } = server.address();
+  process.stdout.write("ARKME_STANDALONE_CORE_READY " + JSON.stringify({
+    url: "http://127.0.0.1:" + port + "/",
+    port,
+    pid: process.pid,
+    inPlaceRefresh: mode !== "legacy-404"
+  }) + "\\n");
+});
+process.on("SIGTERM", () => server.close(() => process.exit(0)));
+`,
+        "utf8"
+      );
+
+      sup = new StandaloneCoreSupervisor({
+        execPath: process.execPath,
+        entryPath: scriptPath,
+        environment: "test",
+        dshHome: dir,
+        logPath: path.join(dir, "standalone-core.log"),
+        preferredPort: 45123,
+        inheritedEnv: { ...process.env, TEST_BUSY_MODE: "busy", TEST_SHUTDOWN_DELAY_MS: "120" }
+      });
+      const info = await sup.start();
+      expect(info.supportsInPlaceRefresh).toBe(true);
+      const envPayload = await fetch(`${info.origin}/env`).then(r => r.json()) as { preferredPort: string | null };
+      expect(envPayload.preferredPort).toBe("45123");
+
+      // Busy response
+      await expect(sup.getBusyStatus()).resolves.toEqual({
+        status: "busy",
+        reasons: ["recording-sync", "realtime-dictation"]
+      });
+      expect(formatStandaloneCoreBusyReason(["recording-sync", "realtime-dictation"]))
+        .toBe("正在进行录音笔同步、实时听写，请完成后再刷新");
+
+      // Atomic conditional shutdown rejects with StandaloneCoreBusyError and keeps Core alive!
+      await expect(sup.stop({ onlyIfIdle: true })).rejects.toBeInstanceOf(StandaloneCoreBusyError);
+      expect(sup.info?.port).toBe(info.port);
+
+      // Fail-closed on 500, malformed JSON, timeout
+      await fetch(`${info.origin}/set-mode`, { method: "POST", body: "error-500" });
+      await expect(sup.getBusyStatus()).resolves.toMatchObject({ status: "error", reason: "HTTP 500" });
+
+      await fetch(`${info.origin}/set-mode`, { method: "POST", body: "malformed" });
+      await expect(sup.getBusyStatus()).resolves.toMatchObject({ status: "error" });
+
+      await fetch(`${info.origin}/set-mode`, { method: "POST", body: "timeout" });
+      await expect(sup.getBusyStatus(80)).resolves.toMatchObject({ status: "error" });
+
+      // Fail-closed on conditional shutdown 500 (must NOT kill Core)
+      await fetch(`${info.origin}/set-mode`, { method: "POST", body: "shutdown-500" });
+      await expect(sup.stop({ onlyIfIdle: true })).rejects.toThrow("HTTP 500");
+      expect(sup.info?.port).toBe(info.port);
+
+      // Switch to idle and verify concurrent stop() calls share one promise and wait for real exit
+      await fetch(`${info.origin}/set-mode`, { method: "POST", body: "idle" });
+      await expect(sup.getBusyStatus()).resolves.toEqual({ status: "idle" });
+
+      const stopStartedAt = Date.now();
+      let secondResolvedAt = 0;
+      const stop1 = sup.stop();
+      const stop2 = sup.stop().then(() => { secondResolvedAt = Date.now(); });
+      await Promise.all([stop1, stop2]);
+      expect(secondResolvedAt - stopStartedAt).toBeGreaterThanOrEqual(100);
+      expect(sup.info).toBeNull();
+
+      // Older plugin returning 404 reports unsupported (distinct from idle/error),
+      // and unconditional stop() skips POST /_arkme-core/shutdown so legacy plugins never proxy control token to DSH.
+      const legacyShutdownLog = path.join(dir, "legacy-shutdown-called.txt");
+      sup = new StandaloneCoreSupervisor({
+        execPath: process.execPath,
+        entryPath: scriptPath,
+        environment: "test",
+        dshHome: dir,
+        logPath: path.join(dir, "standalone-core-legacy.log"),
+        inheritedEnv: { ...process.env, TEST_BUSY_MODE: "legacy-404", TEST_SHUTDOWN_LOG: legacyShutdownLog }
+      });
+      const legacyInfo = await sup.start();
+      expect(legacyInfo.supportsInPlaceRefresh).toBe(false);
+      await expect(sup.getBusyStatus()).resolves.toEqual({ status: "unsupported" });
+      await sup.stop();
+      expect(existsSync(legacyShutdownLog)).toBe(false);
+      sup = undefined;
+    } finally {
+      await sup?.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves safe standalone shell query/hash routes on in-place refresh and falls back on non-shell paths", () => {
+    expect(resolveInPlaceRefreshUrl("http://127.0.0.1:4173/?tab=chat#conv-9", "http://127.0.0.1:4173", "http://127.0.0.1:4173"))
+      .toBe("http://127.0.0.1:4173/?tab=chat#conv-9");
+    expect(resolveInPlaceRefreshUrl("http://127.0.0.1:4173/index.html?view=records#r1", "http://127.0.0.1:4173", "http://127.0.0.1:5200"))
+      .toBe("http://127.0.0.1:5200/index.html?view=records#r1");
+    expect(resolveInPlaceRefreshUrl("http://127.0.0.1:4173/?arkme-harness-embed=1", "http://127.0.0.1:4173", "http://127.0.0.1:4173"))
+      .toBe("http://127.0.0.1:4173/");
+    expect(resolveInPlaceRefreshUrl("http://127.0.0.1:4173/arkme-self/harness-frame", "http://127.0.0.1:4173", "http://127.0.0.1:4173"))
+      .toBe("http://127.0.0.1:4173/");
+    expect(resolveInPlaceRefreshUrl("https://other.example/?tab=1", "http://127.0.0.1:4173", "http://127.0.0.1:4173"))
+      .toBe("http://127.0.0.1:4173/");
+  });
+
+  it("forces cache-bypassing reload when in-place refresh reuses the same document URL or fragment", () => {
+    expect(resolveStandaloneLaunchNavigationMode("http://127.0.0.1:4173/?e2e=inplace#tab-1", "http://127.0.0.1:4173/?e2e=inplace#tab-1"))
+      .toBe("reload");
+    expect(resolveStandaloneLaunchNavigationMode("http://127.0.0.1:4173/", "http://127.0.0.1:4173/"))
+      .toBe("reload");
+    expect(resolveStandaloneLaunchNavigationMode("http://127.0.0.1:4173/?e2e=inplace#tab-1", "http://127.0.0.1:4173/?e2e=inplace#tab-2"))
+      .toBe("hash-then-reload");
+    expect(resolveStandaloneLaunchNavigationMode("http://127.0.0.1:4173/?e2e=inplace#tab-1", "http://127.0.0.1:4173/?e2e=inplace"))
+      .toBe("load");
+    expect(resolveStandaloneLaunchNavigationMode("http://127.0.0.1:4173/?e2e=inplace#tab-1", "http://127.0.0.1:5200/?e2e=inplace#tab-1"))
+      .toBe("load");
+    expect(resolveStandaloneLaunchNavigationMode("http://127.0.0.1:4173/?e2e=inplace#tab-1", "http://127.0.0.1:4173/?e2e=inplace#tab-1", true))
+      .toBe("load");
   });
 });

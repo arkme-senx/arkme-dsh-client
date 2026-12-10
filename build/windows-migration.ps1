@@ -14,7 +14,15 @@ param(
   [ValidateSet('','NSIS','Cancelled')][string]$FailureContext='',
   [string]$ShortcutPolicyFile,
   [string]$DesktopShortcut,
-  [string]$ErrorFile
+  [string]$ErrorFile,
+  # Diagnostic-only inputs; invalid/old callers must never block recovery.
+  [string]$NsisPhase='',
+  [string]$NsisHelperAction='',
+  [string]$NsisHelperExit='',
+  [string]$NsisHelperLaunchFailed='',
+  [string]$NsisErrorFlag='',
+  [string]$NsisExitCode='',
+  [string]$NsisNativeUpdate=''
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -27,6 +35,7 @@ $script:DetachedLegacy=$null
 $script:MigrationExitContext=$null
 $script:MigrationProcessFailureDiagnostic=''
 $script:MigrationExitFailureDiagnostic=''
+$script:MigrationRecoveryDiagnostic=[ordered]@{journalPresent=$null;attempted=$false;outcome='not-checked'}
 
 function Assert-WindowsCompatibility([version]$Version,[int]$Architecture) {
   if ($Version.Major -lt 10 -or $Architecture -ne 9) { throw 'This production release requires Windows 10/11 on native x64 hardware.' }
@@ -1662,6 +1671,51 @@ function Get-NativeUpdateEligibility {
   }
 }
 
+# Only enums and bounded numbers cross the NSIS boundary. Never collect paths or
+# GetLastError here: it would describe a later call, not the original failure.
+function Get-NsisFailureDiagnostic {
+  if (!$NsisPhase) { return '' }
+  try {
+    $actions=@('Check','Prepare','Apply','Commit','Finalize','Rollback','UpdateCheck','Report')
+    $phases=@('init','native-uninstall','payload-extract','payload-extracted','registration','shortcuts','associations','completion-marker','finalized')
+    foreach($item in $actions){$phases+=@(('helper-'+$item),('helper-'+$item+'-completed'))}
+    $data=[ordered]@{phase=$(if($NsisPhase -cin $phases){$NsisPhase}else{'unknown'});helperAction=$(if($NsisHelperAction -cin $actions){$NsisHelperAction}else{'unknown'})}
+    foreach($item in @(@('helperExit',$NsisHelperExit),@('exitCode',$NsisExitCode))) {
+      $number=0L
+      $data[$item[0]]=if($item[1] -match '^-?[0-9]{1,10}$' -and [long]::TryParse($item[1],[ref]$number) -and $number -ge -2147483648L -and $number -le 4294967295L){$number}else{$null}
+    }
+    foreach($item in @(@('helperLaunchFailed',$NsisHelperLaunchFailed),@('errorFlag',$NsisErrorFlag),@('nativeUpdate',$NsisNativeUpdate))) {
+      $data[$item[0]]=if($item[1] -ceq '0'){$false}elseif($item[1] -ceq '1'){$true}else{$null}
+    }
+    return ('[installer-nsis] '+($data|ConvertTo-Json -Compress))
+  } catch { return '' }
+}
+
+function Get-InstallerExecutionDiagnostic {
+  # Observe this reporting helper, not the earlier NSIS process or failed API.
+  # Local token/CLR queries only: no paths, account names or external probes.
+  try {
+    $elevated=$null
+    try {
+      $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
+      try {
+        $principal=New-Object Security.Principal.WindowsPrincipal($identity)
+        $elevated=$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+      } finally { $identity.Dispose() }
+    } catch {}
+    $actions=@('Check','Prepare','Apply','Commit','Finalize','Rollback','UpdateCheck','Report')
+    $data=[ordered]@{
+      action=$(if($Action -cin $actions){$Action}else{'unknown'})
+      scope=$(if($Scope -cin @('current','all')){$Scope}else{'unknown'})
+      elevated=$elevated
+      process64Bit=[Environment]::Is64BitProcess
+      os64Bit=[Environment]::Is64BitOperatingSystem
+      nsisContextProvided=![string]::IsNullOrWhiteSpace($NsisPhase)
+    }
+    return ('[installer-context] '+($data|ConvertTo-Json -Compress))
+  } catch { return '' }
+}
+
 # Best-effort diagnostics. Never throw through an installer/rollback boundary.
 function Protect-InstallerDiagnosticText([string]$Text,[int]$Limit=12000) {
   $rules=@(
@@ -1755,7 +1809,10 @@ function Complete-InstallerDiagnostic([string]$Result,[string]$Recovery,[string]
       } finally {$inputFile.Dispose()}
     }
     if($Result -eq 'failure'){
-      $diagnosticLog=(@($script:MigrationProcessFailureDiagnostic,$script:MigrationExitFailureDiagnostic,$diagnosticLog) | Where-Object {$_}) -join "`n"
+      $nsisDiagnostic=Get-NsisFailureDiagnostic
+      $executionDiagnostic=Get-InstallerExecutionDiagnostic
+      $recoveryDiagnostic='[installer-recovery] '+($script:MigrationRecoveryDiagnostic|ConvertTo-Json -Compress)
+      $diagnosticLog=(@($nsisDiagnostic,$script:MigrationProcessFailureDiagnostic,$script:MigrationExitFailureDiagnostic,$recoveryDiagnostic,$executionDiagnostic,$diagnosticLog) | Where-Object {$_}) -join "`n"
     }
     $report=[ordered]@{schema=1;event_id=[guid]::NewGuid().ToString('N');platform='windows';os_version=[Environment]::OSVersion.Version.ToString();architecture='x64';version=[string]$meta.version;build=[long]$meta.versionCode;stage=$Action;result=$Result;error_code=$code;recovery=$Recovery;scope=$Scope;elapsed_ms=$Elapsed;details=$Details;log=$diagnosticLog}
     $directory=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Jiwo Installer Reports'
@@ -1807,7 +1864,14 @@ try {
   # Recover any existing transaction before validating the replacement destination.
   Initialize-JournalLocation $null
   if ($Action -in @('Check','Prepare','Rollback')) {
-    if (Test-Path -LiteralPath (Get-JournalDirectory)) { Stop-Normally @($Destination); Recover-Overlay }
+    $journalPresent=Test-Path -LiteralPath (Get-JournalDirectory)
+    $script:MigrationRecoveryDiagnostic.journalPresent=[bool]$journalPresent
+    if ($journalPresent) {
+      Stop-Normally @($Destination)
+      $script:MigrationRecoveryDiagnostic.attempted=$true
+      try { Recover-Overlay; $script:MigrationRecoveryDiagnostic.outcome='completed' }
+      catch { $script:MigrationRecoveryDiagnostic.outcome='failed'; throw }
+    } else { $script:MigrationRecoveryDiagnostic.outcome='not-needed' }
     if ($Action -eq 'Rollback') { $diagnosticRecovery='completed'; exit 0 }
   }
   $discovered=Get-LegacyInstall
@@ -1874,7 +1938,12 @@ try {
   $diagnosticResult=if($cancelled){'cancelled'}else{'failure'}
   if ($Action -eq 'Rollback') {$diagnosticRecovery='failed'}
   if ($Action -in @('Apply','Commit','Finalize')) {
-    try { Recover-Overlay; $diagnosticRecovery='completed' } catch { $diagnosticRecovery='failed'; $message += ' Recovery: '+$_.Exception.Message }
+    try { $script:MigrationRecoveryDiagnostic.journalPresent=[bool](Test-Path -LiteralPath (Get-JournalDirectory)) } catch { $script:MigrationRecoveryDiagnostic.journalPresent=$null }
+    $script:MigrationRecoveryDiagnostic.attempted=$true
+    try {
+      Recover-Overlay; $diagnosticRecovery='completed'
+      $script:MigrationRecoveryDiagnostic.outcome=if($script:MigrationRecoveryDiagnostic.journalPresent -eq $false){'not-needed'}else{'completed'}
+    } catch { $script:MigrationRecoveryDiagnostic.outcome='failed'; $diagnosticRecovery='failed'; $message += ' Recovery: '+$_.Exception.Message }
   }
   if ($diagnosticRecovery -eq 'failed') { $diagnosticResult='failure'; $cancelled=$false }
   $diagnosticDetails=$message+"`n"+$failureTrace

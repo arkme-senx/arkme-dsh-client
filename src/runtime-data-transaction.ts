@@ -78,28 +78,53 @@ async function dataSize(path: string): Promise<number> {
 }
 
 async function copySnapshot(source: string, target: string): Promise<void> {
-  await cp(source, target, {
-    recursive: true, dereference: false, verbatimSymlinks: true, preserveTimestamps: true,
-    // fs.cp recreates junctions as symlinks, which require Windows Developer
-    // Mode or elevation. Keep directory links as junctions instead, without
-    // traversing their targets (which can live outside the data container).
-    ...(process.platform === 'win32' ? {
-      filter: async (from: string, to: string): Promise<boolean> => {
-        if (!(await lstat(from)).isSymbolicLink()) return true
-        let directory: boolean
-        try { directory = (await stat(from)).isDirectory() } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-          // An old release may already be gone. Inspect the link itself instead
-          // of falling back to fs.cp, which recreates a privileged file symlink.
-          directory = isWindowsDirectoryLink(from)
-        }
-        if (!directory) return true
-        const destination = resolve(dirname(from), await readlink(from))
-        await symlink(destination, to, 'junction')
-        return false
-      },
-    } : {}),
-  })
+  const started = Date.now()
+  let directoryLinks = 0
+  let danglingLinks = 0
+  let operation: 'copy' | 'inspect-link' | 'create-junction' = 'copy'
+  try {
+    await cp(source, target, {
+      recursive: true, dereference: false, verbatimSymlinks: true, preserveTimestamps: true,
+      // fs.cp recreates junctions as symlinks, which require Windows Developer
+      // Mode or elevation. Keep directory links as junctions instead, without
+      // traversing their targets (which can live outside the data container).
+      ...(process.platform === 'win32' ? {
+        filter: async (from: string, to: string): Promise<boolean> => {
+          if (!(await lstat(from)).isSymbolicLink()) return true
+          operation = 'inspect-link'
+          let directory: boolean
+          try { directory = (await stat(from)).isDirectory() } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+            // An old release may already be gone. Inspect the link itself instead
+            // of falling back to fs.cp, which recreates a privileged file symlink.
+            danglingLinks += 1
+            directory = isWindowsDirectoryLink(from)
+          }
+          if (!directory) { operation = 'copy'; return true }
+          const destination = resolve(dirname(from), await readlink(from))
+          operation = 'create-junction'
+          await symlink(destination, to, 'junction')
+          directoryLinks += 1
+          operation = 'copy'
+          return false
+        },
+      } : {}),
+    })
+  } catch (error) {
+    // No paths or link targets. Preserve error identity and the existing failure policy.
+    if (error instanceof Error) {
+      try {
+        const system = error as NodeJS.ErrnoException
+        const code = ['EPERM', 'EACCES', 'ENOENT', 'ENOSPC', 'EEXIST', 'ENOTDIR', 'EBUSY', 'EIO'].includes(system.code ?? '') ? system.code : 'other'
+        const syscall = ['symlink', 'copyfile', 'mkdir', 'lstat', 'stat', 'readlink', 'chmod', 'utime'].includes(system.syscall ?? '') ? system.syscall : 'other'
+        const line = `[runtime-snapshot] ${JSON.stringify({schema: 1, platform: process.platform, operation,
+          code, syscall, nodeErrno: Number.isSafeInteger(system.errno) ? system.errno : null,
+          elapsedMs: Date.now() - started, directoryLinks, danglingLinks})}`
+        error.stack = `${line}\n${error.stack ?? error.message}`
+      } catch { /* Diagnostics must not replace an immutable/system error. */ }
+    }
+    throw error
+  }
 }
 
 async function atomicJson(path: string, value: unknown): Promise<void> {
@@ -305,6 +330,11 @@ export class RuntimeDataTransactionStore {
     await copySnapshot(snapshot, staging)
     await mkdir(dirname(target), { recursive: true, mode: 0o700 })
     await rename(staging, target)
+  }
+
+  async hasCommittedContainers(): Promise<boolean> {
+    const registry = await this.readCommitted()
+    return Object.keys(registry.containers).length > 0
   }
 
   async recordCommitted(dshHome: string, target: RuntimeDataIdentity): Promise<void> {

@@ -1962,4 +1962,155 @@ describe("On-demand Harness provisioning lifecycle", () => {
     expect(stateAfterLaunch.badReleases).toEqual([]);
     expect(stateAfterLaunch.harnessProvisioned).toBe(true);
   });
+
+  test("auto-heals v3.0.42 reset victims via historical Harness commitment while preserving fresh installs and explicit clear", async () => {
+    // 1. Fresh install (no state.json yet) stays plugin-only even if historical commitment callback is true.
+    const freshRoot = await mkdtemp(path.join(os.tmpdir(), "runtime-fresh-vs-hist-"));
+    temporaryDirectories.push(freshRoot);
+    const v1 = release("v1", 1, 1);
+    const freshModes: string[] = [];
+    const freshManager = new ElectronRuntimeManager({
+      root: freshRoot,
+      environment: "prod",
+      preferPluginOnlyInstall: true,
+      hasHistoricalHarnessCommitment: async () => true,
+      manifestContext,
+      fetchManifest: async () => v1,
+      installRelease: async () => {
+        freshModes.push("full");
+        throw new Error("fresh install without state.json should stay plugin-only");
+      },
+      installPluginOnly: async (manifest, stagingPath) => {
+        freshModes.push("plugin-only");
+        await mkdir(path.join(stagingPath, "plugin", "lib"), { recursive: true });
+        await writeFile(path.join(stagingPath, "plugin", "package.json"), JSON.stringify({ name: "@senguoyun/dsh-arkme", version: manifest.artifacts.requiredPlugin.version }));
+        await writeFile(path.join(stagingPath, "plugin", "lib", "index.js"), "plugin");
+        await writeFile(path.join(stagingPath, "plugin-install-receipt.json"), JSON.stringify({ schemaVersion: 1, releaseId: manifest.releaseId, pluginDir: "plugin", files: {} }));
+      },
+      validateRelease: async () => undefined,
+      validatePluginOnly: async () => undefined
+    });
+    const freshLaunch = await freshManager.prepareForLaunch();
+    expect(freshLaunch.harnessInstalled).toBe(false);
+    expect(freshModes).toEqual(["plugin-only"]);
+
+    // 2. Post-v3.0.42 reset state (existing state.json with plugin-only activeReleaseId, empty failures,
+    //    no harnessProvisioned) + committed-containers.json -> auto-heals harnessProvisioned=true & restores Harness!
+    const victimRoot = await mkdtemp(path.join(os.tmpdir(), "runtime-v3042-reset-victim-"));
+    temporaryDirectories.push(victimRoot);
+    const v1Dir = path.join(victimRoot, "releases", v1.releaseId);
+    await mkdir(path.join(v1Dir, "plugin", "lib"), { recursive: true });
+    await writeFile(path.join(v1Dir, "plugin", "package.json"), JSON.stringify({ name: "@senguoyun/dsh-arkme", version: v1.artifacts.requiredPlugin.version }));
+    await writeFile(path.join(v1Dir, "plugin", "lib", "index.js"), "plugin");
+    await writeFile(path.join(v1Dir, "release.json"), JSON.stringify(v1));
+    await writeFile(path.join(v1Dir, "runtime-environment.json"), JSON.stringify({ schemaVersion: 1, environment: "prod" }));
+    await writeFile(path.join(v1Dir, "plugin-install-receipt.json"), JSON.stringify({ schemaVersion: 1, releaseId: v1.releaseId, pluginDir: "plugin", files: {} }));
+    await writeFile(path.join(victimRoot, "state.json"), `${JSON.stringify({
+      schemaVersion: 2,
+      environment: "prod",
+      activeReleaseId: v1.releaseId,
+      badReleases: [],
+      deferredReleases: [],
+      launchFailures: []
+    }, null, 2)}\n`);
+
+    const restored: string[] = [];
+    const victimManager = new ElectronRuntimeManager({
+      root: victimRoot,
+      environment: "prod",
+      preferPluginOnlyInstall: true,
+      hasHistoricalHarnessCommitment: async () => true,
+      manifestContext,
+      fetchManifest: async () => v1,
+      installRelease: async () => {
+        throw new Error("should supplement Harness into active plugin-only release");
+      },
+      installHarnessIntoRelease: async (manifest, releasePath) => {
+        restored.push(manifest.releaseId);
+        await installFixture(manifest, releasePath);
+        await writeFile(path.join(releasePath, "install-receipt.json"), JSON.stringify({ schemaVersion: 1, releaseId: manifest.releaseId }));
+      },
+      validateRelease: async () => undefined,
+      validatePluginOnly: async () => undefined
+    });
+
+    const healed = await victimManager.prepareForLaunch();
+    expect(healed.harnessInstalled).toBe(true);
+    expect(restored).toEqual([v1.releaseId]);
+    expect(JSON.parse(await readFile(path.join(victimRoot, "state.json"), "utf8")).harnessProvisioned).toBe(true);
+
+    // 3. Explicit clearHarnessProvisioned=true persists harnessProvisioned=false and is NOT overridden by history.
+    const clearedManager = new ElectronRuntimeManager({
+      root: victimRoot,
+      environment: "prod",
+      preferPluginOnlyInstall: true,
+      hasHistoricalHarnessCommitment: async () => true,
+      manifestContext,
+      fetchManifest: async () => v1,
+      installRelease: async () => {
+        throw new Error("explicit clear must install plugin-only");
+      },
+      installPluginOnly: async (manifest, stagingPath) => {
+        await mkdir(path.join(stagingPath, "plugin", "lib"), { recursive: true });
+        await writeFile(path.join(stagingPath, "plugin", "package.json"), JSON.stringify({ name: "@senguoyun/dsh-arkme", version: manifest.artifacts.requiredPlugin.version }));
+        await writeFile(path.join(stagingPath, "plugin", "lib", "index.js"), "plugin");
+        await writeFile(path.join(stagingPath, "plugin-install-receipt.json"), JSON.stringify({ schemaVersion: 1, releaseId: manifest.releaseId, pluginDir: "plugin", files: {} }));
+      },
+      installHarnessIntoRelease: async () => {
+        throw new Error("explicit clear must not immediately re-install Harness");
+      },
+      validateRelease: async () => undefined,
+      validatePluginOnly: async () => undefined
+    });
+    const afterClear = await clearedManager.resetCurrentEnvironment(undefined, { clearHarnessProvisioned: true });
+    expect(afterClear.harnessInstalled).toBe(false);
+    await clearedManager.completeCandidate();
+    expect(JSON.parse(await readFile(path.join(victimRoot, "state.json"), "utf8")).harnessProvisioned).toBe(false);
+    const relaunchedAfterClear = await clearedManager.prepareForLaunch();
+    expect(relaunchedAfterClear.harnessInstalled).toBe(false);
+  });
+
+  test("passes reuseHarnessFromReleasePath during stageLatest only when Harness sha256 matches baseline", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "runtime-stage-reuse-harness-"));
+    temporaryDirectories.push(root);
+    const v1 = release("v1", 1, 1);
+    const v2SameHarness = release("v2", 1, 2);
+    const v3NewHarness = release("v3", 2, 3);
+    const reuseHints: Array<string | undefined> = [];
+    let currentFeed = v1;
+
+    const manager = new ElectronRuntimeManager({
+      root,
+      environment: "prod",
+      manifestContext,
+      fetchManifest: async () => currentFeed,
+      installRelease: async (manifest, stagingPath, _progress, options) => {
+        reuseHints.push(options?.reuseHarnessFromReleasePath);
+        await installFixture(manifest, stagingPath);
+        await writeFile(path.join(stagingPath, "install-receipt.json"), JSON.stringify({ schemaVersion: 1, releaseId: manifest.releaseId }));
+      },
+      validateRelease: async () => undefined
+    });
+
+    await manager.prepareForLaunch();
+    await manager.completeCandidate();
+    expect(reuseHints).toEqual([undefined]);
+
+    // Same harness sha256 (plugin 1 -> 2): stageLatest passes active v1 releasePath as reuse hint.
+    currentFeed = v2SameHarness;
+    expect(await manager.stageLatest()).toBe("staged");
+    expect(reuseHints[1]).toBe(path.join(root, "releases", v1.releaseId));
+    await manager.prepareForLaunch();
+    await manager.completeCandidate();
+
+    // New harness sha256 (harness 1 -> 2): stageLatest does NOT pass reuse hint.
+    currentFeed = v3NewHarness;
+    expect(await manager.stageLatest()).toBe("staged");
+    expect(reuseHints[2]).toBeUndefined();
+    expect(await manager.stagedCandidateReleaseId()).toBe(v3NewHarness.releaseId);
+    await manager.prepareForLaunch();
+    expect(await manager.stagedCandidateReleaseId()).toBeUndefined();
+    await manager.completeCandidate();
+    expect(await manager.stagedCandidateReleaseId()).toBeUndefined();
+  });
 });

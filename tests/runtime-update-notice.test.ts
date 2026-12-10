@@ -433,3 +433,181 @@ describe('runtime notice sidebar reopening', () => {
     expect(f.coordinator.snapshot(harnessOrigin)?.visible).toBe(false);
   });
 });
+
+describe("in-place runtime refresh activation", () => {
+  it("refreshes in place without relaunching Electron, blocks dismiss while refreshing, and clears on success", async () => {
+    const sent: unknown[] = [];
+    const notificationBodies: string[] = [];
+    const relaunch = vi.fn();
+    const quit = vi.fn();
+    let resolveRefresh!: (result: { ok: true } | { ok: false; blockedReason?: string; fallbackToRestart?: boolean }) => void;
+    const refreshInPlace = vi.fn(() => new Promise<{ ok: true } | { ok: false; blockedReason?: string; fallbackToRestart?: boolean }>(resolve => {
+      resolveRefresh = resolve;
+    }));
+    const window: RuntimeUpdateNoticeWindow = {
+      getCurrentUrl: () => `${harnessOrigin}/`,
+      isDestroyed: () => false,
+      isVisible: () => true,
+      isFocused: () => false,
+      isMinimized: () => false,
+      restore: vi.fn(),
+      show: vi.fn(),
+      focus: vi.fn(),
+      send: vi.fn((_channel, snapshot) => { sent.push(snapshot); })
+    };
+    const coordinator = new RuntimeUpdateNoticeCoordinator({
+      getHarnessOrigin: () => harnessOrigin,
+      getWindow: () => window,
+      createNotification: ({ body }) => {
+        notificationBodies.push(body);
+        return { show: vi.fn(), close: vi.fn(), onClose: vi.fn(), onClick: vi.fn(), onFailed: vi.fn() };
+      },
+      relaunch,
+      quit,
+      canRefreshInPlace: () => true,
+      refreshInPlace
+    });
+
+    coordinator.beginInstallation("inplace-1");
+    const installed = coordinator.completeInstallation("inplace-1");
+    expect(installed).toMatchObject({
+      kind: "installed",
+      activationMode: "refresh",
+      visible: true
+    });
+    expect(notificationBodies.at(-1)).toBe("新版本已就绪，点击刷新即可生效。");
+
+    expect(coordinator.restart(`${harnessOrigin}/`, installed.messageId)).toBe(true);
+    // Double-click while refreshing is ignored, refreshing card cannot be dismissed,
+    // and clicking the sidebar entry during refreshing reopens the visible progress card.
+    expect(coordinator.restart(`${harnessOrigin}/`, installed.messageId)).toBe(false);
+    const refreshing = coordinator.snapshot(`${harnessOrigin}/`);
+    expect(refreshing).toMatchObject({ kind: "refreshing", visible: true, activationMode: "refresh" });
+    expect(coordinator.dismiss(`${harnessOrigin}/`, refreshing?.messageId)).toBe(false);
+    expect(coordinator.open(`${harnessOrigin}/`, refreshing?.messageId)).toBe(true);
+    expect(relaunch).not.toHaveBeenCalled();
+    expect(quit).not.toHaveBeenCalled();
+
+    await vi.waitFor(() => expect(refreshInPlace).toHaveBeenCalledOnce());
+    resolveRefresh({ ok: true });
+    await vi.waitFor(() => expect(coordinator.snapshot(`${harnessOrigin}/`)).toBeNull());
+    expect(sent.at(-1)).toBeNull();
+    expect(relaunch).not.toHaveBeenCalled();
+    expect(quit).not.toHaveBeenCalled();
+  });
+
+  it("restores installed notice with blocked detail and allows retrying, or falls back to restart when requested", async () => {
+    const relaunch = vi.fn();
+    const quit = vi.fn();
+    const refreshInPlace = vi.fn()
+      .mockResolvedValueOnce({ ok: false, blockedReason: "请先结束当前通话后再刷新" })
+      .mockResolvedValueOnce({ ok: false, fallbackToRestart: true });
+    const window: RuntimeUpdateNoticeWindow = {
+      getCurrentUrl: () => `${harnessOrigin}/`,
+      isDestroyed: () => false,
+      isVisible: () => true,
+      isFocused: () => true,
+      isMinimized: () => false,
+      restore: vi.fn(),
+      show: vi.fn(),
+      focus: vi.fn(),
+      send: vi.fn()
+    };
+    const coordinator = new RuntimeUpdateNoticeCoordinator({
+      getHarnessOrigin: () => harnessOrigin,
+      getWindow: () => window,
+      createNotification: () => undefined,
+      relaunch,
+      quit,
+      canRefreshInPlace: () => true,
+      refreshInPlace
+    });
+
+    coordinator.beginInstallation("inplace-2");
+    const installed = coordinator.completeInstallation("inplace-2");
+    expect(coordinator.restart(`${harnessOrigin}/`, installed.messageId)).toBe(true);
+
+    await vi.waitFor(() => expect(coordinator.snapshot(`${harnessOrigin}/`)).toMatchObject({
+      kind: "installed",
+      messageId: installed.messageId,
+      activationMode: "refresh",
+      detail: "请先结束当前通话后再刷新",
+      visible: true
+    }));
+    expect(relaunch).not.toHaveBeenCalled();
+
+    // User can retry immediately after resolving the blocker.
+    expect(coordinator.restart(`${harnessOrigin}/`, installed.messageId)).toBe(true);
+    await vi.waitFor(() => expect(relaunch).toHaveBeenCalledOnce());
+    expect(quit).toHaveBeenCalledOnce();
+  });
+
+  it("transitions to failed notice with explicit detail when in-place refresh rolls back", async () => {
+    const relaunch = vi.fn();
+    const quit = vi.fn();
+    const diagnostics: Array<{ event: string; error: string | undefined }> = [];
+    const window: RuntimeUpdateNoticeWindow = {
+      getCurrentUrl: () => `${harnessOrigin}/`,
+      isDestroyed: () => false,
+      isVisible: () => true,
+      isFocused: () => true,
+      isMinimized: () => false,
+      restore: vi.fn(),
+      show: vi.fn(),
+      focus: vi.fn(),
+      send: vi.fn()
+    };
+    const coordinator = new RuntimeUpdateNoticeCoordinator({
+      getHarnessOrigin: () => harnessOrigin,
+      getWindow: () => window,
+      createNotification: () => undefined,
+      relaunch,
+      quit,
+      canRefreshInPlace: () => true,
+      diagnostic: (event, details) => { diagnostics.push({ event, error: details.error }); },
+      refreshInPlace: async () => ({
+        ok: false,
+        outcome: "rolled-back",
+        detail: "新版本校验失败，已自动回退到当前版本。"
+      })
+    });
+
+    coordinator.beginInstallation("inplace-rb");
+    const installed = coordinator.completeInstallation("inplace-rb");
+    expect(coordinator.restart(`${harnessOrigin}/`, installed.messageId)).toBe(true);
+
+    await vi.waitFor(() => expect(coordinator.snapshot(`${harnessOrigin}/`)).toMatchObject({
+      kind: "failed",
+      visible: true,
+      detail: "新版本校验失败，已自动回退到当前版本。"
+    }));
+    expect(diagnostics).toContainEqual({
+      event: "refresh-rolled-back",
+      error: "新版本校验失败，已自动回退到当前版本。"
+    });
+    expect(relaunch).not.toHaveBeenCalled();
+    expect(quit).not.toHaveBeenCalled();
+  });
+
+  it("wires in-place refresh orchestrator, strict stop barriers, and page-state IPC in main.ts without app.relaunch", async () => {
+    const source = await readFile(path.join(process.cwd(), "src", "main.ts"), "utf8");
+    const fnStart = source.indexOf("function applyStagedRuntimeInPlace");
+    const fnEnd = source.indexOf("function cancelBackgroundDshHarnessInstall", fnStart);
+    expect(fnStart).toBeGreaterThan(-1);
+    expect(fnEnd).toBeGreaterThan(fnStart);
+    const body = source.slice(fnStart, fnEnd);
+    expect(body).toContain("executeInPlaceRuntimeRefresh");
+    expect(body).toContain("stopDshEngineStrictForRefresh");
+    expect(body).toContain("stopStandaloneCoreStrictForRefresh");
+    expect(body).toContain("conversationWindows.size > 0");
+    expect(body).toContain("longArticleWindows.size > 0");
+    expect(body).toContain("callWindow.isVisible()");
+    expect(body).toContain("rendererRuntimePageState");
+    expect(body).toContain("assertPreviousHarnessExited");
+    expect(body).toContain("validateProbationAlways: true");
+    expect(body).not.toContain("app.relaunch");
+    expect(body).not.toContain("app.quit");
+    expect(source).toContain("RUNTIME_UPDATE_NOTICE_PAGE_STATE_CHANNEL");
+    expect(source).toContain("supportsInPlaceRefresh === true");
+  });
+});

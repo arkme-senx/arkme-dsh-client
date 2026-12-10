@@ -5,6 +5,7 @@ import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createZstdDecompress } from "node:zlib";
 import { extract, type Headers } from "tar-stream";
+import { annotateArchiveFailure, archiveFailureDiagnostic } from "./archive-diagnostics.js";
 import { RuntimeArtifactValidationError, runtimeFailureScope } from "./errors.js";
 
 export interface RuntimeArchiveLimits {
@@ -52,14 +53,29 @@ export async function extractTarZstd(
     }
     unpackedBytes += size;
     const outputPath = path.join(destination, ...relativePath.split("/"));
-    if (header.type === "directory") {
-      await mkdir(outputPath, { recursive: true, mode: 0o755 });
-      stream.resume();
-      return;
+    let operation: "directory-create" | "parent-create" | "entry-write" = header.type === "directory" ? "directory-create" : "parent-create";
+    let writer: ReturnType<typeof createWriteStream> | undefined;
+    let opened = false;
+    const started = Date.now();
+    try {
+      if (header.type === "directory") {
+        await mkdir(outputPath, { recursive: true, mode: 0o755 });
+        stream.resume();
+        return;
+      }
+      await mkdir(path.dirname(outputPath), { recursive: true, mode: 0o755 });
+      const mode = (header.mode ?? 0) & 0o111 ? 0o755 : 0o644;
+      operation = "entry-write";
+      writer = createWriteStream(outputPath, { flags: "wx", mode });
+      writer.once("open", () => { opened = true; });
+      await pipeline(stream, writer);
+    } catch (error) {
+      await annotateArchiveFailure(error, outputPath, {
+        operation, entryIndex: entries, entryBytes: size, totalEntryBytes: unpackedBytes,
+        opened, bytesWritten: writer?.bytesWritten ?? 0, elapsedMs: Date.now() - started
+      });
+      throw error;
     }
-    await mkdir(path.dirname(outputPath), { recursive: true, mode: 0o755 });
-    const mode = (header.mode ?? 0) & 0o111 ? 0o755 : 0o644;
-    await pipeline(stream, createWriteStream(outputPath, { flags: "wx", mode }));
   };
 
   const input = Buffer.isBuffer(source) ? Readable.from(source) : createReadStream(source);
@@ -74,12 +90,15 @@ export async function extractTarZstd(
     ) {
       throw failure;
     }
-    throw new RuntimeArtifactValidationError(
+    const wrapped = new RuntimeArtifactValidationError(
       "ARCHIVE_INVALID",
       "Runtime archive could not be decoded as tar.zst",
       "install",
       { cause: failure }
     );
+    const diagnostic = archiveFailureDiagnostic(failure);
+    if (diagnostic) wrapped.stack = `${diagnostic}\n${wrapped.stack}`;
+    throw wrapped;
   }
 }
 

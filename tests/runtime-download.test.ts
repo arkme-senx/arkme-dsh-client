@@ -164,6 +164,30 @@ describe("runtime artifact download", () => {
     expect(progress.length).toBeLessThanOrEqual(101);
     expect(progress.at(-1)).toBe(100);
   });
+
+  test("emits 100% progress immediately when reusing a verified cached artifact", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "runtime-download-cache-hit-"));
+    temporaryDirectories.push(root);
+    const destination = path.join(root, "artifact.tar.zst");
+    const bytes = Buffer.from("cached-artifact-ok");
+    await writeFile(destination, bytes);
+    const progress: number[] = [];
+    const fetcher = vi.fn(async () => { throw new Error("network must not be called on cache hit"); });
+
+    await downloadRuntimeArtifact({
+      artifact: {
+        url: "https://d.jiwo.cc/artifact.tar.zst",
+        sha256: createHash("sha256").update(bytes).digest("hex"),
+        size: bytes.length
+      },
+      destination,
+      fetcher,
+      onProgress: percent => progress.push(percent)
+    });
+
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(progress).toEqual([100]);
+  });
 });
 
 

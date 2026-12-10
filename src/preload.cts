@@ -124,8 +124,10 @@ interface RuntimeUpdateNoticeRendererBridge {
 interface RuntimeUpdateNoticeSnapshot {
   schemaVersion: 1;
   messageId: string;
-  kind: "installing" | "installed" | "failed";
+  kind: "installing" | "installed" | "refreshing" | "failed";
   visible: boolean;
+  activationMode?: "restart" | "refresh";
+  detail?: string;
 }
 
 type DesktopLocationPermissionState =
@@ -376,15 +378,18 @@ function installRuntimeUpdateNoticeRenderer(
     const icon = documentRef.createElement("span");
     icon.className = "arkme-runtime-update-notice__icon";
     icon.setAttribute("aria-hidden", "true");
-    icon.textContent = snapshot.kind === "installing" ? "↻" : snapshot.kind === "installed" ? "✓" : "!";
+    icon.textContent = snapshot.kind === "installing" || snapshot.kind === "refreshing"
+      ? "↻"
+      : snapshot.kind === "installed" ? "✓" : "!";
     const message = documentRef.createElement("span");
     message.className = "arkme-runtime-update-notice__message";
-    message.textContent = runtimeUpdateNoticeMessage(snapshot.kind);
+    message.textContent = runtimeUpdateNoticeMessage(snapshot);
     const actions = documentRef.createElement("span");
     actions.className = "arkme-runtime-update-notice__actions";
 
     if (snapshot.kind === "installed") {
-      const restart = runtimeUpdateNoticeButton(documentRef, "立即重启", () => {
+      const actionLabel = snapshot.activationMode === "refresh" ? "立即刷新" : "立即重启";
+      const restart = runtimeUpdateNoticeButton(documentRef, actionLabel, () => {
         runtimeRestartPending = true;
         applyAppInstallingState(documentRef);
         void bridge.restart(snapshot.messageId).then(accepted => {
@@ -407,10 +412,13 @@ function installRuntimeUpdateNoticeRenderer(
       actions.append(runtimeUpdateNoticeButton(documentRef, "知道了", () => { dismiss(snapshot.messageId); }));
     }
 
-    const close = runtimeUpdateNoticeButton(documentRef, "×", () => { dismiss(snapshot.messageId); });
-    close.className = "arkme-runtime-update-notice__close";
-    close.setAttribute("aria-label", "关闭更新提示");
-    card.append(icon, message, actions, close);
+    card.append(icon, message, actions);
+    if (snapshot.kind !== "refreshing") {
+      const close = runtimeUpdateNoticeButton(documentRef, "×", () => { dismiss(snapshot.messageId); });
+      close.className = "arkme-runtime-update-notice__close";
+      close.setAttribute("aria-label", "关闭更新提示");
+      card.append(close);
+    }
     root.append(card);
     desktopUpdateNoticeStack(documentRef).append(root);
     applyAppInstallingState(documentRef);
@@ -422,7 +430,12 @@ function installRuntimeUpdateNoticeRenderer(
   };
   const acceptChange = (value: unknown) => {
     changeRevision += 1;
-    accept(value);
+    const parsed = parseRuntimeUpdateNoticeSnapshot(value);
+    if (parsed === null || parsed.kind !== "refreshing") {
+      runtimeRestartPending = false;
+    }
+    latest = parsed;
+    render();
   };
   const onDomReady = () => {
     domReady = true;
@@ -468,21 +481,40 @@ function parseRuntimeUpdateNoticeSnapshot(value: unknown): RuntimeUpdateNoticeSn
     || typeof candidate.messageId !== "string"
     || candidate.messageId.length === 0
     || candidate.messageId.length > 256
-    || (candidate.kind !== "installing" && candidate.kind !== "installed" && candidate.kind !== "failed")
+    || (
+      candidate.kind !== "installing"
+      && candidate.kind !== "installed"
+      && candidate.kind !== "refreshing"
+      && candidate.kind !== "failed"
+    )
     || typeof candidate.visible !== "boolean"
   ) return null;
+  const activationMode = candidate.activationMode === "refresh" || candidate.activationMode === "restart"
+    ? candidate.activationMode
+    : undefined;
+  const detail = typeof candidate.detail === "string" && candidate.detail.trim().length > 0 && candidate.detail.length <= 200
+    ? candidate.detail.trim()
+    : undefined;
   return {
     schemaVersion: 1,
     messageId: candidate.messageId,
     kind: candidate.kind,
-    visible: candidate.visible
+    visible: candidate.visible,
+    ...(activationMode === undefined ? {} : { activationMode }),
+    ...(detail === undefined ? {} : { detail })
   };
 }
 
-function runtimeUpdateNoticeMessage(kind: RuntimeUpdateNoticeSnapshot["kind"]): string {
-  if (kind === "installing") return "已检测到新版，正在后台安装…";
-  if (kind === "installed") return "新版本已安装，重启后激活。";
-  return "更新失败，当前版本可继续使用，下次启动自动重试。";
+function runtimeUpdateNoticeMessage(snapshot: RuntimeUpdateNoticeSnapshot): string {
+  if (snapshot.kind === "installing") return "已检测到新版，正在后台安装…";
+  if (snapshot.kind === "refreshing") return "正在刷新至新版本…";
+  if (snapshot.kind === "installed") {
+    if (snapshot.detail !== undefined) return snapshot.detail;
+    return snapshot.activationMode === "refresh"
+      ? "新版本已就绪，点击刷新立即生效。"
+      : "新版本已安装，重启后激活。";
+  }
+  return snapshot.detail ?? "更新失败，当前版本可继续使用，下次启动自动重试。";
 }
 
 const harnessVersionValue = ipcRenderer.sendSync("arkme-runtime:harness-version") as unknown;
@@ -493,6 +525,68 @@ reportDesktopNotificationPermission(currentDesktopNotificationPermission());
 const attentionCapabilities = parseDesktopAttentionCapabilities(
   ipcRenderer.sendSync("arkme-desktop:attention-capabilities") as unknown
 );
+let activeRuntimeRefreshGuardHandler: ((action: "acquire" | "release") => { ok?: unknown; reason?: unknown }) | null = null;
+const cancelledRefreshGuardIds = new Set<string>();
+function rememberCancelledRefreshGuardId(requestId: string): void {
+  cancelledRefreshGuardIds.add(requestId);
+  while (cancelledRefreshGuardIds.size > 32) {
+    const oldest = cancelledRefreshGuardIds.values().next().value;
+    if (oldest === undefined) break;
+    cancelledRefreshGuardIds.delete(oldest);
+  }
+}
+ipcRenderer.on("arkme:runtime-update-notice:refresh-guard", (_event, value: unknown) => {
+  if (value === null || typeof value !== "object") return;
+  const payload = value as { requestId?: unknown; action?: unknown };
+  if (typeof payload.requestId !== "string" || (payload.action !== "acquire" && payload.action !== "release")) return;
+  const handler = activeRuntimeRefreshGuardHandler;
+  if (payload.action === "release") {
+    rememberCancelledRefreshGuardId(payload.requestId);
+    if (handler !== null) {
+      try { handler("release"); } catch { /* ignore */ }
+    }
+    ipcRenderer.send("arkme:runtime-update-notice:refresh-guard-reply", {
+      requestId: payload.requestId,
+      ok: true
+    });
+    return;
+  }
+  if (cancelledRefreshGuardIds.has(payload.requestId)) {
+    ipcRenderer.send("arkme:runtime-update-notice:refresh-guard-reply", {
+      requestId: payload.requestId,
+      ok: false,
+      reason: "cancelled"
+    });
+    return;
+  }
+  if (handler === null) {
+    ipcRenderer.send("arkme:runtime-update-notice:refresh-guard-reply", {
+      requestId: payload.requestId,
+      ok: false,
+      reason: "guard-unavailable"
+    });
+    return;
+  }
+  try {
+    const result = handler("acquire");
+    const ok = result !== null && typeof result === "object" && result.ok === true;
+    const reason = result !== null && typeof result === "object" && typeof result.reason === "string"
+      ? result.reason
+      : undefined;
+    ipcRenderer.send("arkme:runtime-update-notice:refresh-guard-reply", {
+      requestId: payload.requestId,
+      ok,
+      ...(reason === undefined ? {} : { reason })
+    });
+  } catch {
+    ipcRenderer.send("arkme:runtime-update-notice:refresh-guard-reply", {
+      requestId: payload.requestId,
+      ok: false,
+      reason: "guard-error"
+    });
+  }
+});
+
 let initialAppUpdateCheck = true;
 const harnessReadyNonce = ipcRenderer.sendSync("arkme-runtime:page-ready-nonce") as unknown;
 let harnessReadyNotified = false;
@@ -623,6 +717,28 @@ contextBridge.exposeInMainWorld(
     runtimeUpdate: Object.freeze({
       snapshot: async () => parseRuntimeUpdateNoticeSnapshot(await ipcRenderer.invoke("arkme:runtime-update-notice:snapshot")),
       open: async (messageId: string) => await ipcRenderer.invoke("arkme:runtime-update-notice:open", messageId) as boolean,
+      reportPageState(state: { status?: unknown; directRecordingBusy?: unknown; pendingLocalRecordings?: unknown }): void {
+        if (state === null || typeof state !== "object") return;
+        const status = state.status === "error"
+          ? "error"
+          : state.status === "loading"
+            ? "loading"
+            : "ready";
+        ipcRenderer.send("arkme:runtime-update-notice:page-state", {
+          status,
+          directRecordingBusy: state.directRecordingBusy === true,
+          pendingLocalRecordings: state.pendingLocalRecordings === true
+        });
+      },
+      onRefreshGuard(handler: (action: "acquire" | "release") => { ok?: unknown; reason?: unknown }): () => void {
+        if (typeof handler !== "function") return () => {};
+        activeRuntimeRefreshGuardHandler = handler;
+        return () => {
+          if (activeRuntimeRefreshGuardHandler === handler) {
+            activeRuntimeRefreshGuardHandler = null;
+          }
+        };
+      },
       onChanged(listener: (state: RuntimeUpdateNoticeSnapshot | null) => void): () => void {
         const handler = (_event: Electron.IpcRendererEvent, value: unknown) => {
           const state = parseRuntimeUpdateNoticeSnapshot(value);
@@ -1126,5 +1242,42 @@ if (window.top === window) {
     restart: () => ipcRenderer.invoke(enginePrefix + "restart"),
     repairSafeMode: () => ipcRenderer.invoke(enginePrefix + "repair-safe-mode"),
     setLazy: (lazy: boolean) => ipcRenderer.invoke(enginePrefix + "set-lazy", lazy === true)
+  }));
+
+  // Dedicated, versioned miniapp window bridge; never expose generic IPC to web content.
+  const miniAppPrefix = "arkme-miniapp:";
+  contextBridge.exposeInMainWorld("arkmeMiniApp", Object.freeze({
+    version: 1,
+    account: (account: string | null) => ipcRenderer.invoke(miniAppPrefix + "account", account),
+    focusExisting: (accountKey: string, windowKey: string, expectedSessionId?: string) =>
+      ipcRenderer.invoke(miniAppPrefix + "focus-existing", accountKey, windowKey, expectedSessionId),
+    open: (target: unknown) => ipcRenderer.invoke(miniAppPrefix + "open", target),
+    context: () => ipcRenderer.invoke(miniAppPrefix + "context"),
+    active: () => ipcRenderer.invoke(miniAppPrefix + "active"),
+    visitStarted: (info: unknown) => ipcRenderer.invoke(miniAppPrefix + "visit-started", info),
+    setTitle: (title: string) => ipcRenderer.invoke(miniAppPrefix + "set-title", title),
+    setBounds: (bounds: unknown) => ipcRenderer.invoke(miniAppPrefix + "set-bounds", bounds),
+    prefillArko: (prompt: string) => ipcRenderer.invoke(miniAppPrefix + "prefill-arko", prompt),
+    close: () => ipcRenderer.invoke(miniAppPrefix + "close"),
+    onContextChanged: (listener: (value: unknown) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, value: unknown) => listener(value);
+      ipcRenderer.on(miniAppPrefix + "context-changed", handler);
+      return () => { ipcRenderer.removeListener(miniAppPrefix + "context-changed", handler); };
+    },
+    onInvalidated: (listener: () => void) => {
+      const handler = () => listener();
+      ipcRenderer.on(miniAppPrefix + "invalidated", handler);
+      return () => { ipcRenderer.removeListener(miniAppPrefix + "invalidated", handler); };
+    },
+    onPrefillArko: (listener: (value: unknown) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, value: unknown) => listener(value);
+      ipcRenderer.on(miniAppPrefix + "prefill-arko", handler);
+      return () => { ipcRenderer.removeListener(miniAppPrefix + "prefill-arko", handler); };
+    },
+    onClosed: (listener: (value: unknown) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, value: unknown) => listener(value);
+      ipcRenderer.on(miniAppPrefix + "closed", handler);
+      return () => { ipcRenderer.removeListener(miniAppPrefix + "closed", handler); };
+    },
   }));
 }

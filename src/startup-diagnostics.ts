@@ -66,11 +66,13 @@ export async function startupLifecycleTail(file: string, since = 0): Promise<str
         const parsed = JSON.parse(match[2]!) as Record<string, unknown>;
         if (latest < 0 && (typeof parsed.atMs !== 'number' || parsed.atMs < since)) continue;
         const safe: Record<string, number | boolean | string> = {};
-        for (const key of ['timeoutMs','healthChecks','pollCount','code','expected','atMs','elapsedMs','lastHealthStatus','status','nativeHresult','commandExitCode','exited']) {
+        for (const key of ['timeoutMs','healthChecks','pollCount','code','expected','atMs','elapsedMs','lastHealthStatus','status','nativeHresult','commandExitCode','exited','stdoutBytes','stderrBytes','firstOutputMs','lastOutputAgoMs']) {
           const v = parsed[key];
           if ((typeof v === 'number' && Number.isSafeInteger(v)) || ((key === 'expected' || key === 'exited') && typeof v === 'boolean')) safe[key] = v;
         }
         const enums: Record<string, readonly string[]> = {
+          moduleError: ['none','ERR_MODULE_NOT_FOUND','MODULE_NOT_FOUND'],
+          missingDependency: ['none','ali-oss','ws','semver'],
           failureKind: ['readiness-timeout','startup-error'],
           signal: ['SIGTERM','SIGKILL'],
           signalResult: ['sent','failed','already-exited'],

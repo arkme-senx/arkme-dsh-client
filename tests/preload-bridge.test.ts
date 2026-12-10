@@ -553,6 +553,56 @@ describe("desktop notification preload", () => {
     expect(findByText(document.documentElement, "新版本已安装，重启后激活。")).toBeDefined();
     expect(findByText(document.documentElement, "已检测到新版，正在后台安装…")).toBeUndefined();
   });
+
+  it("renders in-place refresh copy, refreshing state, blocked detail retry, and null clear", async () => {
+    const { document, emit, invokeCalls } = await executePreload("0.1.0-rc.8");
+    await vi.waitFor(() => expect(document.getElementById("arkme-runtime-update-notice")).not.toBeNull());
+
+    emit("arkme:runtime-update-notice:changed", {
+      schemaVersion: 1,
+      messageId: "attempt-refresh:installed",
+      kind: "installed",
+      activationMode: "refresh",
+      visible: true
+    });
+    const ready = document.getElementById("arkme-runtime-update-notice")!;
+    expect(findByText(ready, "新版本已就绪，点击刷新立即生效。")).toBeDefined();
+    const refreshBtn = findByText(ready, "立即刷新");
+    expect(refreshBtn).toBeDefined();
+    refreshBtn!.click();
+    await vi.waitFor(() => expect(invokeCalls).toContainEqual({
+      channel: "arkme:runtime-update-notice:restart",
+      args: ["attempt-refresh:installed"]
+    }));
+
+    emit("arkme:runtime-update-notice:changed", {
+      schemaVersion: 1,
+      messageId: "attempt-refresh:refreshing",
+      kind: "refreshing",
+      activationMode: "refresh",
+      visible: true
+    });
+    const refreshing = document.getElementById("arkme-runtime-update-notice")!;
+    expect(findByText(refreshing, "正在刷新至新版本…")).toBeDefined();
+    expect(findByText(refreshing, "×")).toBeUndefined();
+
+    emit("arkme:runtime-update-notice:changed", {
+      schemaVersion: 1,
+      messageId: "attempt-refresh:installed",
+      kind: "installed",
+      activationMode: "refresh",
+      detail: "请先结束当前通话后再刷新",
+      visible: true
+    });
+    const blocked = document.getElementById("arkme-runtime-update-notice")!;
+    expect(findByText(blocked, "请先结束当前通话后再刷新")).toBeDefined();
+    const retryBtn = findByText(blocked, "立即刷新");
+    expect(retryBtn).toBeDefined();
+    expect(retryBtn!.disabled).toBe(false);
+
+    emit("arkme:runtime-update-notice:changed", null);
+    expect(document.getElementById("arkme-runtime-update-notice")).toBeNull();
+  });
 });
 
 describe("desktop location preload", () => {
@@ -904,26 +954,81 @@ it("retains the latest acknowledged restore value when a newer save fails", asyn
 });
 
 describe('runtime update sidebar bridge', () => {
-  it('exposes a frozen snapshot/open/events bridge with safe state parsing', async () => {
-    const { exposed, invokeCalls, emit } = await executePreload('0.2.1-rc.2');
+  it('exposes a frozen snapshot/open/events/reportPageState/onRefreshGuard bridge with fail-closed guard and rollback detail', async () => {
+    const { exposed, invokeCalls, sendCalls, emit, document } = await executePreload('0.2.1-rc.2');
     const desktop = exposed.arkmeDesktop as { runtimeUpdate: {
       snapshot(): Promise<unknown>;
       open(messageId: string): Promise<boolean>;
       onChanged(listener: (state: unknown) => void): () => void;
+      reportPageState(state: { status?: string; directRecordingBusy?: boolean; pendingLocalRecordings?: boolean }): void;
+      onRefreshGuard(handler: (action: 'acquire' | 'release') => { ok: boolean; reason?: string }): () => void;
     }};
     expect(Object.isFrozen(desktop.runtimeUpdate)).toBe(true);
     await desktop.runtimeUpdate.snapshot();
     await desktop.runtimeUpdate.open('attempt:installed');
     expect(invokeCalls).toContainEqual({ channel: 'arkme:runtime-update-notice:open', args: ['attempt:installed'] });
     expect(invokeCalls.some(call => call.channel === 'arkme:runtime-update-notice:restart')).toBe(false);
+
+    desktop.runtimeUpdate.reportPageState({ status: 'error', directRecordingBusy: true, pendingLocalRecordings: false });
+    expect(sendCalls).toContainEqual({
+      channel: 'arkme:runtime-update-notice:page-state',
+      args: [{ status: 'error', directRecordingBusy: true, pendingLocalRecordings: false }]
+    });
+
+    // Fail-closed when no refresh guard handler is registered yet.
+    emit('arkme:runtime-update-notice:refresh-guard', { requestId: 'req-unmounted', action: 'acquire' });
+    expect(sendCalls).toContainEqual({
+      channel: 'arkme:runtime-update-notice:refresh-guard-reply',
+      args: [{ requestId: 'req-unmounted', ok: false, reason: 'guard-unavailable' }]
+    });
+
+    // Delegates to registered refresh guard handler and cleans up on unsubscribe.
+    const guardHandler = vi.fn((action: 'acquire' | 'release') => (
+      action === 'acquire' ? { ok: false, reason: 'recording-busy' } : { ok: true }
+    ));
+    const unregister = desktop.runtimeUpdate.onRefreshGuard(guardHandler);
+    emit('arkme:runtime-update-notice:refresh-guard', { requestId: 'req-busy', action: 'acquire' });
+    expect(sendCalls).toContainEqual({
+      channel: 'arkme:runtime-update-notice:refresh-guard-reply',
+      args: [{ requestId: 'req-busy', ok: false, reason: 'recording-busy' }]
+    });
+    emit('arkme:runtime-update-notice:refresh-guard', { requestId: 'req-rel', action: 'release' });
+    expect(sendCalls).toContainEqual({
+      channel: 'arkme:runtime-update-notice:refresh-guard-reply',
+      args: [{ requestId: 'req-rel', ok: true }]
+    });
+
+    // P2-1: A late acquire arriving after its release/cancel requestId must NOT re-lock the store.
+    guardHandler.mockClear();
+    emit('arkme:runtime-update-notice:refresh-guard', { requestId: 'req-late-cancel', action: 'release' });
+    emit('arkme:runtime-update-notice:refresh-guard', { requestId: 'req-late-cancel', action: 'acquire' });
+    expect(guardHandler).toHaveBeenCalledTimes(1);
+    expect(guardHandler).toHaveBeenCalledWith('release');
+    expect(sendCalls).toContainEqual({
+      channel: 'arkme:runtime-update-notice:refresh-guard-reply',
+      args: [{ requestId: 'req-late-cancel', ok: false, reason: 'cancelled' }]
+    });
+    unregister();
+
     const listener = vi.fn();
     const stop = desktop.runtimeUpdate.onChanged(listener);
     const state = { schemaVersion: 1, messageId: 'attempt:installed', kind: 'installed', visible: false };
     emit('arkme:runtime-update-notice:changed', state);
     expect(listener).toHaveBeenLastCalledWith(state);
+
+    emit('arkme:runtime-update-notice:changed', {
+      schemaVersion: 1,
+      messageId: 'attempt:failed',
+      kind: 'failed',
+      visible: true,
+      detail: '新版本校验失败，已自动回退到当前版本。'
+    });
+    const rollbackMessage = findByText(document.documentElement, '新版本校验失败，已自动回退到当前版本。');
+    expect(rollbackMessage).toBeDefined();
+
     stop();
     emit('arkme:runtime-update-notice:changed', { ...state, visible: true });
-    expect(listener).toHaveBeenCalledTimes(1);
+    expect(listener).toHaveBeenCalledTimes(2);
   });
 });
 
