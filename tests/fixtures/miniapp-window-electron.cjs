@@ -89,6 +89,8 @@ async function waitFor(fn, timeoutMs = 12_000, intervalMs = 50) {
 }
 
 (async () => {
+  // Prevent Electron's default window-all-closed quit(0) from racing cleanup(1) on test failure.
+  app.on('window-all-closed', () => {});
   tempDir = await mkdtemp(path.join(tmpdir(), 'arkme-miniapp-window-e2e-'));
   app.setPath('userData', path.join(tempDir, 'browser'));
   await app.whenReady();
@@ -319,15 +321,17 @@ async function waitFor(fn, timeoutMs = 12_000, intervalMs = 50) {
 
   assert.equal(await mainWin.webContents.executeJavaScript(`window.arkmeMiniApp.account('prod:11')`), true);
 
-  // 1. Open MiniApp A (responsive wide) in a NEW Electron window
+  // 1. Open MiniApp A (responsive wide, unified-v1 chrome) in a NEW Electron window
   await mainWin.webContents.executeJavaScript(`window.arkmeMiniApp.open(${JSON.stringify({
     accountKey: 'prod:11',
     windowKey: 'cloud:prod:11:mp-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:',
     sessionId: sessionA.sessionId,
     extensionId: sessionA.extensionId,
     title: sessionA.name,
+    shareUrl: 'https://jotmo.cc/share/e2e-wide',
     session: sessionA,
-    initialBounds: { width: 1396, height: 956, maximized: false },
+    initialBounds: { width: 1396, height: 936, maximized: false },
+    preferredChrome: 'unified-v1',
   })})`);
 
   const allAfterA = BrowserWindow.getAllWindows();
@@ -357,27 +361,64 @@ async function waitFor(fn, timeoutMs = 12_000, intervalMs = 50) {
   assert.ok(iframeRequestsServed >= 1, 'Sandboxed iframe must load from isolated loopback preview server');
   assert.ok(visitOpenCalls.some(c => c.sessionId === sessionA.sessionId), 'visit-open must be called for MiniApp A');
 
+  // Verify unified single-row 36px chrome on macOS/Windows (native 34px on Linux)
+  const expectedChromeMode = process.platform === 'darwin' ? 'unified-mac' : process.platform === 'win32' ? 'unified-win' : 'native';
+  const expectedHeaderHeight = expectedChromeMode === 'native' ? 34 : 36;
+  const headerMetricsA = await winA.webContents.executeJavaScript(`(() => {
+    const h = document.querySelector('[data-miniapp-window-header="true"]');
+    const rect = h ? h.getBoundingClientRect() : null;
+    const iframeRect = document.querySelector('iframe')?.getBoundingClientRect() ?? null;
+    return {
+      mode: h?.getAttribute('data-miniapp-chrome-mode'),
+      dragActive: h?.getAttribute('data-drag-active'),
+      height: rect ? Math.round(rect.height) : -1,
+      iframeTop: iframeRect ? Math.round(iframeRect.top) : -1,
+    };
+  })()`);
+  assert.equal(headerMetricsA.mode, expectedChromeMode, `Expected unified chrome mode ${expectedChromeMode}, got ${JSON.stringify(headerMetricsA)}`);
+  assert.equal(headerMetricsA.height, expectedHeaderHeight, `Expected single-row header height ${expectedHeaderHeight}px, got ${JSON.stringify(headerMetricsA)}`);
+  assert.equal(headerMetricsA.iframeTop, expectedHeaderHeight, `Expected iframe to start directly at y=${expectedHeaderHeight}px without double header`);
+  if (expectedChromeMode !== 'native') {
+    assert.equal(headerMetricsA.dragActive, 'true', 'Unified header must enable drag region');
+  }
+
   // Prove main window stays 100% unobstructed and interactive while MiniApp A is open!
   await mainWin.webContents.executeJavaScript(`document.getElementById('main-work-btn').click(); document.getElementById('main-work-btn').click();`);
   const mainClicks = await mainWin.webContents.executeJavaScript(`document.getElementById('click-count').textContent`);
   assert.equal(mainClicks, '2', 'Main window controls must remain fully interactive while MiniApp window is open');
   assert.equal(await mainWin.webContents.executeJavaScript(`document.querySelector('[aria-modal="true"]')`), null, 'Main window must have zero modal backdrop');
 
-  // 2. Open MiniApp B (compact portrait) simultaneously -> 3 independent windows!
+  // 2. Open MiniApp B (compact portrait, unified-v1 chrome) simultaneously -> 3 independent windows!
   await mainWin.webContents.executeJavaScript(`window.arkmeMiniApp.open(${JSON.stringify({
     accountKey: 'prod:11',
     windowKey: 'cloud:prod:11:mp-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:',
     sessionId: sessionB.sessionId,
     extensionId: sessionB.extensionId,
     title: sessionB.name,
+    shareUrl: 'https://jotmo.cc/share/e2e-compact',
     session: sessionB,
-    initialBounds: { width: 436, height: 876, maximized: false },
+    initialBounds: { width: 436, height: 856, maximized: false },
+    preferredChrome: 'unified-v1',
   })})`);
   assert.equal(BrowserWindow.getAllWindows().length, 3, 'Multiple MiniApps must be able to run simultaneously in independent windows');
   const winB = BrowserWindow.getAllWindows().find(w => w.id !== mainWin.id && w.id !== winA.id);
   assert.ok(winB, 'MiniApp B window must exist');
 
   await waitFor(async () => winB.getTitle().includes('饮水打卡助手 · 运行中'), 12_000);
+
+  // Verify narrow compact window stays strictly single-row (36px, NEVER wraps!)
+  const headerMetricsB = await winB.webContents.executeJavaScript(`(() => {
+    const h = document.querySelector('[data-miniapp-window-header="true"]');
+    const rect = h ? h.getBoundingClientRect() : null;
+    return {
+      mode: h?.getAttribute('data-miniapp-chrome-mode'),
+      density: h?.getAttribute('data-miniapp-header-density'),
+      height: rect ? Math.round(rect.height) : -1,
+    };
+  })()`);
+  assert.equal(headerMetricsB.mode, expectedChromeMode);
+  assert.equal(headerMetricsB.density, 'narrow');
+  assert.equal(headerMetricsB.height, expectedHeaderHeight, `Compact 436px window header must never wrap; got ${JSON.stringify(headerMetricsB)}`);
 
   // Focus dedup check: focusExisting for MiniApp A returns true without spawning a 4th window
   const focusedA = await mainWin.webContents.executeJavaScript(`window.arkmeMiniApp.focusExisting('prod:11', 'cloud:prod:11:mp-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:')`);
@@ -394,6 +435,14 @@ async function waitFor(fn, timeoutMs = 12_000, intervalMs = 50) {
     await writeFile(path.join(screenshotDir, 'e2e-main-window.png'), imgMain.toPNG());
     await writeFile(path.join(screenshotDir, 'e2e-miniapp-a-wide.png'), imgA.toPNG());
     await writeFile(path.join(screenshotDir, 'e2e-miniapp-b-compact.png'), imgB.toPNG());
+
+    // Also capture overflow menu open on wide window & close it afterwards
+    await winA.webContents.executeJavaScript(`document.querySelector('[data-miniapp-more-menu-trigger="true"]')?.click()`);
+    await new Promise(resolve => setTimeout(resolve, 200));
+    const imgMenu = await winA.webContents.capturePage();
+    await writeFile(path.join(screenshotDir, 'e2e-miniapp-a-menu.png'), imgMenu.toPNG());
+    await winA.webContents.executeJavaScript(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))`);
+    await new Promise(resolve => setTimeout(resolve, 150));
   }
 
   // 3. Test lossless resize in MiniApp B (compact -> try wide): OS window widens, exact same iframe node preserved!
@@ -424,7 +473,52 @@ async function waitFor(fn, timeoutMs = 12_000, intervalMs = 50) {
     return closedEvents.some(e => e.sessionId === sessionB.sessionId && typeof e.visitId === 'string');
   }, 5_000);
 
-  // 5. Test security guards: device-lock blocks opening new windows AND blocks child prefill-arko on already-open windows
+  // 5. Test security guards: device-lock blocks opening new windows, blocks child prefill-arko, AND suppresses managed shortcuts
+  const primaryModifier = process.platform === 'darwin' ? 'meta' : 'control';
+  // 5a. Before lock: real before-input-event shortcuts (Cmd/Ctrl+, and Cmd/Ctrl+R) work cleanly without reloading outer host page
+  await winA.webContents.executeJavaScript(`window.__outerBootMarker = 'alive-v1'`);
+  winA.focus();
+  winA.webContents.sendInputEvent({ type: 'keyDown', keyCode: ',', modifiers: [primaryModifier] });
+  winA.webContents.sendInputEvent({ type: 'keyUp', keyCode: ',', modifiers: [primaryModifier] });
+  await waitFor(async () => await winA.webContents.executeJavaScript(`Boolean(document.querySelector('[data-miniapp-settings-panel="true"]'))`), 5_000);
+  // Close settings via same shortcut
+  winA.webContents.sendInputEvent({ type: 'keyDown', keyCode: ',', modifiers: [primaryModifier] });
+  winA.webContents.sendInputEvent({ type: 'keyUp', keyCode: ',', modifiers: [primaryModifier] });
+  await waitFor(async () => await winA.webContents.executeJavaScript(`!document.querySelector('[data-miniapp-settings-panel="true"]')`), 5_000);
+
+  // Cmd/Ctrl+R reloads ONLY the sandboxed iframe (outer page marker survives!)
+  const iframeSrcBeforeShortcutReload = await winA.webContents.executeJavaScript(`document.querySelector('iframe')?.getAttribute('src')`);
+  winA.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'R', modifiers: [primaryModifier] });
+  winA.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'R', modifiers: [primaryModifier] });
+  await waitFor(async () => {
+    const srcNow = await winA.webContents.executeJavaScript(`document.querySelector('iframe')?.getAttribute('src')`);
+    return Boolean(srcNow && srcNow !== iframeSrcBeforeShortcutReload);
+  }, 5_000);
+  assert.equal(await winA.webContents.executeJavaScript(`window.__outerBootMarker`), 'alive-v1', 'Cmd/Ctrl+R must reload only sandboxed iframe, never outer shell document');
+
+  // 5a-2. Old-plugin compatibility quadrant: opening without preferredChrome must fall back to native chrome (34px) and NOT intercept Cmd/Ctrl+,
+  await mainWin.webContents.executeJavaScript(`window.arkmeMiniApp.open(${JSON.stringify({
+    accountKey: 'prod:11',
+    windowKey: 'cloud:prod:11:mp-legacy-no-chrome:',
+    sessionId: sessionB.sessionId,
+    extensionId: sessionB.extensionId,
+    title: '旧插件兼容窗',
+    session: sessionB,
+    initialBounds: { width: 436, height: 856, maximized: false },
+  })})`);
+  const winLegacy = BrowserWindow.getAllWindows().find(w => w.id !== mainWin.id && w.id !== winA.id);
+  assert.ok(winLegacy, 'Legacy compatibility window must open');
+  await waitFor(async () => await winLegacy.webContents.executeJavaScript(`Boolean(document.querySelector('[data-miniapp-window-header="true"]'))`), 8_000);
+  const legacyMetrics = await winLegacy.webContents.executeJavaScript(`(() => {
+    const h = document.querySelector('[data-miniapp-window-header="true"]');
+    return { mode: h?.getAttribute('data-miniapp-chrome-mode'), dragActive: h?.getAttribute('data-drag-active'), height: Math.round(h?.getBoundingClientRect().height ?? -1) };
+  })()`);
+  assert.equal(legacyMetrics.mode, 'native', `Omitting preferredChrome must keep native window chrome, got ${JSON.stringify(legacyMetrics)}`);
+  assert.equal(legacyMetrics.dragActive, 'false');
+  assert.equal(legacyMetrics.height, 34);
+  winLegacy.close();
+  await waitFor(async () => winLegacy.isDestroyed() && BrowserWindow.getAllWindows().length === 2, 5_000);
+
   guardBlocked = '设备已锁定，请解锁后再打开小程序';
   const lockBlockedErr = await mainWin.webContents.executeJavaScript(`window.arkmeMiniApp.open(${JSON.stringify({
     accountKey: 'prod:11',
@@ -437,6 +531,18 @@ async function waitFor(fn, timeoutMs = 12_000, intervalMs = 50) {
   assert.ok(lockBlockedErr && lockBlockedErr.includes('设备已锁定'), `Expected device lock rejection, got: ${lockBlockedErr}`);
   const prefillWhileLocked = await winA.webContents.executeJavaScript(`window.arkmeMiniApp.prefillArko('should-be-blocked-while-locked')`);
   assert.equal(prefillWhileLocked, false, 'Child prefillArko must be rejected while device is locked');
+  // While locked: Cmd/Ctrl+,, Cmd/Ctrl+R, and Cmd/Ctrl+Shift+R must all be suppressed (neither opens settings nor reloads iframe/outer host)
+  const iframeSrcWhileLocked = await winA.webContents.executeJavaScript(`document.querySelector('iframe')?.getAttribute('src')`);
+  winA.webContents.sendInputEvent({ type: 'keyDown', keyCode: ',', modifiers: [primaryModifier] });
+  winA.webContents.sendInputEvent({ type: 'keyUp', keyCode: ',', modifiers: [primaryModifier] });
+  winA.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'R', modifiers: [primaryModifier] });
+  winA.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'R', modifiers: [primaryModifier] });
+  winA.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'R', modifiers: [primaryModifier, 'shift'] });
+  winA.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'R', modifiers: [primaryModifier, 'shift'] });
+  await new Promise(resolve => setTimeout(resolve, 250));
+  assert.equal(await winA.webContents.executeJavaScript(`Boolean(document.querySelector('[data-miniapp-settings-panel="true"]'))`), false, 'Locked window must not open settings via Cmd/Ctrl+,');
+  assert.equal(await winA.webContents.executeJavaScript(`document.querySelector('iframe')?.getAttribute('src')`), iframeSrcWhileLocked, 'Locked window must not reload iframe via Cmd/Ctrl+R or Shift+R');
+  assert.equal(await winA.webContents.executeJavaScript(`window.__outerBootMarker`), 'alive-v1', 'Locked window must not bypass guard via native reload or forceReload');
   guardBlocked = null;
 
   // 5b. Negative IPC sender-authority checks: child window must NEVER call main-only account() or opener-only open()
