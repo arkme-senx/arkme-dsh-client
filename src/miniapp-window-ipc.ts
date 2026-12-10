@@ -5,7 +5,10 @@ import {
   clampMiniAppWindowBounds,
   MINIAPP_WINDOW_MIN_HEIGHT,
   MINIAPP_WINDOW_MIN_WIDTH,
+  MINIAPP_WINDOW_NATIVE_HEADER_HEIGHT_PX,
   MiniAppWindows,
+  resolveMiniAppTitleBarOverlay,
+  resolveMiniAppWindowChrome,
   type MiniAppWindowBoundsRequest,
   type MiniAppWindowOpenGuardResult,
 } from "./miniapp-windows.js";
@@ -72,6 +75,11 @@ export function installMiniAppWindowIpc(options: {
   const manager = new MiniAppWindows({
     scope: options.scope,
     ...(options.canOpen ? { canOpen: options.canOpen } : {}),
+    resolveChrome: preferredChrome => resolveMiniAppWindowChrome(
+      preferredChrome,
+      process.platform,
+      { disableUnified: process.env.ARKME_MINIAPP_DISABLE_UNIFIED_CHROME === "1" },
+    ),
     notifyClosed: payload => {
       safeSend(options.main(), prefix + "closed", payload);
     },
@@ -99,6 +107,27 @@ export function installMiniAppWindowIpc(options: {
         cascadeIndex: existingCount,
       });
 
+      const resolvedChrome = target.resolvedChrome ?? { mode: "native" as const, heightPx: MINIAPP_WINDOW_NATIVE_HEADER_HEIGHT_PX };
+      const supportsCommandBridge = target.preferredChrome === "unified-v1";
+      const macTrafficLightPosition = { x: 12, y: 12 };
+      const chromeOptions: Partial<Electron.BrowserWindowConstructorOptions> =
+        resolvedChrome.mode === "unified-mac"
+          ? {
+              frame: true,
+              titleBarStyle: "hidden",
+              trafficLightPosition: macTrafficLightPosition,
+            }
+          : resolvedChrome.mode === "unified-win"
+            ? {
+                frame: true,
+                titleBarStyle: "hidden",
+                titleBarOverlay: resolveMiniAppTitleBarOverlay(nativeTheme.shouldUseDarkColors),
+              }
+            : {
+                frame: true,
+                titleBarStyle: "default",
+              };
+
       const window = new BrowserWindow({
         x: initial.x,
         y: initial.y,
@@ -108,8 +137,7 @@ export function installMiniAppWindowIpc(options: {
         minHeight: Math.min(MINIAPP_WINDOW_MIN_HEIGHT, workArea.height),
         show: false,
         title: formatMiniAppTitle(target.title, resolveAppName()),
-        frame: true,
-        titleBarStyle: "default",
+        ...chromeOptions,
         backgroundColor: miniAppWindowBackgroundColor(),
         autoHideMenuBar: true,
         modal: false,
@@ -133,9 +161,21 @@ export function installMiniAppWindowIpc(options: {
       const onThemeUpdated = () => {
         if (!window.isDestroyed()) {
           window.setBackgroundColor(miniAppWindowBackgroundColor());
+          if (resolvedChrome.mode === "unified-win" && typeof window.setTitleBarOverlay === "function") {
+            window.setTitleBarOverlay(resolveMiniAppTitleBarOverlay(nativeTheme.shouldUseDarkColors));
+          }
         }
       };
       nativeTheme.on("updated", onThemeUpdated);
+      window.on("enter-full-screen", () => {
+        safeSend(window, prefix + "chrome-state", { isFullScreen: true });
+      });
+      window.on("leave-full-screen", () => {
+        if (resolvedChrome.mode === "unified-mac" && !window.isDestroyed() && typeof window.setWindowButtonPosition === "function") {
+          window.setWindowButtonPosition(macTrafficLightPosition);
+        }
+        safeSend(window, prefix + "chrome-state", { isFullScreen: false });
+      });
       window.on("closed", () => {
         childOrigins.delete(childId);
         nativeTheme.off("updated", onThemeUpdated);
@@ -157,16 +197,36 @@ export function installMiniAppWindowIpc(options: {
         return { action: "deny" };
       });
       window.webContents.on("before-input-event", (event, input) => {
-        if (
-          input.type === "keyDown"
-          && input.key.toLowerCase() === "w"
-          && (process.platform === "darwin" ? input.meta && !input.control : input.control && !input.meta)
-          && !input.alt
-          && !input.shift
-        ) {
+        if (input.type !== "keyDown") return;
+        const primaryMod = process.platform === "darwin"
+          ? (input.meta && !input.control)
+          : (input.control && !input.meta);
+        if (!primaryMod || input.alt) return;
+        const lowerKey = input.key.toLowerCase();
+        if (lowerKey === "w" && !input.shift) {
           event.preventDefault();
           if (!window.isDestroyed()) window.close();
+          return;
         }
+        // Only intercept window command shortcuts for plugins that opted into the unified-v1 contract;
+        // older plugins without onCommand keep legacy input dispatch untouched.
+        if (!supportsCommandBridge) return;
+        let command: "reload" | "toggle-settings" | "toggle-size-mode" | undefined;
+        if (lowerKey === "r") {
+          // Intercept both Cmd/Ctrl+R and Cmd/Ctrl+Shift+R (forceReload) so locked/unlocked windows
+          // never hard-reload the outer plugin host document.
+          command = "reload";
+        } else if (input.key === "," && !input.shift) {
+          command = "toggle-settings";
+        } else if (lowerKey === "m" && input.shift) {
+          command = "toggle-size-mode";
+        }
+        if (!command) return;
+        // Always suppress default browser reload/menu dispatch for managed shortcuts, even when locked or repeating.
+        event.preventDefault();
+        if (input.isAutoRepeat) return;
+        if (!manager.isActive(childId) || window.isDestroyed()) return;
+        safeSend(window, prefix + "command", command);
       });
       window.webContents.on("render-process-gone", () => {
         if (!window.isDestroyed()) window.destroy();
@@ -179,6 +239,7 @@ export function installMiniAppWindowIpc(options: {
         restore: () => { if (!window.isDestroyed()) window.restore(); },
         maximize: () => { if (!window.isDestroyed() && !window.isMaximized()) window.maximize(); },
         isMinimized: () => !window.isDestroyed() && window.isMinimized(),
+        isFullScreen: () => !window.isDestroyed() && window.isFullScreen(),
         close: () => { if (!window.isDestroyed()) window.close(); },
         destroy: () => { if (!window.isDestroyed()) window.destroy(); },
         load: () => window.loadURL(url.href),

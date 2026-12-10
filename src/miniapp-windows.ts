@@ -4,10 +4,64 @@ export const MINIAPP_WINDOW_MIN_WIDTH = 360;
 export const MINIAPP_WINDOW_MIN_HEIGHT = 480;
 export const MINIAPP_WINDOW_DEFAULT_WIDTH = 440;
 export const MINIAPP_WINDOW_DEFAULT_HEIGHT = 860;
+export const MINIAPP_WINDOW_UNIFIED_HEADER_HEIGHT_PX = 36;
+export const MINIAPP_WINDOW_NATIVE_HEADER_HEIGHT_PX = 34;
+export const MINIAPP_WINDOW_MAC_TRAFFIC_LIGHT_INSET_PX = 76;
 export const MINIAPP_WINDOW_CLOSE_FORCE_TIMEOUT_MS = 1_500;
 const MINIAPP_WINDOW_CASCADE_STEP_PX = 28;
 const MAX_TARGET_JSON_BYTES = 2_000_000;
 const MAX_PROMPT_LENGTH = 32_768;
+
+export type MiniAppWindowPreferredChrome = "unified-v1";
+
+export interface MiniAppWindowResolvedChrome {
+  mode: "unified-mac" | "unified-win" | "native";
+  heightPx: number;
+  trafficLightInsetPx?: number;
+  windowControlsOverlay?: boolean;
+  isFullScreen?: boolean;
+}
+
+export function resolveMiniAppWindowChrome(
+  preferredChrome: MiniAppWindowPreferredChrome | undefined,
+  platform: NodeJS.Platform,
+  options?: { disableUnified?: boolean }
+): MiniAppWindowResolvedChrome {
+  if (preferredChrome !== "unified-v1" || options?.disableUnified === true) {
+    return { mode: "native", heightPx: MINIAPP_WINDOW_NATIVE_HEADER_HEIGHT_PX };
+  }
+  if (platform === "darwin") {
+    return {
+      mode: "unified-mac",
+      heightPx: MINIAPP_WINDOW_UNIFIED_HEADER_HEIGHT_PX,
+      trafficLightInsetPx: MINIAPP_WINDOW_MAC_TRAFFIC_LIGHT_INSET_PX,
+      isFullScreen: false,
+    };
+  }
+  if (platform === "win32") {
+    return {
+      mode: "unified-win",
+      heightPx: MINIAPP_WINDOW_UNIFIED_HEADER_HEIGHT_PX,
+      windowControlsOverlay: true,
+      isFullScreen: false,
+    };
+  }
+  return { mode: "native", heightPx: MINIAPP_WINDOW_NATIVE_HEADER_HEIGHT_PX };
+}
+
+export interface MiniAppTitleBarOverlayConfig {
+  color: string;
+  symbolColor: string;
+  height: number;
+}
+
+export function resolveMiniAppTitleBarOverlay(isDark: boolean): MiniAppTitleBarOverlayConfig {
+  return {
+    color: "#00000000",
+    symbolColor: isDark ? "#e5e7eb" : "#17191c",
+    height: MINIAPP_WINDOW_UNIFIED_HEADER_HEIGHT_PX,
+  };
+}
 
 export interface MiniAppWindowBoundsRect {
   x: number;
@@ -31,6 +85,8 @@ export interface MiniAppWindowTarget {
   session: Record<string, unknown>;
   shareUrl?: string;
   initialBounds?: MiniAppWindowBoundsRequest;
+  preferredChrome?: MiniAppWindowPreferredChrome;
+  resolvedChrome?: MiniAppWindowResolvedChrome;
 }
 
 export interface MiniAppWindowClosedPayload {
@@ -53,6 +109,7 @@ export interface MiniAppWindowHandle {
   restore(): void;
   maximize(): void;
   isMinimized(): boolean;
+  isFullScreen?(): boolean;
   close(): void;
   destroy(): void;
   load(): Promise<void>;
@@ -217,6 +274,9 @@ function validateTarget(value: unknown): MiniAppWindowTarget {
   if (raw.initialBounds !== undefined) {
     target.initialBounds = parseBoundsRequest(raw.initialBounds);
   }
+  if (raw.preferredChrome === "unified-v1") {
+    target.preferredChrome = "unified-v1";
+  }
   return target;
 }
 
@@ -230,6 +290,7 @@ export class MiniAppWindows {
   constructor(private readonly ports: {
     scope(): string;
     canOpen?(): MiniAppWindowOpenGuardResult;
+    resolveChrome?(preferredChrome?: MiniAppWindowPreferredChrome): MiniAppWindowResolvedChrome;
     create(target: MiniAppWindowTarget, existingCount: number): MiniAppWindowHandle;
     notifyClosed?(payload: MiniAppWindowClosedPayload): void;
     notifyPrefillArko?(payload: MiniAppWindowPrefillArkoPayload): void;
@@ -320,7 +381,18 @@ export class MiniAppWindows {
   context(id: number): MiniAppWindowTarget | undefined {
     this.reconcileScope();
     if (!this.canInteract()) return undefined;
-    return this.entries.get(id)?.target;
+    const entry = this.entries.get(id);
+    if (!entry) return undefined;
+    if (entry.target.resolvedChrome && typeof entry.window.isFullScreen === "function") {
+      return {
+        ...entry.target,
+        resolvedChrome: {
+          ...entry.target.resolvedChrome,
+          isFullScreen: entry.window.isFullScreen(),
+        },
+      };
+    }
+    return entry.target;
   }
 
   focusExisting(accountKey: unknown, windowKey: unknown, expectedSessionId?: unknown): boolean {
@@ -390,17 +462,33 @@ export class MiniAppWindows {
         const previousVisitId = entry.visitId;
         const previousOpenedAtMs = entry.openedAtMs;
         if (previousSessionId !== target.sessionId) {
-          entry.target = target;
+          const existingChrome = entry.target.resolvedChrome;
+          const existingPreferredChrome = entry.target.preferredChrome;
+          const nextChrome = existingChrome
+            ? {
+                ...existingChrome,
+                ...(typeof entry.window.isFullScreen === "function"
+                  ? { isFullScreen: entry.window.isFullScreen() }
+                  : {}),
+              }
+            : undefined;
+          const { preferredChrome: _incomingPreferred, ...targetRest } = target;
+          const nextTarget: MiniAppWindowTarget = {
+            ...targetRest,
+            ...(existingPreferredChrome ? { preferredChrome: existingPreferredChrome } : {}),
+            ...(nextChrome ? { resolvedChrome: nextChrome } : {}),
+          };
+          entry.target = nextTarget;
           delete entry.visitId;
           delete entry.openedAtMs;
-          entry.window.setTitle(target.title);
-          entry.window.send("context-changed", target);
-          if (target.initialBounds) {
-            entry.window.setLayoutBounds(target.initialBounds);
+          entry.window.setTitle(nextTarget.title);
+          entry.window.send("context-changed", nextTarget);
+          if (nextTarget.initialBounds) {
+            entry.window.setLayoutBounds(nextTarget.initialBounds);
           }
           this.ports.notifyClosed?.({
-            accountKey: target.accountKey,
-            windowKey: target.windowKey,
+            accountKey: nextTarget.accountKey,
+            windowKey: nextTarget.windowKey,
             sessionId: previousSessionId,
             ...(previousVisitId === undefined ? {} : { visitId: previousVisitId }),
             ...(previousOpenedAtMs === undefined ? {} : { openedAtMs: previousOpenedAtMs }),
@@ -418,13 +506,20 @@ export class MiniAppWindows {
     }
 
     const launchScope = this.ports.scope();
+    const resolvedChrome = this.ports.resolveChrome
+      ? this.ports.resolveChrome(target.preferredChrome)
+      : { mode: "native" as const, heightPx: MINIAPP_WINDOW_NATIVE_HEADER_HEIGHT_PX };
+    const resolvedTarget: MiniAppWindowTarget = {
+      ...target,
+      resolvedChrome,
+    };
     this.pendingCreates += 1;
     let window: MiniAppWindowHandle;
     let entry: MiniAppWindowEntry;
     try {
-      window = this.ports.create(target, this.entries.size);
+      window = this.ports.create(resolvedTarget, this.entries.size);
       entry = {
-        target,
+        target: resolvedTarget,
         scope: launchScope,
         window,
         invalidated: false,
