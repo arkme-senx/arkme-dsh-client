@@ -1279,6 +1279,16 @@ if (window.top === window) {
       ipcRenderer.on(miniAppPrefix + "closed", handler);
       return () => { ipcRenderer.removeListener(miniAppPrefix + "closed", handler); };
     },
+    onChromeState: (listener: (value: unknown) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, value: unknown) => listener(value);
+      ipcRenderer.on(miniAppPrefix + "chrome-state", handler);
+      return () => { ipcRenderer.removeListener(miniAppPrefix + "chrome-state", handler); };
+    },
+    onCommand: (listener: (value: unknown) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, value: unknown) => listener(value);
+      ipcRenderer.on(miniAppPrefix + "command", handler);
+      return () => { ipcRenderer.removeListener(miniAppPrefix + "command", handler); };
+    },
   }));
 
   const arkoFloatPrefix = "arkme-arko-float:";

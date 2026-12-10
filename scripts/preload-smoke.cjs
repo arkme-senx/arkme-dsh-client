@@ -139,7 +139,9 @@ app.whenReady().then(async () => {
         && typeof window.arkmeMiniApp?.focusExisting === "function"
         && typeof window.arkmeMiniApp?.context === "function"
         && typeof window.arkmeMiniApp?.setBounds === "function"
-        && typeof window.arkmeMiniApp?.prefillArko === "function",
+        && typeof window.arkmeMiniApp?.prefillArko === "function"
+        && typeof window.arkmeMiniApp?.onChromeState === "function"
+        && typeof window.arkmeMiniApp?.onCommand === "function",
     })`);
     if (
       !result.present

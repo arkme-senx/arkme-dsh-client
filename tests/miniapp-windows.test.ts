@@ -3,9 +3,15 @@ import {
   clampMiniAppWindowBounds,
   isValidMiniAppPreviewUrl,
   MAX_MINIAPP_WINDOWS,
+  MINIAPP_WINDOW_NATIVE_HEADER_HEIGHT_PX,
+  MINIAPP_WINDOW_UNIFIED_HEADER_HEIGHT_PX,
   MiniAppWindows,
+  resolveMiniAppTitleBarOverlay,
+  resolveMiniAppWindowChrome,
   type MiniAppWindowHandle,
   type MiniAppWindowOpenGuardResult,
+  type MiniAppWindowPreferredChrome,
+  type MiniAppWindowResolvedChrome,
   type MiniAppWindowTarget,
 } from "../src/miniapp-windows.js";
 
@@ -33,32 +39,39 @@ function makeTarget(overrides: Partial<MiniAppWindowTarget> = {}): MiniAppWindow
 function setup(options?: {
   canOpen?: () => MiniAppWindowOpenGuardResult;
   loadHook?: (id: number) => Promise<void>;
+  resolveChrome?: (preferredChrome?: MiniAppWindowPreferredChrome) => MiniAppWindowResolvedChrome;
 }) {
   let scope = "runtime-1";
   const windows: Array<MiniAppWindowHandle & {
     triggerClosed(): void;
     minimized: boolean;
+    fullScreen: boolean;
     closed: boolean;
+    createdTarget: MiniAppWindowTarget;
   }> = [];
   const notifyClosed = vi.fn();
   const notifyPrefillArko = vi.fn();
   const manager = new MiniAppWindows({
     scope: () => scope,
     ...(options?.canOpen ? { canOpen: options.canOpen } : {}),
+    ...(options?.resolveChrome ? { resolveChrome: options.resolveChrome } : {}),
     notifyClosed,
     notifyPrefillArko,
-    create: () => {
+    create: (target) => {
       const id = windows.length + 1;
       const closedListeners: Array<() => void> = [];
       const win = {
         id,
         minimized: false,
+        fullScreen: false,
         closed: false,
+        createdTarget: target,
         show: vi.fn(),
         focus: vi.fn(),
         restore: vi.fn(() => { win.minimized = false; }),
         maximize: vi.fn(),
         isMinimized: () => win.minimized,
+        isFullScreen: () => win.fullScreen,
         close: vi.fn(() => {
           if (win.closed) return;
           win.closed = true;
@@ -375,5 +388,120 @@ describe("MiniAppWindows", () => {
     expect(clamped.height).toBe(775);
     expect(clamped.x).toBe(0);
     expect(clamped.y).toBe(25);
+  });
+
+  it("negotiates creation-time chrome safely across macOS, Windows, Linux, old plugins, and kill switch", () => {
+    expect(resolveMiniAppWindowChrome("unified-v1", "darwin")).toEqual({
+      mode: "unified-mac",
+      heightPx: MINIAPP_WINDOW_UNIFIED_HEADER_HEIGHT_PX,
+      trafficLightInsetPx: 76,
+      isFullScreen: false,
+    });
+    expect(resolveMiniAppWindowChrome("unified-v1", "win32")).toEqual({
+      mode: "unified-win",
+      heightPx: MINIAPP_WINDOW_UNIFIED_HEADER_HEIGHT_PX,
+      windowControlsOverlay: true,
+      isFullScreen: false,
+    });
+    expect(resolveMiniAppWindowChrome("unified-v1", "linux")).toEqual({
+      mode: "native",
+      heightPx: MINIAPP_WINDOW_NATIVE_HEADER_HEIGHT_PX,
+    });
+    // Old plugin omits preferredChrome -> shell must keep native titlebar on every OS
+    expect(resolveMiniAppWindowChrome(undefined, "darwin")).toEqual({
+      mode: "native",
+      heightPx: MINIAPP_WINDOW_NATIVE_HEADER_HEIGHT_PX,
+    });
+    expect(resolveMiniAppWindowChrome(undefined, "win32")).toEqual({
+      mode: "native",
+      heightPx: MINIAPP_WINDOW_NATIVE_HEADER_HEIGHT_PX,
+    });
+    // Emergency kill switch forces native fallback
+    expect(resolveMiniAppWindowChrome("unified-v1", "darwin", { disableUnified: true })).toEqual({
+      mode: "native",
+      heightPx: MINIAPP_WINDOW_NATIVE_HEADER_HEIGHT_PX,
+    });
+    // Windows titleBarOverlay keeps transparent background + 36px height + theme-contrasting symbols
+    expect(resolveMiniAppTitleBarOverlay(false)).toEqual({
+      color: "#00000000",
+      symbolColor: "#17191c",
+      height: MINIAPP_WINDOW_UNIFIED_HEADER_HEIGHT_PX,
+    });
+    expect(resolveMiniAppTitleBarOverlay(true)).toEqual({
+      color: "#00000000",
+      symbolColor: "#e5e7eb",
+      height: MINIAPP_WINDOW_UNIFIED_HEADER_HEIGHT_PX,
+    });
+  });
+
+  it("stamps host-resolved chrome onto target, ignores spoofed renderer resolvedChrome, and preserves chrome across context-changed and fullscreen", async () => {
+    const { manager, windows } = setup({
+      resolveChrome: preferred => resolveMiniAppWindowChrome(preferred, "darwin"),
+    });
+
+    // Old plugin (no preferredChrome) trying to spoof resolvedChrome must still get native mode
+    await manager.open({
+      ...makeTarget({ sessionId: "s-old-plugin", extensionId: "mp-old", windowKey: "cloud:prod:11:mp-old:" }),
+      resolvedChrome: { mode: "unified-mac", heightPx: 36, trafficLightInsetPx: 76 },
+    });
+    expect(windows[0]!.createdTarget.resolvedChrome).toEqual({
+      mode: "native",
+      heightPx: MINIAPP_WINDOW_NATIVE_HEADER_HEIGHT_PX,
+    });
+
+    // New plugin requesting unified-v1 gets unified-mac; hot-swap preserves resolvedChrome + live fullscreen state
+    await manager.open(makeTarget({
+      sessionId: "s-dev-1",
+      extensionId: "mp-dev",
+      windowKey: "local:prod:11:mp-dev",
+      preferredChrome: "unified-v1",
+    }));
+    expect(windows[1]!.createdTarget.resolvedChrome).toEqual({
+      mode: "unified-mac",
+      heightPx: MINIAPP_WINDOW_UNIFIED_HEADER_HEIGHT_PX,
+      trafficLightInsetPx: 76,
+      isFullScreen: false,
+    });
+
+    windows[1]!.fullScreen = true;
+    expect(manager.context(2)?.resolvedChrome?.isFullScreen).toBe(true);
+
+    // Hot-swap session without repeating preferredChrome still keeps the open BrowserWindow's creation-time preferredChrome & unified-mac chrome
+    await manager.open(makeTarget({
+      sessionId: "s-dev-2",
+      extensionId: "mp-dev",
+      windowKey: "local:prod:11:mp-dev",
+    }));
+    expect(windows[1]!.send).toHaveBeenCalledWith(
+      "context-changed",
+      expect.objectContaining({
+        sessionId: "s-dev-2",
+        preferredChrome: "unified-v1",
+        resolvedChrome: expect.objectContaining({
+          mode: "unified-mac",
+          heightPx: MINIAPP_WINDOW_UNIFIED_HEADER_HEIGHT_PX,
+          isFullScreen: true,
+        }),
+      }),
+    );
+
+    // Conversely, a window created as native (old plugin without preferredChrome) keeps preferredChrome undefined on hot-swap
+    await manager.open(makeTarget({
+      sessionId: "s-old-plugin-2",
+      extensionId: "mp-old",
+      windowKey: "cloud:prod:11:mp-old:",
+      preferredChrome: "unified-v1",
+    }));
+    expect(windows[0]!.send).toHaveBeenCalledWith(
+      "context-changed",
+      expect.objectContaining({
+        sessionId: "s-old-plugin-2",
+        resolvedChrome: expect.objectContaining({
+          mode: "native",
+          heightPx: MINIAPP_WINDOW_NATIVE_HEADER_HEIGHT_PX,
+        }),
+      }),
+    );
+    expect(manager.context(1)?.preferredChrome).toBeUndefined();
   });
 });
