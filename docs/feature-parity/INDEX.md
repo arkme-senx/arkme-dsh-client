@@ -1,11 +1,12 @@
-# 跨端功能契约与避坑索引 v6
+# 跨端功能契约与避坑索引 v7
 
-> 最新编辑时间：2026-12-10 03:18 (UTC-08:00)
+> 最新编辑时间：2026-12-10 04:31 (UTC-08:00)
 
 本目录沉淀桌面宿主仓（`arkme-dsh-client`）的关键架构红线与运行环境约定。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
+| 桌面端 Arko 随身快捷窗、系统托盘与零弹窗截屏桥 | 🟠 R2 评审 `APPROVE`，46/46 单测与 Electron 全量构建通过，合入 `dev` 发布中（`feat/c20261210-arko-ubiquitous-float-p1`） | v1 | [arko-desktop-floating-companion.md](./arko-desktop-floating-companion.md) | `src/arko-quick-window.ts`, `src/preload.cts`, `src/main.ts` | 2026-12-10 04:31 |
 | 桌面端小程序独立新窗口（多开不阻塞主窗、锁屏与热刷新门禁、无损缩放与旧壳兼容） | 🟠 Round 2 评审 `APPROVE`，1485 条单测与真实 Electron 43 多窗口 E2E 通过，待合入发布（`feat/c20261210-miniapp-new-window`） | v2 | [miniapp-desktop-window.md](./miniapp-desktop-window.md) | `src/miniapp-windows.ts`, `src/miniapp-window-ipc.ts`, `src/preload.cts`, `src/main.ts`, `src/runtime-inplace-refresh.ts` | 2026-12-10 03:18 |
 | Arkme 运行环境客户端内热刷新（免重启激活） | 本地单测与类型检查通过，待打包实机验收 | v1 | [runtime-inplace-refresh.md](./runtime-inplace-refresh.md) | `src/main.ts`, `src/runtime-update-notice.ts`, `src/standalone-core-supervisor.ts`, `src/call-window.ts`, `src/preload.cts`, `src/runtime/manager.ts` | 2026-12-04 16:22 |
 | 桌面语言、时区与录音上传目录持久保存 | 本地设置实测通过，原生目录定位待实测 | v1 | [desktop-preferences-and-upload-directory.md](./desktop-preferences-and-upload-directory.md) | 通用设置 owner、preload、原生录音 picker | 2026-12-03 10:26 |
