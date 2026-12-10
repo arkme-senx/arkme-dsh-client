@@ -16,6 +16,7 @@ import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import { openExternalBrowser } from "./external-browser.js";
+import { captureWindowLongScreenshot, probeWindowLongCapture } from "./arko-long-screenshot.js";
 
 const PREFIX = "arkme-arko-float:";
 const MAX_IMAGE_BASE64_BYTES = 25 * 1024 * 1024;
@@ -204,6 +205,7 @@ export function installArkoQuickWindow(
   let tray: Tray | null = null;
   let activeAccelerator: string = DEFAULT_ACCELERATORS[0];
   let shortcutRegistered = false;
+  let activeLongCapture: { captureId: string; controller: AbortController; promise: Promise<unknown> } | null = null;
 
   const shortcutFile = path.join(app.getPath("userData"), "arko-quick-shortcut.json");
 
@@ -429,6 +431,9 @@ export function installArkoQuickWindow(
 
   const invalidate = (): void => {
     generation += 1;
+    if (activeLongCapture) {
+      activeLongCapture.controller.abort();
+    }
     pendingQuickWindow = null;
     if (quickWin && !quickWin.isDestroyed()) {
       quickWin.destroy();
@@ -604,14 +609,7 @@ export function installArkoQuickWindow(
     return snap;
   });
 
-  ipcMain.handle(PREFIX + "capture-page", async (event) => {
-    const auth = authorizeArkoFloatAction({
-      trusted: isTrustedEvent(event),
-      blocked: options.isBlocked(),
-    });
-    if (!auth.ok) return auth;
-
-    const captureGen = generation;
+  const resolveCaptureTarget = (event: IpcMainInvokeEvent) => {
     const allWindows = BrowserWindow.getAllWindows();
     const toCandidate = (w: BrowserWindow | null) =>
       w
@@ -629,7 +627,7 @@ export function installArkoQuickWindow(
       .map((w) => toCandidate(w))
       .filter((c): c is NonNullable<typeof c> => c !== null);
 
-    const resolved = resolveAuthorizedCaptureTarget({
+    return resolveAuthorizedCaptureTarget({
       senderWindow: senderCandidate,
       quickWindowId: quickWinId,
       lastSourceWindowId,
@@ -638,6 +636,17 @@ export function installArkoQuickWindow(
       expectedOrigin: options.origin(),
       isAllowedWindow: options.isAllowedWindow,
     });
+  };
+
+  ipcMain.handle(PREFIX + "capture-page", async (event) => {
+    const auth = authorizeArkoFloatAction({
+      trusted: isTrustedEvent(event),
+      blocked: options.isBlocked(),
+    });
+    if (!auth.ok) return auth;
+
+    const captureGen = generation;
+    const resolved = resolveCaptureTarget(event);
     if (!resolved) {
       return { ok: false, code: "no_target_window", error: "未找到已授权的可截取活动窗口" };
     }
@@ -674,6 +683,102 @@ export function installArkoQuickWindow(
         error: error instanceof Error ? error.message : "窗口截图失败",
       };
     }
+  });
+
+  ipcMain.handle(PREFIX + "probe-long-page", async (event) => {
+    const auth = authorizeArkoFloatAction({
+      trusted: isTrustedEvent(event),
+      blocked: options.isBlocked(),
+    });
+    if (!auth.ok) return { available: false, reason: auth.code };
+    if (activeLongCapture) return { available: false, reason: "capture_busy" };
+
+    const captureGen = generation;
+    const resolved = resolveCaptureTarget(event);
+    if (!resolved) {
+      return { available: false, reason: "no_target_window" };
+    }
+
+    const result = await probeWindowLongCapture(resolved.win, options.origin());
+    if (
+      options.isBlocked() ||
+      generation !== captureGen ||
+      resolved.win.isDestroyed() ||
+      !options.isAllowedWindow(resolved.win.webContents.id)
+    ) {
+      return { available: false, reason: "privacy_locked" };
+    }
+    return result;
+  });
+
+  ipcMain.handle(PREFIX + "capture-long-page", async (event, rawOptions?: unknown) => {
+    const auth = authorizeArkoFloatAction({
+      trusted: isTrustedEvent(event),
+      blocked: options.isBlocked(),
+    });
+    if (!auth.ok) return auth;
+
+    const captureGen = generation;
+    const resolved = resolveCaptureTarget(event);
+    if (!resolved) {
+      return { ok: false, code: "no_target_window", error: "未找到已授权的可截取活动窗口" };
+    }
+
+    const opts = rawOptions && typeof rawOptions === "object" ? (rawOptions as Record<string, unknown>) : {};
+    const captureId =
+      typeof opts.captureId === "string" && /^[A-Za-z0-9._-]{1,64}$/.test(opts.captureId.trim())
+        ? opts.captureId.trim()
+        : `long-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const maxScreens = typeof opts.maxScreens === "number" && Number.isFinite(opts.maxScreens) ? opts.maxScreens : undefined;
+
+    while (activeLongCapture) {
+      const prev = activeLongCapture;
+      prev.controller.abort();
+      await Promise.race([
+        prev.promise.catch(() => {}),
+        new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+      ]);
+      if (options.isBlocked() || generation !== captureGen || resolved.win.isDestroyed()) {
+        return { ok: false, code: "cancelled", error: "已停止长图截取" };
+      }
+    }
+
+    const controller = new AbortController();
+    const taskPromise = captureWindowLongScreenshot({
+      win: resolved.win,
+      expectedOrigin: options.origin(),
+      captureId,
+      ...(maxScreens !== undefined ? { maxScreens } : {}),
+      signal: controller.signal,
+      isGuardValid: () =>
+        !options.isBlocked() &&
+        generation === captureGen &&
+        !resolved.win.isDestroyed() &&
+        options.isAllowedWindow(resolved.win.webContents.id),
+      onProgress: (progress) => {
+        if (!event.sender.isDestroyed()) {
+          event.sender.send(PREFIX + "long-capture-progress", progress);
+        }
+      },
+    });
+    const entry = { captureId, controller, promise: taskPromise };
+    activeLongCapture = entry;
+    try {
+      return await taskPromise;
+    } finally {
+      if (activeLongCapture === entry) {
+        activeLongCapture = null;
+      }
+    }
+  });
+
+  ipcMain.handle(PREFIX + "abort-long-page", (event, rawCaptureId?: unknown) => {
+    if (!isTrustedEvent(event)) return { ok: false };
+    const id = typeof rawCaptureId === "string" ? rawCaptureId.trim() : "";
+    if (activeLongCapture && (!id || activeLongCapture.captureId === id)) {
+      activeLongCapture.controller.abort();
+    }
+    return { ok: true };
   });
 
   ipcMain.handle(PREFIX + "copy-image", (event, rawPng: unknown) => {
