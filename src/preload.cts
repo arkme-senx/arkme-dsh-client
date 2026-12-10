@@ -1280,4 +1280,27 @@ if (window.top === window) {
       return () => { ipcRenderer.removeListener(miniAppPrefix + "closed", handler); };
     },
   }));
+
+  const arkoFloatPrefix = "arkme-arko-float:";
+  contextBridge.exposeInMainWorld("arkmeArkoFloat", Object.freeze({
+    toggleQuickWindow: () => ipcRenderer.invoke(arkoFloatPrefix + "toggle"),
+    hideQuickWindow: () => ipcRenderer.invoke(arkoFloatPrefix + "hide"),
+    openMainArko: () => ipcRenderer.invoke(arkoFloatPrefix + "open-main-arko"),
+    getShortcut: () => ipcRenderer.invoke(arkoFloatPrefix + "shortcut-get"),
+    setShortcut: (accelerator: string) => ipcRenderer.invoke(arkoFloatPrefix + "shortcut-set", accelerator),
+    captureWindowPage: () => ipcRenderer.invoke(arkoFloatPrefix + "capture-page"),
+    copyImage: (base64Png: string) => ipcRenderer.invoke(arkoFloatPrefix + "copy-image", base64Png),
+    saveImage: (base64Png: string, suggestedName?: string) =>
+      ipcRenderer.invoke(arkoFloatPrefix + "save-image", base64Png, suggestedName),
+    onShortcutTrigger: (listener: () => void) => {
+      const handler = () => listener();
+      ipcRenderer.on(arkoFloatPrefix + "shortcut-trigger", handler);
+      return () => { ipcRenderer.removeListener(arkoFloatPrefix + "shortcut-trigger", handler); };
+    },
+    onFocusMainArko: (listener: () => void) => {
+      const handler = () => listener();
+      ipcRenderer.on(arkoFloatPrefix + "focus-main-arko", handler);
+      return () => { ipcRenderer.removeListener(arkoFloatPrefix + "focus-main-arko", handler); };
+    },
+  }));
 }
