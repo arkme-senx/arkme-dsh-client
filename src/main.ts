@@ -184,6 +184,9 @@ import {
   RUNTIME_UPDATE_NOTICE_PAGE_STATE_CHANNEL,
   RUNTIME_UPDATE_NOTICE_REFRESH_GUARD_CHANNEL,
   RUNTIME_UPDATE_NOTICE_REFRESH_GUARD_REPLY_CHANNEL,
+  RUNTIME_UPDATE_NOTICE_RESTART_APP_CHANNEL,
+  RUNTIME_UPDATE_NOTICE_RESTART_CHANNEL,
+  RUNTIME_UPDATE_NOTICE_RETRY_CHANNEL,
   RuntimeUpdateNoticeCoordinator,
   installRuntimeUpdateNoticeStyles,
   registerRuntimeUpdateNoticeIpc,
@@ -193,9 +196,11 @@ import {
 } from "./runtime-update-notice.js";
 import {
   executeInPlaceRuntimeRefresh,
+  executeSafeDesktopRestartGate,
   InPlaceRefreshCancelledError,
   type RendererRefreshGuardResult,
-  type RuntimeRefreshPageState
+  type RuntimeRefreshPageState,
+  type SharedDesktopRestartGateResult
 } from "./runtime-inplace-refresh.js";
 import {
   decideNavigation,
@@ -244,6 +249,7 @@ import { RuntimeNetworkWaitingError } from "./runtime/download.js";
 import {
   BadRuntimeReleaseBlockedError,
   ElectronRuntimeManager,
+  isRetryableRuntimeStageError,
   type ResolvedElectronRuntime,
   type RuntimeInstallProgress
 } from "./runtime/manager.js";
@@ -697,6 +703,50 @@ ipcMain.on("arkme-app-update:app-version", event => {
   event.returnValue = appUpdateNotices.snapshot(appUpdateSender(event)) === null ? "" : app.getVersion();
 });
 
+let pendingRestartGuardRelease: (() => void) | null = null;
+let runtimeTransientRetryTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearRuntimeTransientRetryTimer(): void {
+  if (runtimeTransientRetryTimer !== null) {
+    clearTimeout(runtimeTransientRetryTimer);
+    runtimeTransientRetryTimer = null;
+  }
+}
+
+function releasePendingRestartGuard(): void {
+  const release = pendingRestartGuardRelease;
+  pendingRestartGuardRelease = null;
+  release?.();
+}
+
+async function prepareDesktopSafeRestart(
+  actionLabel = "重启更新"
+): Promise<SharedDesktopRestartGateResult> {
+  return await executeSafeDesktopRestartGate({
+    isAccountScopeTransitionActive: () => accountScopeOperationsInFlight > 0 || accountScopeTransitions.active || accountScopeRelaunchScheduled,
+    isDshHarnessInstallInFlight: () => dshHarnessInstallPromise !== null,
+    isDshEngineStarting: () => dshEngineStartPromise !== null || desktopDshEngineState.status === "starting",
+    hasOpenLongArticleWindows: () => longArticleWindows.size > 0,
+    hasOpenConversationWindows: () => conversationWindows.size > 0,
+    hasOpenMiniAppWindows: () => miniAppWindows.size > 0,
+    isCallWindowVisible: () => callWindow.isVisible(),
+    hasActiveHarnessRenderer: () => (
+      uprightShellMode
+      && standaloneCoreSupervisor?.info?.supportsInPlaceRefresh === true
+      && standaloneShellVerifiedUrl !== null
+      && activeHarnessOrigin !== null
+      && mainWindow !== null
+      && !mainWindow.isDestroyed()
+      && !mainRendererGone
+    ),
+    getPageState: () => rendererRuntimePageState,
+    prepareConversationWindowsToClose: () => conversationWindows.prepareToClose(),
+    acquireRendererRefreshGuard: () => requestRendererRefreshGuard("acquire"),
+    isRendererRefreshGuardValid: leaseToken => isRendererRefreshGuardLeaseValid(leaseToken),
+    releaseRendererRefreshGuard: leaseToken => { void requestRendererRefreshGuard("release", 500, leaseToken).catch(() => undefined); }
+  }, actionLabel);
+}
+
 const runtimeUpdateNotices = new RuntimeUpdateNoticeCoordinator({
   getHarnessOrigin: () => activeHarnessOrigin,
   getWindow: runtimeUpdateNoticeWindow,
@@ -718,13 +768,36 @@ const runtimeUpdateNotices = new RuntimeUpdateNoticeCoordinator({
   relaunch: () => { app.relaunch(); },
   quit: () => { app.quit(); },
   canRefreshInPlace: () => canRefreshRuntimeInPlace(),
-  refreshInPlace: () => applyStagedRuntimeInPlace()
+  refreshInPlace: () => applyStagedRuntimeInPlace(),
+  getActivePluginVersion: () => activeLaunchRuntime?.release?.manifest.artifacts.requiredPlugin.version ?? startupPluginVersion,
+  getRefreshPolicy: () => runtimeManager?.getObservedRefreshPolicy(),
+  prepareSafeRestart: async () => {
+    const gate = await prepareDesktopSafeRestart("重启更新");
+    if (!gate.ok) return gate;
+    releasePendingRestartGuard();
+    const releaseGuard = () => {
+      if (pendingRestartGuardRelease === releaseGuard) {
+        pendingRestartGuardRelease = null;
+      }
+      gate.releaseGuard();
+    };
+    pendingRestartGuardRelease = releaseGuard;
+    return { ok: true, releaseGuard };
+  },
+  retryInstallation: () => { triggerManualRuntimeStageRetry(); }
 });
 
 registerRuntimeUpdateNoticeIpc({
   handle(channel, handler) {
     ipcMain.handle(channel, (event, value: unknown) => {
-      if (channel === "arkme:runtime-update-notice:restart" && appUpdateNotices.isInstalling()) return false;
+      if (
+        (
+          channel === RUNTIME_UPDATE_NOTICE_RESTART_CHANNEL
+          || channel === RUNTIME_UPDATE_NOTICE_RESTART_APP_CHANNEL
+          || channel === RUNTIME_UPDATE_NOTICE_RETRY_CHANNEL
+        )
+        && appUpdateNotices.isInstalling()
+      ) return false;
       return handler({ senderFrame: event.senderFrame }, value);
     });
   }
@@ -1003,6 +1076,7 @@ function registerApplicationLifecycle(): void {
     clearNativeBadge: clearNativeBadgeForExit,
     quit: () => app.quit(),
     onStopError: (error: unknown) => {
+      releasePendingRestartGuard();
       console.error("Failed to stop Harness cleanly", error);
     },
     onCloseError: (error: unknown) => {
@@ -1041,7 +1115,12 @@ function registerApplicationLifecycle(): void {
   });
 
   app.on("before-quit", (event) => {
-    if (longArticleWindows.requestQuit(() => app.quit())) { event.preventDefault(); return; }
+    clearRuntimeTransientRetryTimer();
+    if (longArticleWindows.requestQuit(() => app.quit())) {
+      releasePendingRestartGuard();
+      event.preventDefault();
+      return;
+    }
     startupDiagnostics.cancel();
     appQuitGuard?.handleBeforeQuit(event);
   });
@@ -1329,6 +1408,7 @@ async function closeDesktopCapabilitiesForExit(): Promise<void> {
 }
 
 function restoreDesktopLifecycleAfterCancelledExit(): void {
+  if (typeof releasePendingRestartGuard === "function") releasePendingRestartGuard();
   appExitRequested = false;
   conversationQuitPrepared = false;
   appQuitGuard?.restoreGuardedQuit();
@@ -2420,6 +2500,7 @@ async function performApplyStagedRuntimeInPlace(signal: AbortSignal): Promise<Ru
       savedRouteUrl: mainWindow !== null && !mainWindow.isDestroyed() ? mainWindow.webContents.getURL() : ""
     }),
     beginStopPhase: () => {
+      clearRuntimeTransientRetryTimer();
       warmupWasScheduledBeforeRefresh = dshWarmupScheduler.isScheduled() || desktopDshEngineState.warmupScheduled === true;
       runtimeRefreshActive = true;
       runtimeRefreshOwnNavigation = false;
@@ -3635,6 +3716,7 @@ async function resolveLaunchRuntime(userDataPath: string, shellVersionCode: numb
     cacheEpoch: RUNTIME_CACHE_EPOCH,
     profileRecoveryKey: () => profileCoreRecoveryKey(userDataPath),
     hasHistoricalHarnessCommitment: () => dataStore.hasCommittedContainers(),
+    onRefreshPolicyObserved: () => { runtimeUpdateNotices.recomputeActivationPolicy(); },
     environment: runtimeEnvironment,
     preferPluginOnlyInstall: process.env.ARKME_UPRIGHT_SHELL !== "0",
     manifestContext: {
@@ -4049,8 +4131,13 @@ async function installAppUpdateController(currentVersionCode: number): Promise<v
       ),
       installUpdate: async (installTarget: { version: string; versionCode: number }, launchInstaller: () => void) => {
         installStoppedServices = false;
-        await writePendingAppUpdateInstall(receiptPath, installTarget);
+        const safetyGate = await prepareDesktopSafeRestart("安装客户端更新");
+        if (!safetyGate.ok) {
+          throw new Error(safetyGate.blockedReason);
+        }
+        clearRuntimeTransientRetryTimer();
         try {
+          await writePendingAppUpdateInstall(receiptPath, installTarget);
           await stopHarnessForExit();
           installStoppedServices = true;
           await closeDirectoryPickerForExit().catch(error => logDiagnostic("app-update-directory-picker-close-failed", error));
@@ -4059,6 +4146,7 @@ async function installAppUpdateController(currentVersionCode: number): Promise<v
           appQuitGuard?.allowImmediateQuit();
           launchInstaller();
         } catch (error) {
+          safetyGate.releaseGuard();
           restoreDesktopLifecycleAfterCancelledExit();
           await clearPendingAppUpdateInstall(receiptPath).catch(clearError => {
             logDiagnostic("app-update-install-receipt-clear-failed", clearError);
@@ -4130,6 +4218,40 @@ function checkAppUpdateIfStale(source: AutomaticUpdateCheckSource): void {
   });
 }
 
+function scheduleRuntimeTransientRetryTimer(manager: ElectronRuntimeManager): void {
+  if (appExitRequested || runtimeResetInProgress || runtimeRefreshActive || appUpdateNotices.isInstalling()) return;
+  const delayMs = manager.nextTransientRetryDelayMs();
+  if (delayMs === undefined) return;
+  clearRuntimeTransientRetryTimer();
+  runtimeTransientRetryTimer = setTimeout(() => {
+    runtimeTransientRetryTimer = null;
+    checkRuntimeUpdateIfStale("window-focus");
+  }, Math.max(1_000, delayMs));
+}
+
+function triggerManualRuntimeStageRetry(): void {
+  if (runtimeResetInProgress || runtimeRefreshActive || appExitRequested || appUpdateNotices.isInstalling()) return;
+  const manager = runtimeManager;
+  if (manager === null) return;
+  clearRuntimeTransientRetryTimer();
+  void stageRuntimeUpdateInBackground({
+    attemptId: randomUUID(),
+    coordinator: runtimeUpdateNotices,
+    stageLatest: progress => manager.stageLatest(progress),
+    markInstallingImmediately: true
+  }).then(result => {
+    logDiagnostic("runtime-background-check-complete", { source: "manual-retry", result });
+  }).catch(error => {
+    logDiagnostic("runtime-background-check-failed", {
+      source: "manual-retry",
+      error: error instanceof Error ? error.stack ?? error.message : String(error)
+    });
+    if (isRetryableRuntimeStageError(error)) {
+      scheduleRuntimeTransientRetryTimer(manager);
+    }
+  });
+}
+
 function checkRuntimeUpdateIfStale(source: AutomaticUpdateCheckSource): void {
   if (runtimeResetInProgress || runtimeRefreshActive) return;
   if (!automaticUpdateChecksEnabled) {
@@ -4149,6 +4271,9 @@ function checkRuntimeUpdateIfStale(source: AutomaticUpdateCheckSource): void {
       progress
     )
   }).then(result => {
+    if (result !== "throttled") {
+      clearRuntimeTransientRetryTimer();
+    }
     logDiagnostic(
       result === "throttled"
         ? "runtime-background-check-cooldown-skipped"
@@ -4160,6 +4285,9 @@ function checkRuntimeUpdateIfStale(source: AutomaticUpdateCheckSource): void {
       source,
       error: error instanceof Error ? error.stack ?? error.message : String(error)
     });
+    if (isRetryableRuntimeStageError(error)) {
+      scheduleRuntimeTransientRetryTimer(manager);
+    }
   });
 }
 

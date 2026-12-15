@@ -8,7 +8,9 @@ import {
   RUNTIME_UPDATE_NOTICE_CHANGED_CHANNEL,
   RUNTIME_UPDATE_NOTICE_DISMISS_CHANNEL,
   RUNTIME_UPDATE_NOTICE_OPEN_CHANNEL,
+  RUNTIME_UPDATE_NOTICE_RESTART_APP_CHANNEL,
   RUNTIME_UPDATE_NOTICE_RESTART_CHANNEL,
+  RUNTIME_UPDATE_NOTICE_RETRY_CHANNEL,
   RUNTIME_UPDATE_NOTICE_SNAPSHOT_CHANNEL,
   RuntimeUpdateNoticeCoordinator,
   installRuntimeUpdateNoticeStyles,
@@ -277,7 +279,9 @@ describe("runtime update notice IPC and styles", () => {
     expect([...handlers.keys()].sort()).toEqual([
       RUNTIME_UPDATE_NOTICE_DISMISS_CHANNEL,
       RUNTIME_UPDATE_NOTICE_OPEN_CHANNEL,
+      RUNTIME_UPDATE_NOTICE_RESTART_APP_CHANNEL,
       RUNTIME_UPDATE_NOTICE_RESTART_CHANNEL,
+      RUNTIME_UPDATE_NOTICE_RETRY_CHANNEL,
       RUNTIME_UPDATE_NOTICE_SNAPSHOT_CHANNEL
     ].sort());
     const installing = coordinator.beginInstallation("attempt-ipc");
@@ -609,5 +613,216 @@ describe("in-place runtime refresh activation", () => {
     expect(body).not.toContain("app.quit");
     expect(source).toContain("RUNTIME_UPDATE_NOTICE_PAGE_STATE_CHANNEL");
     expect(source).toContain("supportsInPlaceRefresh === true");
+  });
+
+  it("forces restart activation for known-broken source plugin versions (3.0.118/3.0.119) and remote restartOnly policy", async () => {
+    const relaunch = vi.fn();
+    const quit = vi.fn();
+    const refreshInPlace = vi.fn(async () => ({ ok: true as const }));
+    let activePluginVersion = "3.0.119";
+    let remotePolicy: { version: 1; revision: number; mode: "auto" | "restartOnly"; denySourcePluginVersions?: string[] } | undefined;
+    const sent: unknown[] = [];
+    const window: RuntimeUpdateNoticeWindow = {
+      getCurrentUrl: () => `${harnessOrigin}/`,
+      isDestroyed: () => false,
+      isVisible: () => true,
+      isFocused: () => true,
+      isMinimized: () => false,
+      restore: vi.fn(),
+      show: vi.fn(),
+      focus: vi.fn(),
+      send: vi.fn((_ch, snapshot) => { sent.push(snapshot); })
+    };
+    const coordinator = new RuntimeUpdateNoticeCoordinator({
+      getHarnessOrigin: () => harnessOrigin,
+      getWindow: () => window,
+      createNotification: () => undefined,
+      relaunch,
+      quit,
+      canRefreshInPlace: () => true,
+      refreshInPlace,
+      getActivePluginVersion: () => activePluginVersion,
+      getRefreshPolicy: () => remotePolicy
+    });
+
+    coordinator.beginInstallation("broken-119");
+    const installed = coordinator.completeInstallation("broken-119");
+    expect(installed.activationMode).toBe("restart");
+
+    // Switching to fixed 3.0.120 restores refresh mode, then remote restartOnly tightens it live without redownload.
+    activePluginVersion = "3.0.120";
+    coordinator.recomputeActivationPolicy();
+    expect(coordinator.snapshot(`${harnessOrigin}/`)?.activationMode).toBe("refresh");
+
+    remotePolicy = { version: 1, revision: 1, mode: "restartOnly" };
+    coordinator.recomputeActivationPolicy();
+    expect(coordinator.snapshot(`${harnessOrigin}/`)?.activationMode).toBe("restart");
+
+    expect(coordinator.restart(`${harnessOrigin}/`, installed.messageId)).toBe(true);
+    expect(refreshInPlace).not.toHaveBeenCalled();
+    expect(relaunch).toHaveBeenCalledOnce();
+    expect(quit).toHaveBeenCalledOnce();
+  });
+
+  it("escalates active-request blocks to restartFallbackAvailable on 1st hit and restart primary on 2nd hit, while never escalating safety-gate blocks", async () => {
+    const relaunch = vi.fn();
+    const quit = vi.fn();
+    const prepareSafeRestart = vi.fn<() => Promise<{ ok: true } | { ok: false; blockedReason: string }>>();
+    const refreshInPlace = vi.fn()
+      .mockResolvedValueOnce({
+        ok: false as const,
+        outcome: "blocked" as const,
+        blockedKind: "safety-gate" as const,
+        blockedReason: "正在进行本地录音或保存，请完成后再刷新"
+      })
+      .mockResolvedValueOnce({
+        ok: false as const,
+        outcome: "blocked" as const,
+        blockedKind: "active-request" as const,
+        blockedReason: "正在进行本地请求处理，请完成后再刷新"
+      })
+      .mockResolvedValueOnce({
+        ok: false as const,
+        outcome: "blocked" as const,
+        blockedKind: "active-request" as const,
+        blockedReason: "正在进行本地请求处理，请完成后再刷新"
+      });
+    const window: RuntimeUpdateNoticeWindow = {
+      getCurrentUrl: () => `${harnessOrigin}/`,
+      isDestroyed: () => false,
+      isVisible: () => true,
+      isFocused: () => true,
+      isMinimized: () => false,
+      restore: vi.fn(),
+      show: vi.fn(),
+      focus: vi.fn(),
+      send: vi.fn()
+    };
+    const coordinator = new RuntimeUpdateNoticeCoordinator({
+      getHarnessOrigin: () => harnessOrigin,
+      getWindow: () => window,
+      createNotification: () => undefined,
+      relaunch,
+      quit,
+      canRefreshInPlace: () => true,
+      refreshInPlace,
+      getActivePluginVersion: () => "3.0.120",
+      prepareSafeRestart
+    });
+
+    coordinator.beginInstallation("escalate-1");
+    const installed = coordinator.completeInstallation("escalate-1");
+
+    // 1. Safety-gate block MUST NOT unlock restartFallbackAvailable or escalate activationMode.
+    expect(coordinator.restart(`${harnessOrigin}/`, installed.messageId)).toBe(true);
+    await vi.waitFor(() => expect(coordinator.snapshot(`${harnessOrigin}/`)).toMatchObject({
+      kind: "installed",
+      activationMode: "refresh",
+      detail: "正在进行本地录音或保存，请完成后再刷新"
+    }));
+    expect(coordinator.snapshot(`${harnessOrigin}/`)?.restartFallbackAvailable).toBeUndefined();
+    expect(coordinator.restartApp(`${harnessOrigin}/`, installed.messageId)).toBe(false);
+
+    // 2. First active-request block exposes restartFallbackAvailable while keeping retry refresh possible.
+    expect(coordinator.restart(`${harnessOrigin}/`, installed.messageId)).toBe(true);
+    await vi.waitFor(() => expect(coordinator.snapshot(`${harnessOrigin}/`)).toMatchObject({
+      kind: "installed",
+      activationMode: "refresh",
+      restartFallbackAvailable: true,
+      detail: "正在进行本地请求处理，请完成后再刷新"
+    }));
+
+    // Explicit restartApp still enforces prepareSafeRestart (e.g. blocks if recording started in the meantime).
+    prepareSafeRestart.mockResolvedValueOnce({ ok: false, blockedReason: "正在进行本地录音或保存，请完成后再重启更新" });
+    expect(coordinator.restartApp(`${harnessOrigin}/`, installed.messageId)).toBe(true);
+    await vi.waitFor(() => expect(coordinator.snapshot(`${harnessOrigin}/`)?.detail).toBe("正在进行本地录音或保存，请完成后再重启更新"));
+    expect(relaunch).not.toHaveBeenCalled();
+
+    // 3. Second active-request block escalates primary activationMode directly to "restart".
+    expect(coordinator.restart(`${harnessOrigin}/`, installed.messageId)).toBe(true);
+    await vi.waitFor(() => expect(coordinator.snapshot(`${harnessOrigin}/`)).toMatchObject({
+      kind: "installed",
+      activationMode: "restart",
+      detail: "正在进行本地请求处理，请完成后再刷新"
+    }));
+
+    // User clicks escalated restart -> prepareSafeRestart succeeds -> relaunch + quit!
+    prepareSafeRestart.mockResolvedValueOnce({ ok: true });
+    expect(coordinator.restart(`${harnessOrigin}/`, installed.messageId)).toBe(true);
+    await vi.waitFor(() => expect(relaunch).toHaveBeenCalledOnce());
+    expect(quit).toHaveBeenCalledOnce();
+  });
+
+  it("marks transient network staging failures retryable and triggers retryInstallation on validated retry()", async () => {
+    const retryInstallation = vi.fn();
+    const { coordinator } = fixture();
+    const retryCoordinator = new RuntimeUpdateNoticeCoordinator({
+      getHarnessOrigin: () => harnessOrigin,
+      getWindow: () => null,
+      createNotification: () => undefined,
+      relaunch: vi.fn(),
+      quit: vi.fn(),
+      retryInstallation
+    });
+    await expect(stageRuntimeUpdateInBackground({
+      attemptId: "net-fail",
+      coordinator: retryCoordinator,
+      stageLatest: async progress => {
+        progress({ kind: "runtime-installing", phase: "download", harnessPercent: 0, pluginPercent: 30 });
+        throw new Error("network timeout");
+      }
+    })).rejects.toThrow("network timeout");
+
+    const failed = retryCoordinator.snapshot(`${harnessOrigin}/`);
+    expect(failed).toMatchObject({
+      kind: "failed",
+      retryable: true,
+      visible: true
+    });
+    expect(retryCoordinator.retry("https://evil.test", failed!.messageId)).toBe(false);
+    expect(retryCoordinator.retry(`${harnessOrigin}/`, "wrong-id")).toBe(false);
+    expect(retryCoordinator.retry(`${harnessOrigin}/`, failed!.messageId)).toBe(true);
+    expect(retryInstallation).toHaveBeenCalledOnce();
+    expect(coordinator.retry(`${harnessOrigin}/`, "nonexistent")).toBe(false);
+  });
+
+  it("releases restart guard and restores installed notice if suppressed by app update during fallbackToRestart", async () => {
+    let resolvePrepare!: (result: { ok: true; releaseGuard: () => void }) => void;
+    const releaseGuard = vi.fn();
+    const relaunch = vi.fn();
+    const quit = vi.fn();
+    const coordinator = new RuntimeUpdateNoticeCoordinator({
+      getHarnessOrigin: () => harnessOrigin,
+      getWindow: () => null,
+      createNotification: () => undefined,
+      relaunch,
+      quit,
+      canRefreshInPlace: () => true,
+      refreshInPlace: async () => ({ ok: false, outcome: "blocked", fallbackToRestart: true }),
+      prepareSafeRestart: () => new Promise(resolve => { resolvePrepare = resolve; })
+    });
+
+    coordinator.beginInstallation("suppressed-fallback");
+    const installed = coordinator.completeInstallation("suppressed-fallback");
+    expect(coordinator.restart(`${harnessOrigin}/`, installed.messageId)).toBe(true);
+    await vi.waitFor(() => expect(resolvePrepare).toBeTypeOf("function"));
+
+    coordinator.setAppUpdateState({
+      status: "installing",
+      canAutoInstall: true
+    });
+    resolvePrepare({ ok: true, releaseGuard });
+    await vi.waitFor(() => expect(releaseGuard).toHaveBeenCalledOnce());
+    expect(relaunch).not.toHaveBeenCalled();
+    expect(quit).not.toHaveBeenCalled();
+
+    coordinator.setAppUpdateState({
+      status: "idle",
+      canAutoInstall: false
+    });
+    expect(coordinator.snapshot(`${harnessOrigin}/`)).toMatchObject({
+      kind: "installed",
+      visible: true
+    });
   });
 });

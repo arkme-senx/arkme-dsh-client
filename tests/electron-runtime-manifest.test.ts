@@ -110,4 +110,35 @@ describe("Electron runtime manifest", () => {
     stale.artifacts.requiredPlugin.versionCode = 6;
     expect(compareElectronRuntimeCandidate(current, stale)).toBe("stale");
   });
+
+  test("parses optional root refreshPolicy without changing releaseId and fail-safes unknown policy to restartOnly", () => {
+    const base = manifest();
+    const withPolicy = parseElectronRuntimeManifest(manifest({
+      refreshPolicy: {
+        version: 1,
+        revision: 7,
+        mode: "auto",
+        denySourcePluginVersions: ["3.0.118", "3.0.119", "3.0.118"]
+      }
+    }), context);
+    expect(withPolicy.releaseId).toBe(base.releaseId);
+    expect(withPolicy.refreshPolicy).toEqual({
+      version: 1,
+      revision: 7,
+      mode: "auto",
+      denySourcePluginVersions: ["3.0.118", "3.0.119"]
+    });
+
+    const restartOnly = parseElectronRuntimeManifest(manifest({
+      refreshPolicy: { version: 1, revision: 8, mode: "restartOnly" }
+    }), context);
+    expect(restartOnly.refreshPolicy).toEqual({ version: 1, revision: 8, mode: "restartOnly" });
+
+    // Unknown/malformed refreshPolicy must never break manifest loading; conservatively degrade to restartOnly.
+    const invalidPolicy = parseElectronRuntimeManifest(manifest({
+      refreshPolicy: { version: 2, revision: 9, mode: "future-mode" }
+    }), context);
+    expect(invalidPolicy.releaseId).toBe(base.releaseId);
+    expect(invalidPolicy.refreshPolicy).toEqual({ version: 1, revision: 0, mode: "restartOnly" });
+  });
 });

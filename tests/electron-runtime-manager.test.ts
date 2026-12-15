@@ -2113,4 +2113,59 @@ describe("On-demand Harness provisioning lifecycle", () => {
     await manager.completeCandidate();
     expect(await manager.stagedCandidateReleaseId()).toBeUndefined();
   });
+
+  test("uses short transient failure backoff instead of 30m cooldown on network download errors and notifies refreshPolicy before staged/current early returns", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "electron-runtime-short-backoff-"));
+    temporaryDirectories.push(root);
+    let nowMillis = Date.parse("2026-12-15T04:00:00Z");
+    const v1 = release("electron-runtime-v1-a1", 1, 1);
+    const v2 = release("electron-runtime-v1-a2", 1, 2);
+    let currentFeed: ElectronRuntimeManifest = v1;
+    let shouldFailInstall = false;
+    const observedPolicies: Array<ElectronRuntimeManifest["refreshPolicy"]> = [];
+
+    const manager = new ElectronRuntimeManager({
+      root,
+      environment: "prod",
+      manifestContext,
+      fetchManifest: async () => currentFeed,
+      installRelease: async (manifest, stagingPath) => {
+        if (shouldFailInstall) {
+          throw new Error("network download interrupted");
+        }
+        await installFixture(manifest, stagingPath);
+      },
+      validateRelease: async () => undefined,
+      now: () => new Date(nowMillis),
+      onRefreshPolicyObserved: policy => { observedPolicies.push(policy); }
+    });
+
+    await manager.prepareForLaunch();
+    await manager.completeCandidate();
+
+    // Advance past 30m normal check interval; download of v2 fails transiently.
+    nowMillis += AUTOMATIC_UPDATE_CHECK_INTERVAL_MS;
+    currentFeed = v2;
+    shouldFailInstall = true;
+    await expect(manager.stageLatestIfStale(AUTOMATIC_UPDATE_CHECK_INTERVAL_MS)).rejects.toThrow("network download interrupted");
+
+    // 10s later (< 30s backoff): still throttled.
+    nowMillis += 10_000;
+    expect(await manager.stageLatestIfStale(AUTOMATIC_UPDATE_CHECK_INTERVAL_MS)).toBe("throttled");
+
+    // 20s later (total 30s >= 30s first backoff, way less than 30m!): automatically retries and succeeds!
+    shouldFailInstall = false;
+    nowMillis += 20_000;
+    expect(await manager.stageLatestIfStale(AUTOMATIC_UPDATE_CHECK_INTERVAL_MS)).toBe("staged");
+
+    // Once staged, next check after 30m still observes updated refreshPolicy even though decision === "current" / "staged"!
+    nowMillis += AUTOMATIC_UPDATE_CHECK_INTERVAL_MS;
+    currentFeed = {
+      ...v2,
+      refreshPolicy: { version: 1, revision: 5, mode: "restartOnly" }
+    };
+    expect(await manager.stageLatestIfStale(AUTOMATIC_UPDATE_CHECK_INTERVAL_MS)).toBe("staged");
+    expect(manager.getObservedRefreshPolicy()).toEqual({ version: 1, revision: 5, mode: "restartOnly" });
+    expect(observedPolicies.at(-1)).toEqual({ version: 1, revision: 5, mode: "restartOnly" });
+  });
 });

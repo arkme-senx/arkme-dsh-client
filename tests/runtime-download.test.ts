@@ -209,3 +209,73 @@ test("preserves a truncated transfer as resumable rather than a bad artifact", a
   }});
   expect(await readFile(destination)).toEqual(bytes);
 });
+
+test("resets retry budget on high-water forward progress across proxy interruptions", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "runtime-download-highwater-"));
+  temporaryDirectories.push(root);
+  const destination = path.join(root, "artifact.tar.zst");
+  const chunkSize = 300 * 1024;
+  const bytes = Buffer.alloc(chunkSize * 4, 0x5a);
+  const artifact = {
+    url: "https://d.jiwo.cc/artifact.tar.zst",
+    sha256: createHash("sha256").update(bytes).digest("hex"),
+    size: bytes.length
+  };
+  let attempts = 0;
+
+  await downloadRuntimeArtifact({
+    artifact,
+    destination,
+    retryDelaysMs: [0, 0],
+    progressResetThresholdBytes: 256 * 1024,
+    sleep: async () => undefined,
+    fetcher: async (_url, init) => {
+      attempts += 1;
+      const rangeHeader = new Headers(init?.headers).get("Range");
+      const offset = rangeHeader === null ? 0 : Number(/^bytes=(\d+)-$/.exec(rangeHeader)?.[1] ?? 0);
+      const end = Math.min(bytes.length, offset + chunkSize);
+      const slice = bytes.subarray(offset, end);
+      if (offset === 0) {
+        return new Response(slice, { status: 200 });
+      }
+      return new Response(slice, {
+        status: 206,
+        headers: { "content-range": `bytes ${offset}-${bytes.length - 1}/${bytes.length}` }
+      });
+    }
+  });
+
+  // Needed 4 segments (> retryDelaysMs.length = 2), succeeded because each segment advanced >= 256 KiB.
+  expect(attempts).toBe(4);
+  await expect(readFile(destination)).resolves.toEqual(bytes);
+});
+
+test("does not infinite-loop when a proxy ignores Range and repeatedly returns truncated 200", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "runtime-download-range-ignored-"));
+  temporaryDirectories.push(root);
+  const destination = path.join(root, "artifact.tar.zst");
+  const chunkSize = 300 * 1024;
+  const bytes = Buffer.alloc(chunkSize * 3, 0x33);
+  const artifact = {
+    url: "https://d.jiwo.cc/artifact.tar.zst",
+    sha256: createHash("sha256").update(bytes).digest("hex"),
+    size: bytes.length
+  };
+  let attempts = 0;
+
+  await expect(downloadRuntimeArtifact({
+    artifact,
+    destination,
+    retryDelaysMs: [0, 0],
+    progressResetThresholdBytes: 256 * 1024,
+    sleep: async () => undefined,
+    fetcher: async () => {
+      attempts += 1;
+      // Always ignores Range and drops at the same 300 KiB mark.
+      return new Response(bytes.subarray(0, chunkSize), { status: 200 });
+    }
+  })).rejects.toMatchObject({ name: "RuntimeNetworkWaitingError" });
+
+  // Attempt 1 advances high-water 0 -> 300 KiB (resets counter once), attempts 2 & 3 do not exceed 300 KiB -> stops cleanly!
+  expect(attempts).toBe(3);
+});

@@ -1026,9 +1026,48 @@ describe('runtime update sidebar bridge', () => {
     const rollbackMessage = findByText(document.documentElement, '新版本校验失败，已自动回退到当前版本。');
     expect(rollbackMessage).toBeDefined();
 
+    // Escape-hatch dual buttons on restartFallbackAvailable: invokes restart-app and retry-refresh IPCs.
+    emit('arkme:runtime-update-notice:changed', {
+      schemaVersion: 1,
+      messageId: 'attempt:installed-fallback',
+      kind: 'installed',
+      visible: true,
+      activationMode: 'refresh',
+      restartFallbackAvailable: true,
+      detail: '正在进行本地请求处理，请完成后再刷新'
+    });
+    const restartAppBtn = findByText(document.documentElement, '重启应用并更新');
+    const retryRefreshBtn = findByText(document.documentElement, '重试刷新');
+    expect(restartAppBtn).toBeDefined();
+    expect(retryRefreshBtn).toBeDefined();
+    restartAppBtn!.click();
+    expect((restartAppBtn as unknown as { disabled?: boolean }).disabled).toBe(true);
+    expect((retryRefreshBtn as unknown as { disabled?: boolean }).disabled).toBe(true);
+    expect(invokeCalls).toContainEqual({
+      channel: 'arkme:runtime-update-notice:restart-app',
+      args: ['attempt:installed-fallback']
+    });
+
+    // Retryable failed notice renders 「重试」 button and invokes retry IPC.
+    emit('arkme:runtime-update-notice:changed', {
+      schemaVersion: 1,
+      messageId: 'attempt:failed-net',
+      kind: 'failed',
+      visible: true,
+      retryable: true,
+      detail: '更新下载中断，已保留进度，可点击重试继续。'
+    });
+    const retryDownloadBtn = findByText(document.documentElement, '重试');
+    expect(retryDownloadBtn).toBeDefined();
+    retryDownloadBtn!.click();
+    expect(invokeCalls).toContainEqual({
+      channel: 'arkme:runtime-update-notice:retry',
+      args: ['attempt:failed-net']
+    });
+
     stop();
     emit('arkme:runtime-update-notice:changed', { ...state, visible: true });
-    expect(listener).toHaveBeenCalledTimes(2);
+    expect(listener).toHaveBeenCalledTimes(4);
   });
 });
 

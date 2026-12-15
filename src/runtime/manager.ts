@@ -11,11 +11,13 @@ import {
   RuntimePluginReadinessError,
   runtimeFailureScope
 } from "./errors.js";
+import { RuntimeDownloadError, RuntimeNetworkWaitingError } from "./download.js";
 import {
   compareElectronRuntimeCandidate,
   parseElectronRuntimeManifest,
   type ElectronRuntimeContext,
-  type ElectronRuntimeManifest
+  type ElectronRuntimeManifest,
+  type ElectronRuntimeRefreshPolicy
 } from "./manifest.js";
 import {
   beginRuntimeCandidate,
@@ -115,6 +117,29 @@ interface RuntimeManagerDependencies {
   validatePluginOnly?: (manifest: ElectronRuntimeManifest, releasePath: string) => Promise<void>;
 }
 
+const DEFAULT_TRANSIENT_FAILURE_BACKOFF_MS: readonly number[] = Object.freeze([30_000, 120_000, 300_000]);
+
+export function isRetryableRuntimeStageError(error: unknown): boolean {
+  if (error instanceof RuntimeNetworkWaitingError) return true;
+  if (error instanceof RuntimeDownloadError) return !error.permanent;
+  if (
+    error instanceof BadRuntimeReleaseBlockedError
+    || error instanceof RuntimeArtifactValidationError
+    || error instanceof RuntimePluginReadinessError
+    || error instanceof SyntaxError
+  ) {
+    return false;
+  }
+  if (error instanceof Error && error.name === "AbortError") return false;
+  if (error instanceof Error && "code" in error) {
+    const code = String((error as NodeJS.ErrnoException).code ?? "");
+    if (["EACCES", "EPERM", "ENOSPC", "EROFS", "EISDIR", "ENOTDIR", "ENOENT"].includes(code)) {
+      return false;
+    }
+  }
+  return error instanceof Error;
+}
+
 interface RuntimeManagerOptions extends RuntimeManagerDependencies {
   root: string;
   environment: RuntimeEnvironment;
@@ -131,6 +156,8 @@ interface RuntimeManagerOptions extends RuntimeManagerDependencies {
    * `harnessProvisioned` after clicking "重置环境" in v3.0.42.
    */
   hasHistoricalHarnessCommitment?: () => Promise<boolean>;
+  transientFailureBackoffMs?: readonly number[];
+  onRefreshPolicyObserved?: (policy: ElectronRuntimeRefreshPolicy | undefined) => void;
 }
 
 const RELEASE_ENVIRONMENT_RECEIPT = "runtime-environment.json";
@@ -153,6 +180,19 @@ export class ElectronRuntimeManager {
   private installHarnessInFlight: { releaseId: string; task: Promise<ResolvedElectronRuntime> } | undefined;
   private stateCommitTail: Promise<void> = Promise.resolve();
   private lastManifestCheckStartedAtMillis?: number;
+  private nextTransientFailureRetryAtMillis: number | undefined;
+  private lastTransientFailureAtMillis: number | undefined;
+  private consecutiveTransientFailures = 0;
+  private observedRefreshPolicy: ElectronRuntimeRefreshPolicy | undefined;
+
+  getObservedRefreshPolicy(): ElectronRuntimeRefreshPolicy | undefined {
+    return this.observedRefreshPolicy;
+  }
+
+  nextTransientRetryDelayMs(): number | undefined {
+    if (this.nextTransientFailureRetryAtMillis === undefined) return undefined;
+    return Math.max(0, this.nextTransientFailureRetryAtMillis - this.now().getTime());
+  }
 
   constructor(private readonly options: RuntimeManagerOptions) {
     this.statePath = path.join(options.root, "state.json");
@@ -274,6 +314,10 @@ export class ElectronRuntimeManager {
           "Runtime component Code cannot decrease from the previous cache baseline", "manifest");
       }
     }
+    const manifestToUse = manifest;
+    if (manifestToUse.refreshPolicy !== undefined) {
+      this.recordObservedRefreshPolicy(manifestToUse.refreshPolicy);
+    }
     const incompatible = state.deferredReleases.find(item => item.releaseId === manifest.releaseId
       && (item.code === "PLUGIN_DESKTOP_READINESS_UNSUPPORTED"
         // Recognize failures persisted by Code 7 before the dedicated error code.
@@ -325,7 +369,25 @@ export class ElectronRuntimeManager {
       return Promise.resolve("deferred");
     }
     if (this.stageLatestInFlight !== undefined) return this.stageLatestInFlight;
-    const task = this.performStageLatest(progress);
+    const task = this.performStageLatest(progress).then(
+      result => {
+        this.nextTransientFailureRetryAtMillis = undefined;
+        this.lastTransientFailureAtMillis = undefined;
+        this.consecutiveTransientFailures = 0;
+        return result;
+      },
+      error => {
+        if (isRetryableRuntimeStageError(error)) {
+          const backoffs = this.options.transientFailureBackoffMs ?? DEFAULT_TRANSIENT_FAILURE_BACKOFF_MS;
+          const delayMs = backoffs[Math.min(this.consecutiveTransientFailures, backoffs.length - 1)] ?? 300_000;
+          this.consecutiveTransientFailures += 1;
+          const failedAtMillis = this.now().getTime();
+          this.lastTransientFailureAtMillis = failedAtMillis;
+          this.nextTransientFailureRetryAtMillis = failedAtMillis + delayMs;
+        }
+        throw error;
+      }
+    );
     this.stageLatestInFlight = task;
     const clear = () => {
       if (this.stageLatestInFlight === task) this.stageLatestInFlight = undefined;
@@ -349,7 +411,13 @@ export class ElectronRuntimeManager {
     }
     if (this.stageLatestInFlight !== undefined) return this.stageLatestInFlight;
     const nowMillis = this.now().getTime();
-    if (this.lastManifestCheckStartedAtMillis !== undefined) {
+    if (this.nextTransientFailureRetryAtMillis !== undefined) {
+      const clockMovedBackward = this.lastTransientFailureAtMillis !== undefined
+        && nowMillis < this.lastTransientFailureAtMillis;
+      if (!clockMovedBackward && nowMillis < this.nextTransientFailureRetryAtMillis) {
+        return Promise.resolve("throttled");
+      }
+    } else if (this.lastManifestCheckStartedAtMillis !== undefined) {
       const elapsedMillis = nowMillis - this.lastManifestCheckStartedAtMillis;
       if (elapsedMillis >= 0 && elapsedMillis < minimumIntervalMs) {
         return Promise.resolve("throttled");
@@ -357,10 +425,24 @@ export class ElectronRuntimeManager {
     }
     const previousCheckStartedAtMillis = this.lastManifestCheckStartedAtMillis;
     return this.stageLatest(progress).catch(error => {
-      // Failed local preparation must still be throttled. Successful skips,
-      // however, are not requests and must not postpone the next real check.
-      if (this.lastManifestCheckStartedAtMillis === previousCheckStartedAtMillis) {
-        this.lastManifestCheckStartedAtMillis = nowMillis;
+      if (isRetryableRuntimeStageError(error)) {
+        if (
+          minimumIntervalMs > 0
+          && this.lastTransientFailureAtMillis !== undefined
+          && this.nextTransientFailureRetryAtMillis !== undefined
+          && this.nextTransientFailureRetryAtMillis - this.lastTransientFailureAtMillis > minimumIntervalMs
+        ) {
+          this.nextTransientFailureRetryAtMillis = this.lastTransientFailureAtMillis + minimumIntervalMs;
+        }
+      } else {
+        this.nextTransientFailureRetryAtMillis = undefined;
+        this.lastTransientFailureAtMillis = undefined;
+        this.consecutiveTransientFailures = 0;
+        // Failed local preparation must still be throttled. Successful skips,
+        // however, are not requests and must not postpone the next real check.
+        if (this.lastManifestCheckStartedAtMillis === previousCheckStartedAtMillis) {
+          this.lastManifestCheckStartedAtMillis = nowMillis;
+        }
       }
       throw error;
     });
@@ -394,6 +476,7 @@ export class ElectronRuntimeManager {
       }
     }
     const candidate = await this.fetchLatestManifest(baseline.manifest);
+    this.recordObservedRefreshPolicy(candidate.refreshPolicy);
     const decision = compareElectronRuntimeCandidate(baseline.manifest, candidate);
     if (decision === "current" && state.candidateReleaseId === candidate.releaseId) return "staged";
     if (decision !== "newer") return decision;
@@ -590,6 +673,20 @@ export class ElectronRuntimeManager {
       }
     }
     markRuntimeCandidateAttempted(state, this.now().toISOString());
+  }
+
+  private recordObservedRefreshPolicy(policy: ElectronRuntimeRefreshPolicy | undefined): void {
+    if (
+      policy !== undefined
+      && this.observedRefreshPolicy !== undefined
+      && policy.revision > 0
+      && this.observedRefreshPolicy.revision > 0
+      && policy.revision < this.observedRefreshPolicy.revision
+    ) {
+      return;
+    }
+    this.observedRefreshPolicy = policy;
+    this.options.onRefreshPolicyObserved?.(policy);
   }
 
   private fetchLatestManifest(baseline?: ElectronRuntimeManifest): Promise<ElectronRuntimeManifest> {
