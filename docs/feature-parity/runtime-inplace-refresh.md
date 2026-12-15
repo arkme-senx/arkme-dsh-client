@@ -1,6 +1,6 @@
-# Arkme 运行环境客户端内热刷新契约 v1
+# Arkme 运行环境客户端内热刷新契约 v2
 
-> 最后更新：2026-12-04  
+> 最新编辑时间：2026-12-15 13:09 (UTC+08:00)  
 > 关联代码：`arkme-dsh-client`（`src/runtime-inplace-refresh.ts`、`src/main.ts`、`src/runtime-update-notice.ts`、`src/standalone-core-supervisor.ts`、`src/call-window.ts`、`src/preload.cts`、`src/runtime/state.ts`、`src/runtime/manager.ts`）、`arkme-dsh-plugin`（`src/standalone-core.ts`、`src/local-recorder/owner.ts`、`src/realtime-dictation-socket.ts`、`src/services/recording-service.ts`、`src/client/app-update-store.ts`、`src/client/standalone-shell.tsx`、`src/client/recordings/ArkmeDirectRecording.tsx`、`src/client/recordings/direct-recording-store.ts`、`src/client/recordings/direct-recording-journal.ts`）
 
 ## 1. 触发条件、双向兼容与边界说明
@@ -61,3 +61,17 @@
   - `convergePreparedCandidate` 严禁吞掉 `activeCandidateReleaseId()` 读取异常；仅在磁盘状态写入或读取验证成功后才置 `candidateConverged = true`。
   - 区分 `rolled-back`（候选已收敛且旧版 Core 已恢复并存活）与 `recovery-failed`（状态收敛失败、存在未退出子进程、停机前 Core 崩溃或旧版恢复失败）：前者展示“已自动回退到当前版本”，后者明确展示恢复未完成提示与 `refresh-recovery-failed` 诊断；刷新中（`kind: "refreshing"`）允许侧栏 `open(messageId)` 重新展示进度卡片。
 - **验证边界**：本地单测与类型检查通过不等于打包实机验收通过；合并发布前仍需在 macOS 与 Windows 打包包体上完成真实退出、端口释放、文件锁、A→B→C、直接录音/IndexedDB 与取消交错的端到端实机验证。
+
+## 5. 防死锁逃生阀、远端熔断策略与弱网下载韧性（v2 新增）
+
+- **主进程激活决策状态机与逃生阀（永不锁死同一按钮）**：
+  - `evaluateRuntimeActivationPolicy()` 综合当前运行插件版本、远端 `refreshPolicy` 及同一运行实例/候选的连续 `active-request` 阻塞次数，输出 `primaryMode`（`refresh | restart`）与 `restartFallbackAvailable`：
+    - 内置已知问题源插件黑名单（`3.0.118`、`3.0.119`）或远端策略命中 `restartOnly` / `denySourcePluginVersions` 时，直接输出 `restart` 跳过热刷新；
+    - 未知版本首次 `active-request`（3s 耗尽）或 `probe-error` 时立即展示「重启应用并更新」+「重试刷新」双入口；连续 2 次 `active-request` 耗尽后主按钮升级为「重启应用并更新」；
+    - **安全边界严格分离**：录音中、待上传本地录音、通话、独立窗口/草稿、账号切换等真实业务安全门禁（`blockedKind: "safety-gate"`）绝不触发降级重启，且无论「热刷新」「降级重启」还是「Electron 壳更新安装」，全部统一通过 `executeSafeDesktopRestartGate()` 共享前置安全门禁与渲染层冻结租约，始终需要用户确认，禁止静默强杀。
+- **Manifest 根级可选 `refreshPolicy`（严格向后兼容 `3.0.47`）**：
+  - `parseElectronRuntimeManifest()` 接受可选根级 `refreshPolicy: { version: 1, revision, mode: "auto" | "restartOnly", denySourcePluginVersions?: string[] }`，不参与 `deriveElectronRuntimeReleaseId()`；未知/非法策略保守降级为 `restartOnly`，绝不破坏更新拉取；
+  - `ElectronRuntimeManager` 在 `compareElectronRuntimeCandidate()` 早退（`current`/`staged`）前即应用并通知策略变更，已有暂存提示条可即时重算激活模式。
+- **代理/弱网高水位断点下载与失败短冷却**：
+  - `downloadRuntimeArtifact()` 追踪跨尝试的历史最高有效写入字节 `highWaterBytes`，仅当 `.part` 实际推进 ≥ `256 KiB` 超过历史高水位时才重置连续无进展失败计数（并设总请求次数与总时长上限，防止代理忽略 `Range` 返回 `200` 反复重下死循环），空闲超时由 `30s` 阶梯放宽至 `60s`；
+  - `ElectronRuntimeManager.stageLatestIfStale()` 拆分正常 30 分钟检查冷却与瞬态网络失败短退避（`30s → 2m → 5m`，含定时器自动恢复），`failed` 提示条对可重试网络错误展示「重试」按钮（经 `arkme:runtime-update-notice:retry` 校验来源与 `messageId` 后绕过冷却直接续传 `.part`）。

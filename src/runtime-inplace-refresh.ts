@@ -1,12 +1,17 @@
 // PARITY_SPEC: docs/feature-parity/runtime-inplace-refresh.md
+import semver from "semver";
 import { ConversationDraftSaveError } from "./conversation-window-ipc.js";
 import {
   isDeterministicRuntimeArtifactError,
   runtimeArtifactFailureCode,
   RuntimePluginReadinessError
 } from "./runtime/errors.js";
+import type { ElectronRuntimeRefreshPolicy } from "./runtime/manifest.js";
 import type { RuntimeFailurePhase, RuntimeFailureScope } from "./runtime/state.js";
-import type { RuntimeUpdateInPlaceRefreshResult } from "./runtime-update-notice.js";
+import type {
+  RuntimeUpdateInPlaceRefreshBlockedKind,
+  RuntimeUpdateInPlaceRefreshResult
+} from "./runtime-update-notice.js";
 import {
   formatStandaloneCoreBusyReason,
   StandaloneCoreBusyError,
@@ -113,6 +118,175 @@ export interface InPlaceRuntimeRefreshPorts<TRuntime, TRelease extends InPlaceRe
 export const DEFAULT_ROLLBACK_DETAIL = "新版本校验失败，已自动回退到当前版本。";
 export const DEFAULT_RECOVERY_FAILED_DETAIL = "新版本启用失败，且旧版本恢复未完成，请点击重试或重启应用。";
 
+export const DEFAULT_DENIED_INPLACE_REFRESH_PLUGIN_VERSIONS: readonly string[] = Object.freeze([
+  "3.0.118",
+  "3.0.119"
+]);
+
+export interface RuntimeActivationPolicyInput {
+  readonly inPlaceSupported: boolean;
+  readonly activePluginVersion?: string;
+  readonly remotePolicy?: ElectronRuntimeRefreshPolicy;
+  readonly consecutiveActiveRequestBlocks: number;
+  readonly lastBlockedKind?: RuntimeUpdateInPlaceRefreshBlockedKind;
+}
+
+export interface RuntimeActivationPolicyDecision {
+  readonly primaryMode: "refresh" | "restart";
+  readonly restartFallbackAvailable: boolean;
+  readonly reason?:
+    | "unsupported"
+    | "remote-policy-restart-only"
+    | "denied-source-plugin-version"
+    | "repeated-active-request-blocked"
+    | "active-request-blocked-once"
+    | "probe-error";
+}
+
+function normalizePluginVersion(version: string | undefined): string | undefined {
+  if (typeof version !== "string") return undefined;
+  const trimmed = version.trim();
+  if (trimmed === "") return undefined;
+  return semver.valid(trimmed) ?? undefined;
+}
+
+export function evaluateRuntimeActivationPolicy(
+  input: RuntimeActivationPolicyInput
+): RuntimeActivationPolicyDecision {
+  if (!input.inPlaceSupported) {
+    return { primaryMode: "restart", restartFallbackAvailable: false, reason: "unsupported" };
+  }
+  if (input.remotePolicy?.mode === "restartOnly") {
+    return { primaryMode: "restart", restartFallbackAvailable: false, reason: "remote-policy-restart-only" };
+  }
+  const activeVersion = normalizePluginVersion(input.activePluginVersion);
+  if (activeVersion !== undefined) {
+    const deniedByDefault = DEFAULT_DENIED_INPLACE_REFRESH_PLUGIN_VERSIONS.includes(activeVersion);
+    const deniedByRemote = input.remotePolicy?.denySourcePluginVersions?.includes(activeVersion) === true;
+    if (deniedByDefault || deniedByRemote) {
+      return { primaryMode: "restart", restartFallbackAvailable: false, reason: "denied-source-plugin-version" };
+    }
+  }
+  if (input.consecutiveActiveRequestBlocks >= 2) {
+    return { primaryMode: "restart", restartFallbackAvailable: false, reason: "repeated-active-request-blocked" };
+  }
+  if (input.consecutiveActiveRequestBlocks === 1) {
+    return { primaryMode: "refresh", restartFallbackAvailable: true, reason: "active-request-blocked-once" };
+  }
+  if (input.lastBlockedKind === "probe-error") {
+    return { primaryMode: "refresh", restartFallbackAvailable: true, reason: "probe-error" };
+  }
+  return { primaryMode: "refresh", restartFallbackAvailable: false };
+}
+
+export interface SharedDesktopUpdateSafetyPorts {
+  isAccountScopeTransitionActive?(): boolean;
+  isDshHarnessInstallInFlight(): boolean;
+  isDshEngineStarting(): boolean;
+  hasOpenLongArticleWindows(): boolean;
+  hasOpenConversationWindows(): boolean;
+  hasOpenMiniAppWindows?(): boolean;
+  isCallWindowVisible(): boolean;
+  hasActiveHarnessRenderer?(): boolean;
+  getPageState(): RuntimeRefreshPageState;
+  prepareConversationWindowsToClose(): Promise<void>;
+  acquireRendererRefreshGuard(): Promise<RendererRefreshGuardResult>;
+  isRendererRefreshGuardValid?(leaseToken: string): boolean;
+  releaseRendererRefreshGuard(leaseToken?: string): void;
+}
+
+export type SharedDesktopRestartGateResult =
+  | { readonly ok: true; readonly releaseGuard: () => void }
+  | { readonly ok: false; readonly blockedReason: string };
+
+export function checkSharedDesktopUpdateSafetyGates(
+  ports: Pick<
+    SharedDesktopUpdateSafetyPorts,
+    | "isAccountScopeTransitionActive"
+    | "isDshHarnessInstallInFlight"
+    | "isDshEngineStarting"
+    | "hasOpenLongArticleWindows"
+    | "hasOpenConversationWindows"
+    | "hasOpenMiniAppWindows"
+    | "isCallWindowVisible"
+    | "hasActiveHarnessRenderer"
+    | "getPageState"
+  >,
+  actionLabel = "刷新"
+): string | undefined {
+  if (ports.isAccountScopeTransitionActive?.() === true) {
+    return `正在切换账号环境，请完成后再${actionLabel}`;
+  }
+  if (ports.isDshHarnessInstallInFlight()) {
+    return `正在安装本地引擎，请完成后再${actionLabel}`;
+  }
+  if (ports.isDshEngineStarting()) {
+    return `本地引擎正在启动，请稍候再${actionLabel}`;
+  }
+  if (ports.hasOpenLongArticleWindows()) {
+    return `请先保存并关闭长文窗口后再${actionLabel}`;
+  }
+  if (ports.hasOpenConversationWindows()) {
+    return `请先关闭独立会话窗口后再${actionLabel}`;
+  }
+  if (ports.hasOpenMiniAppWindows?.()) {
+    return `请先关闭小程序窗口后再${actionLabel}`;
+  }
+  if (ports.isCallWindowVisible()) {
+    return `请先结束当前通话后再${actionLabel}`;
+  }
+  if (ports.hasActiveHarnessRenderer?.() !== false) {
+    return checkPageStateGate(ports.getPageState(), actionLabel);
+  }
+  return undefined;
+}
+
+export async function executeSafeDesktopRestartGate(
+  ports: SharedDesktopUpdateSafetyPorts,
+  actionLabel = "重启更新"
+): Promise<SharedDesktopRestartGateResult> {
+  const initialBlocked = checkSharedDesktopUpdateSafetyGates(ports, actionLabel);
+  if (initialBlocked !== undefined) {
+    return { ok: false, blockedReason: initialBlocked };
+  }
+  try {
+    await ports.prepareConversationWindowsToClose();
+  } catch (error) {
+    if (error instanceof ConversationDraftSaveError) {
+      return { ok: false, blockedReason: `请先保存当前草稿后再${actionLabel}` };
+    }
+    throw error;
+  }
+  const afterDraftBlocked = checkSharedDesktopUpdateSafetyGates(ports, actionLabel);
+  if (afterDraftBlocked !== undefined) {
+    return { ok: false, blockedReason: afterDraftBlocked };
+  }
+  if (ports.hasActiveHarnessRenderer?.() === false) {
+    return { ok: true, releaseGuard: () => {} };
+  }
+  const guard = await ports.acquireRendererRefreshGuard();
+  let released = false;
+  const releaseGuard = () => {
+    if (released) return;
+    released = true;
+    ports.releaseRendererRefreshGuard(guard.leaseToken);
+  };
+  if (!guard.ok) {
+    releaseGuard();
+    return { ok: false, blockedReason: formatRendererRefreshGuardReason(guard.reason, actionLabel) };
+  }
+  if (guard.leaseToken !== undefined && ports.isRendererRefreshGuardValid?.(guard.leaseToken) === false) {
+    releaseGuard();
+    return { ok: false, blockedReason: `页面在准备期间已重新加载，请重试${actionLabel}` };
+  }
+  const postGuardBlocked = checkSharedDesktopUpdateSafetyGates(ports, actionLabel);
+  if (postGuardBlocked !== undefined) {
+    releaseGuard();
+    return { ok: false, blockedReason: postGuardBlocked };
+  }
+  return { ok: true, releaseGuard };
+}
+
 const TRANSIENT_ACTIVE_REQUEST_SETTLE_MS = 3_000;
 const TRANSIENT_ACTIVE_REQUEST_POLL_MS = 100;
 
@@ -135,20 +309,23 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-export function formatRendererRefreshGuardReason(reason: string | undefined): string {
-  if (reason === "recording-busy") return "正在进行本地录音或保存，请完成后再刷新";
-  if (reason === "pending-recordings") return "本地仍有待上传的录音，请先上传或清理后再刷新";
-  if (reason === "journal-loading") return "正在检查本地录音状态，请稍候再刷新";
-  if (reason === "journal-error") return "无法读取本地录音存储状态，暂不可刷新，请稍后重试或重启应用";
-  return "无法确认页面录音状态，暂不可刷新，请稍后重试或重启应用";
+export function formatRendererRefreshGuardReason(
+  reason: string | undefined,
+  actionLabel = "刷新"
+): string {
+  if (reason === "recording-busy") return `正在进行本地录音或保存，请完成后再${actionLabel}`;
+  if (reason === "pending-recordings") return `本地仍有待上传的录音，请先上传或清理后再${actionLabel}`;
+  if (reason === "journal-loading") return `正在检查本地录音状态，请稍候再${actionLabel}`;
+  if (reason === "journal-error") return `无法读取本地录音存储状态，暂不可${actionLabel}，请稍后重试或重启应用`;
+  return `无法确认页面录音状态，暂不可${actionLabel}，请稍后重试或重启应用`;
 }
 
-function checkPageStateGate(pageState: RuntimeRefreshPageState): string | undefined {
-  if (pageState.status === "unknown") return "页面状态尚未就绪，请稍候再刷新";
-  if (pageState.status === "loading") return "正在检查本地录音状态，请稍候再刷新";
-  if (pageState.status === "error") return "无法读取本地录音存储状态，暂不可刷新，请稍后重试或重启应用";
-  if (pageState.directRecordingBusy) return "正在进行本地录音或保存，请完成后再刷新";
-  if (pageState.pendingLocalRecordings) return "本地仍有待上传的录音，请先上传或清理后再刷新";
+function checkPageStateGate(pageState: RuntimeRefreshPageState, actionLabel = "刷新"): string | undefined {
+  if (pageState.status === "unknown") return `页面状态尚未就绪，请稍候再${actionLabel}`;
+  if (pageState.status === "loading") return `正在检查本地录音状态，请稍候再${actionLabel}`;
+  if (pageState.status === "error") return `无法读取本地录音存储状态，暂不可${actionLabel}，请稍后重试或重启应用`;
+  if (pageState.directRecordingBusy) return `正在进行本地录音或保存，请完成后再${actionLabel}`;
+  if (pageState.pendingLocalRecordings) return `本地仍有待上传的录音，请先上传或清理后再${actionLabel}`;
   return undefined;
 }
 
@@ -176,32 +353,11 @@ export async function executeInPlaceRuntimeRefresh<TRuntime, TRelease extends In
       return { ok: false, outcome: "blocked", fallbackToRestart: true };
     }
     if (ports.isAppUpdateInstalling() || ports.isAppUpdateSuppressed()) {
-      return { ok: false, outcome: "blocked", blockedReason: "正在安装客户端更新，请稍候" };
+      return { ok: false, outcome: "blocked", blockedKind: "safety-gate", blockedReason: "正在安装客户端更新，请稍候" };
     }
-    if (ports.isAccountScopeTransitionActive?.() === true) {
-      return { ok: false, outcome: "blocked", blockedReason: "正在切换账号环境，请完成后再刷新" };
-    }
-    if (ports.isDshHarnessInstallInFlight()) {
-      return { ok: false, outcome: "blocked", blockedReason: "正在安装本地引擎，请完成后再刷新" };
-    }
-    if (ports.isDshEngineStarting()) {
-      return { ok: false, outcome: "blocked", blockedReason: "本地引擎正在启动，请稍候再刷新" };
-    }
-    if (ports.hasOpenLongArticleWindows()) {
-      return { ok: false, outcome: "blocked", blockedReason: "请先保存并关闭长文窗口后再刷新" };
-    }
-    if (ports.hasOpenConversationWindows()) {
-      return { ok: false, outcome: "blocked", blockedReason: "请先关闭独立会话窗口后再刷新" };
-    }
-    if (ports.hasOpenMiniAppWindows?.()) {
-      return { ok: false, outcome: "blocked", blockedReason: "请先关闭小程序窗口后再刷新" };
-    }
-    if (ports.isCallWindowVisible()) {
-      return { ok: false, outcome: "blocked", blockedReason: "请先结束当前通话后再刷新" };
-    }
-    const pageBlocked = checkPageStateGate(ports.getPageState());
-    if (pageBlocked !== undefined) {
-      return { ok: false, outcome: "blocked", blockedReason: pageBlocked };
+    const safetyBlocked = checkSharedDesktopUpdateSafetyGates(ports, "刷新");
+    if (safetyBlocked !== undefined) {
+      return { ok: false, outcome: "blocked", blockedKind: "safety-gate", blockedReason: safetyBlocked };
     }
     return undefined;
   };
@@ -231,14 +387,24 @@ export async function executeInPlaceRuntimeRefresh<TRuntime, TRelease extends In
     busy = await ports.getCoreBusyStatus();
   }
   if (busy.status === "busy") {
-    return { ok: false, outcome: "blocked", blockedReason: formatStandaloneCoreBusyReason(busy.reasons) };
+    return {
+      ok: false,
+      outcome: "blocked",
+      blockedKind: isOnlyTransientActiveRequest(busy.reasons) ? "active-request" : "safety-gate",
+      blockedReason: formatStandaloneCoreBusyReason(busy.reasons)
+    };
   }
   if (busy.status === "unsupported") {
     return { ok: false, outcome: "blocked", fallbackToRestart: true };
   }
   if (busy.status === "error") {
     ports.logDiagnostic("runtime-inplace-refresh-busy-probe-error", { reason: busy.reason });
-    return { ok: false, outcome: "blocked", blockedReason: "无法确认本地任务状态，请稍后重试或手动重启应用" };
+    return {
+      ok: false,
+      outcome: "blocked",
+      blockedKind: "probe-error",
+      blockedReason: "无法确认本地任务状态，请稍后重试或手动重启应用"
+    };
   }
 
   await ports.waitForManagerIdle();
@@ -279,7 +445,11 @@ export async function executeInPlaceRuntimeRefresh<TRuntime, TRelease extends In
   let rendererGuardAttempted = false;
   let guardLeaseToken: string | undefined;
   let navigatedToNewDocument = false;
-  const earlyAbort = (blockedReason: string, isDestructiveCancel = false): RuntimeUpdateInPlaceRefreshResult => {
+  const earlyAbort = (
+    blockedReason: string,
+    isDestructiveCancel = false,
+    blockedKind?: RuntimeUpdateInPlaceRefreshBlockedKind
+  ): RuntimeUpdateInPlaceRefreshResult => {
     if (!isDestructiveCancel && !ports.isCoreRunning()) {
       return {
         ok: false,
@@ -287,7 +457,12 @@ export async function executeInPlaceRuntimeRefresh<TRuntime, TRelease extends In
         detail: "本地核心服务在刷新准备期间异常退出，正在恢复或请重试。"
       };
     }
-    return { ok: false, outcome: "blocked", blockedReason };
+    return {
+      ok: false,
+      outcome: "blocked",
+      ...(blockedKind === undefined ? {} : { blockedKind }),
+      blockedReason
+    };
   };
   try {
     // Re-check account/UI gates after latching runtimeRefreshActive=true so no
@@ -305,7 +480,7 @@ export async function executeInPlaceRuntimeRefresh<TRuntime, TRelease extends In
     const guard = await ports.acquireRendererRefreshGuard();
     guardLeaseToken = guard.leaseToken;
     if (!guard.ok) {
-      return earlyAbort(formatRendererRefreshGuardReason(guard.reason));
+      return earlyAbort(formatRendererRefreshGuardReason(guard.reason), false, "safety-gate");
     }
 
     const afterGuardCancel = checkCancelled();
@@ -389,7 +564,11 @@ export async function executeInPlaceRuntimeRefresh<TRuntime, TRelease extends In
           if (ports.isCoreRunning()) {
             ports.restoreDshIdleAfterAbortedStop();
           }
-          return earlyAbort(formatStandaloneCoreBusyReason(error.reasons));
+          return earlyAbort(
+            formatStandaloneCoreBusyReason(error.reasons),
+            false,
+            isOnlyTransientActiveRequest(error.reasons) ? "active-request" : "safety-gate"
+          );
         }
         ports.logDiagnostic("runtime-inplace-refresh-core-stop-failed", {
           error: error instanceof Error ? error.message : String(error)
@@ -397,7 +576,7 @@ export async function executeInPlaceRuntimeRefresh<TRuntime, TRelease extends In
         if (ports.isCoreRunning()) {
           ports.restoreDshIdleAfterAbortedStop();
         }
-        return earlyAbort("本地核心服务尚未完全停止，暂无法刷新，请稍后重试或重启应用");
+        return earlyAbort("本地核心服务尚未完全停止，暂无法刷新，请稍后重试或重启应用", false, "probe-error");
       }
     }
 
