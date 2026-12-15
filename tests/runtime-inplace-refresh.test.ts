@@ -11,7 +11,9 @@ import type { RuntimeInstallState } from "../src/runtime/state.js";
 import {
   DEFAULT_RECOVERY_FAILED_DETAIL,
   DEFAULT_ROLLBACK_DETAIL,
+  evaluateRuntimeActivationPolicy,
   executeInPlaceRuntimeRefresh,
+  executeSafeDesktopRestartGate,
   InPlaceRefreshCancelledError,
   type InPlaceRefreshSnapshot,
   type InPlaceRuntimeRefreshPorts,
@@ -575,6 +577,7 @@ describe("in-place runtime refresh transactions", () => {
     expect(coreBusy).toEqual({
       ok: false,
       outcome: "blocked",
+      blockedKind: "safety-gate",
       blockedReason: "正在进行实时听写，请完成后再刷新"
     });
     expect(h.restoreDshIdleCalls).toHaveLength(2);
@@ -1223,6 +1226,8 @@ describe("in-place runtime refresh transactions", () => {
       ensurePreviousHarnessExitedOnce: vi.fn(),
       runtimeDataStore: null,
       appUpdateNotices: { isInstalling: () => false },
+      arkoQuickWindow: { invalidate: vi.fn() },
+      clearRuntimeTransientRetryTimer: vi.fn(),
       conversationWindows: { size: 0, prepareToClose: vi.fn(async () => undefined) },
       renderAccountScopeWaiting: vi.fn(),
       refreshAccountScopeMenu: vi.fn(),
@@ -1768,5 +1773,66 @@ describe("in-place runtime refresh transactions", () => {
     expect(cancelled).toMatchObject({ ok: false, outcome: "blocked" });
     expect(Date.now() - startedAt).toBeLessThan(1_000);
     expect(h2.getActiveRuntime().release.releaseId).toBe(h2.relA.releaseId);
+  });
+
+  it("enforces shared pre-flight safety gates and renderer freeze lease for desktop restart/app-update", async () => {
+    const releaseSpy = vi.fn();
+    const baseSafetyPorts = {
+      isAccountScopeTransitionActive: () => false,
+      isDshHarnessInstallInFlight: () => false,
+      isDshEngineStarting: () => false,
+      hasOpenLongArticleWindows: () => false,
+      hasOpenConversationWindows: () => false,
+      hasOpenMiniAppWindows: () => false,
+      isCallWindowVisible: () => false,
+      hasActiveHarnessRenderer: () => true,
+      getPageState: (): RuntimeRefreshPageState => ({ status: "ready", directRecordingBusy: false, pendingLocalRecordings: false }),
+      prepareConversationWindowsToClose: async () => undefined,
+      acquireRendererRefreshGuard: async () => ({ ok: true as const, leaseToken: "lease-1" }),
+      isRendererRefreshGuardValid: () => true,
+      releaseRendererRefreshGuard: releaseSpy
+    };
+
+    // Blocks when direct recording is busy without calling acquire.
+    const recordingBlocked = await executeSafeDesktopRestartGate({
+      ...baseSafetyPorts,
+      getPageState: () => ({ status: "ready", directRecordingBusy: true, pendingLocalRecordings: false })
+    }, "安装客户端更新");
+    expect(recordingBlocked).toEqual({
+      ok: false,
+      blockedReason: "正在进行本地录音或保存，请完成后再安装客户端更新"
+    });
+
+    // Blocks when conversation draft save fails.
+    const draftBlocked = await executeSafeDesktopRestartGate({
+      ...baseSafetyPorts,
+      prepareConversationWindowsToClose: async () => { throw new ConversationDraftSaveError("draft failed"); }
+    }, "重启更新");
+    expect(draftBlocked).toEqual({
+      ok: false,
+      blockedReason: "请先保存当前草稿后再重启更新"
+    });
+
+    // Acquires freeze lease on clean state and exposes idempotent releaseGuard.
+    const okGate = await executeSafeDesktopRestartGate(baseSafetyPorts, "重启更新");
+    expect(okGate.ok).toBe(true);
+    if (okGate.ok) {
+      okGate.releaseGuard();
+      okGate.releaseGuard();
+      expect(releaseSpy).toHaveBeenCalledTimes(1);
+      expect(releaseSpy).toHaveBeenCalledWith("lease-1");
+    }
+
+    // Activation policy sanity check: 3.0.118/3.0.119 denied, 3.0.120 allowed.
+    expect(evaluateRuntimeActivationPolicy({
+      inPlaceSupported: true,
+      activePluginVersion: "3.0.118",
+      consecutiveActiveRequestBlocks: 0
+    })).toMatchObject({ primaryMode: "restart", reason: "denied-source-plugin-version" });
+    expect(evaluateRuntimeActivationPolicy({
+      inPlaceSupported: true,
+      activePluginVersion: "3.0.120",
+      consecutiveActiveRequestBlocks: 0
+    })).toMatchObject({ primaryMode: "refresh", restartFallbackAvailable: false });
   });
 });

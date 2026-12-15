@@ -10,6 +10,13 @@ export interface DownloadArtifactIdentity {
   size: number;
 }
 
+const DEFAULT_RETRY_DELAYS_MS = [0, 2_000, 4_000, 8_000, 16_000];
+const DEFAULT_PROGRESS_RESET_THRESHOLD_BYTES = 256 * 1024;
+const DEFAULT_MAX_TOTAL_ATTEMPTS = 24;
+const DEFAULT_MAX_TOTAL_DURATION_MS = 15 * 60_000;
+const DEFAULT_BASE_IDLE_TIMEOUT_MS = 30_000;
+const DEFAULT_MAX_IDLE_TIMEOUT_MS = 60_000;
+
 interface DownloadRuntimeArtifactOptions {
   artifact: DownloadArtifactIdentity;
   destination: string;
@@ -17,17 +24,45 @@ interface DownloadRuntimeArtifactOptions {
   onProgress?: (percent: number) => void;
   idleTimeoutMs?: number;
   retryDelaysMs?: number[];
+  progressResetThresholdBytes?: number;
+  maxTotalAttempts?: number;
+  maxTotalDurationMs?: number;
+  now?: () => number;
   sleep?: (milliseconds: number) => Promise<void>;
   signal?: AbortSignal;
+}
+
+function sleepWithSignal(milliseconds: number, signal?: AbortSignal): Promise<void> {
+  if (milliseconds <= 0) return Promise.resolve();
+  if (signal?.aborted) return Promise.reject(signal.reason ?? new Error("Aborted"));
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new Error("Aborted"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, milliseconds);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 export async function downloadRuntimeArtifact(
   options: DownloadRuntimeArtifactOptions
 ): Promise<string> {
-  const retryDelays = options.retryDelaysMs ?? [0, 2_000, 4_000, 8_000, 16_000];
-  const sleep = options.sleep ?? (milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds)));
+  const retryDelays = options.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
+  const maxConsecutiveNoProgress = Math.max(1, retryDelays.length);
+  const maxTotalAttempts = Math.max(maxConsecutiveNoProgress, options.maxTotalAttempts ?? DEFAULT_MAX_TOTAL_ATTEMPTS);
+  const maxTotalDurationMs = Math.max(1, options.maxTotalDurationMs ?? DEFAULT_MAX_TOTAL_DURATION_MS);
+  const progressResetThresholdBytes = Math.max(1, options.progressResetThresholdBytes ?? DEFAULT_PROGRESS_RESET_THRESHOLD_BYTES);
+  const now = options.now ?? (() => Date.now());
+  const sleep = options.sleep ?? (milliseconds => sleepWithSignal(milliseconds, options.signal));
+  const partialPath = `${options.destination}.part`;
+  const initialPartialSize = await fileSize(partialPath);
+  let highWaterBytes = initialPartialSize <= options.artifact.size ? initialPartialSize : 0;
   let lastProgress = -1;
-  const attemptOptions: DownloadRuntimeArtifactOptions = {
+  const baseAttemptOptions: DownloadRuntimeArtifactOptions = {
     ...options,
     onProgress: percent => {
       if (percent === lastProgress) return;
@@ -35,16 +70,48 @@ export async function downloadRuntimeArtifact(
       options.onProgress?.(percent);
     }
   };
+  const startedAt = now();
+  let consecutiveNoProgress = 0;
+  let totalAttempts = 0;
   let lastError: unknown;
-  for (let attempt = 0; attempt < retryDelays.length; attempt += 1) {
+  while (consecutiveNoProgress < maxConsecutiveNoProgress && totalAttempts < maxTotalAttempts) {
     options.signal?.throwIfAborted();
-    const delay = retryDelays[attempt] ?? 0;
-    if (delay > 0) await sleep(delay);
+    if (totalAttempts > 0) {
+      if (now() - startedAt >= maxTotalDurationMs) break;
+      const delayIndex = Math.max(
+        retryDelays.length > 1 ? 1 : 0,
+        Math.min(consecutiveNoProgress, retryDelays.length - 1)
+      );
+      const delay = retryDelays[delayIndex] ?? 0;
+      if (delay > 0) await sleep(delay);
+      options.signal?.throwIfAborted();
+    }
+    const idleTimeoutMs = options.idleTimeoutMs ?? Math.min(
+      DEFAULT_MAX_IDLE_TIMEOUT_MS,
+      DEFAULT_BASE_IDLE_TIMEOUT_MS + consecutiveNoProgress * 10_000
+    );
+    totalAttempts += 1;
     try {
-      return await downloadRuntimeArtifactOnce(attemptOptions);
+      return await downloadRuntimeArtifactOnce({ ...baseAttemptOptions, idleTimeoutMs });
     } catch (error) {
       lastError = error;
-      if (error instanceof RuntimeDownloadError && error.permanent) throw error;
+      if (
+        options.signal?.aborted
+        || (error instanceof RuntimeDownloadError && error.permanent)
+        || error instanceof RuntimeArtifactValidationError
+      ) {
+        throw error;
+      }
+      const currentPartialBytes = await fileSize(partialPath);
+      if (
+        currentPartialBytes <= options.artifact.size
+        && currentPartialBytes - highWaterBytes >= progressResetThresholdBytes
+      ) {
+        highWaterBytes = currentPartialBytes;
+        consecutiveNoProgress = 0;
+      } else {
+        consecutiveNoProgress += 1;
+      }
     }
   }
   throw lastError;

@@ -118,6 +118,8 @@ interface RuntimeUpdateNoticeRendererBridge {
   snapshot(): Promise<unknown>;
   dismiss(messageId: string): Promise<boolean>;
   restart(messageId: string): Promise<boolean>;
+  restartApp(messageId: string): Promise<boolean>;
+  retry(messageId: string): Promise<boolean>;
   onChanged(listener: (value: unknown) => void): () => void;
 }
 
@@ -128,6 +130,8 @@ interface RuntimeUpdateNoticeSnapshot {
   visible: boolean;
   activationMode?: "restart" | "refresh";
   detail?: string;
+  restartFallbackAvailable?: boolean;
+  retryable?: boolean;
 }
 
 type DesktopLocationPermissionState =
@@ -333,12 +337,18 @@ function installAppUpdateNoticeRenderer(documentRef: Document = document): () =>
 
 const RUNTIME_UPDATE_NOTICE_ROOT_ID = "arkme-runtime-update-notice";
 const RUNTIME_UPDATE_NOTICE_RESTART_ID = "arkme-runtime-update-restart";
+const RUNTIME_UPDATE_NOTICE_RETRY_REFRESH_ID = "arkme-runtime-update-retry-refresh";
+const RUNTIME_UPDATE_NOTICE_RETRY_ID = "arkme-runtime-update-retry";
 
 function applyAppInstallingState(documentRef: Document): void {
   const runtime = documentRef.getElementById(RUNTIME_UPDATE_NOTICE_ROOT_ID);
   if (runtime !== null) runtime.setAttribute("data-app-installing", String(appUpdateInstalling));
   const restart = documentRef.getElementById(RUNTIME_UPDATE_NOTICE_RESTART_ID) as HTMLButtonElement | null;
   if (restart !== null) restart.disabled = appUpdateInstalling || runtimeRestartPending;
+  const retryRefresh = documentRef.getElementById(RUNTIME_UPDATE_NOTICE_RETRY_REFRESH_ID) as HTMLButtonElement | null;
+  if (retryRefresh !== null) retryRefresh.disabled = appUpdateInstalling || runtimeRestartPending;
+  const retry = documentRef.getElementById(RUNTIME_UPDATE_NOTICE_RETRY_ID) as HTMLButtonElement | null;
+  if (retry !== null) retry.disabled = appUpdateInstalling;
 }
 
 // Keep this renderer in the preload entry: sandboxed Electron preloads cannot
@@ -388,11 +398,10 @@ function installRuntimeUpdateNoticeRenderer(
     actions.className = "arkme-runtime-update-notice__actions";
 
     if (snapshot.kind === "installed") {
-      const actionLabel = snapshot.activationMode === "refresh" ? "立即刷新" : "立即重启";
-      const restart = runtimeUpdateNoticeButton(documentRef, actionLabel, () => {
+      const triggerAction = (invoke: () => Promise<boolean>) => {
         runtimeRestartPending = true;
         applyAppInstallingState(documentRef);
-        void bridge.restart(snapshot.messageId).then(accepted => {
+        void invoke().then(accepted => {
           if (!accepted) {
             runtimeRestartPending = false;
             applyAppInstallingState(documentRef);
@@ -401,15 +410,64 @@ function installRuntimeUpdateNoticeRenderer(
           runtimeRestartPending = false;
           applyAppInstallingState(documentRef);
         });
-      }, true);
-      restart.id = RUNTIME_UPDATE_NOTICE_RESTART_ID;
-      restart.disabled = appUpdateInstalling || runtimeRestartPending;
-      actions.append(
-        restart,
-        runtimeUpdateNoticeButton(documentRef, "稍后", () => { dismiss(snapshot.messageId); })
-      );
+      };
+      if (snapshot.activationMode === "refresh" && snapshot.restartFallbackAvailable === true) {
+        const restartAppBtn = runtimeUpdateNoticeButton(
+          documentRef,
+          "重启应用并更新",
+          () => { triggerAction(() => bridge.restartApp(snapshot.messageId)); },
+          true
+        );
+        restartAppBtn.id = RUNTIME_UPDATE_NOTICE_RESTART_ID;
+        restartAppBtn.disabled = appUpdateInstalling || runtimeRestartPending;
+        const retryRefreshBtn = runtimeUpdateNoticeButton(
+          documentRef,
+          "重试刷新",
+          () => { triggerAction(() => bridge.restart(snapshot.messageId)); }
+        );
+        retryRefreshBtn.id = RUNTIME_UPDATE_NOTICE_RETRY_REFRESH_ID;
+        retryRefreshBtn.disabled = appUpdateInstalling || runtimeRestartPending;
+        actions.append(
+          restartAppBtn,
+          retryRefreshBtn,
+          runtimeUpdateNoticeButton(documentRef, "稍后", () => { dismiss(snapshot.messageId); })
+        );
+      } else {
+        const actionLabel = snapshot.activationMode === "refresh"
+          ? "立即刷新"
+          : snapshot.detail !== undefined
+            ? "重启应用并更新"
+            : "立即重启";
+        const restart = runtimeUpdateNoticeButton(
+          documentRef,
+          actionLabel,
+          () => { triggerAction(() => bridge.restart(snapshot.messageId)); },
+          true
+        );
+        restart.id = RUNTIME_UPDATE_NOTICE_RESTART_ID;
+        restart.disabled = appUpdateInstalling || runtimeRestartPending;
+        actions.append(
+          restart,
+          runtimeUpdateNoticeButton(documentRef, "稍后", () => { dismiss(snapshot.messageId); })
+        );
+      }
     } else if (snapshot.kind === "failed") {
-      actions.append(runtimeUpdateNoticeButton(documentRef, "知道了", () => { dismiss(snapshot.messageId); }));
+      if (snapshot.retryable === true) {
+        const retryBtn = runtimeUpdateNoticeButton(
+          documentRef,
+          "重试",
+          () => { void bridge.retry(snapshot.messageId).catch(() => undefined); },
+          true
+        );
+        retryBtn.id = RUNTIME_UPDATE_NOTICE_RETRY_ID;
+        retryBtn.disabled = appUpdateInstalling;
+        actions.append(
+          retryBtn,
+          runtimeUpdateNoticeButton(documentRef, "稍后", () => { dismiss(snapshot.messageId); })
+        );
+      } else {
+        actions.append(runtimeUpdateNoticeButton(documentRef, "知道了", () => { dismiss(snapshot.messageId); }));
+      }
     }
 
     card.append(icon, message, actions);
@@ -495,13 +553,17 @@ function parseRuntimeUpdateNoticeSnapshot(value: unknown): RuntimeUpdateNoticeSn
   const detail = typeof candidate.detail === "string" && candidate.detail.trim().length > 0 && candidate.detail.length <= 200
     ? candidate.detail.trim()
     : undefined;
+  const restartFallbackAvailable = candidate.restartFallbackAvailable === true ? true : undefined;
+  const retryable = candidate.retryable === true ? true : undefined;
   return {
     schemaVersion: 1,
     messageId: candidate.messageId,
     kind: candidate.kind,
     visible: candidate.visible,
     ...(activationMode === undefined ? {} : { activationMode }),
-    ...(detail === undefined ? {} : { detail })
+    ...(detail === undefined ? {} : { detail }),
+    ...(restartFallbackAvailable === undefined ? {} : { restartFallbackAvailable }),
+    ...(retryable === undefined ? {} : { retryable })
   };
 }
 
@@ -923,6 +985,14 @@ const stopRuntimeUpdateNotice = installRuntimeUpdateNoticeRenderer(Object.freeze
   ) as boolean,
   restart: async (messageId: string) => await ipcRenderer.invoke(
     "arkme:runtime-update-notice:restart",
+    messageId
+  ) as boolean,
+  restartApp: async (messageId: string) => await ipcRenderer.invoke(
+    "arkme:runtime-update-notice:restart-app",
+    messageId
+  ) as boolean,
+  retry: async (messageId: string) => await ipcRenderer.invoke(
+    "arkme:runtime-update-notice:retry",
     messageId
   ) as boolean,
   onChanged(listener: (value: unknown) => void): () => void {

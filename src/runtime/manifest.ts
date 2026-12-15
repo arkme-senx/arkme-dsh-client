@@ -16,6 +16,15 @@ export interface ElectronRuntimeArtifact {
   target?: string;
 }
 
+export type ElectronRuntimeRefreshPolicyMode = "auto" | "restartOnly";
+
+export interface ElectronRuntimeRefreshPolicy {
+  readonly version: 1;
+  readonly revision: number;
+  readonly mode: ElectronRuntimeRefreshPolicyMode;
+  readonly denySourcePluginVersions?: readonly string[];
+}
+
 export interface ElectronRuntimeManifest {
   schemaVersion: 1;
   releaseId: string;
@@ -32,6 +41,7 @@ export interface ElectronRuntimeManifest {
     requiredPlugin: ElectronRuntimeArtifact & { name: "@senguoyun/dsh-arkme"; target: string };
   };
   compatibility?: ElectronRuntimeCompatibility;
+  refreshPolicy?: ElectronRuntimeRefreshPolicy;
 }
 
 export interface ElectronRuntimeCodeRange {
@@ -70,6 +80,47 @@ const MAX_UNPACKED_BYTES = 12 * 1024 * 1024 * 1024;
 
 export function isElectronRuntimeReleaseId(value: unknown): value is string {
   return typeof value === "string" && RELEASE_ID.test(value);
+}
+
+const FAIL_SAFE_RESTART_ONLY_REFRESH_POLICY: ElectronRuntimeRefreshPolicy = Object.freeze({
+  version: 1,
+  revision: 0,
+  mode: "restartOnly"
+});
+
+export function parseElectronRuntimeRefreshPolicy(value: unknown): ElectronRuntimeRefreshPolicy | undefined {
+  if (value === undefined) return undefined;
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return FAIL_SAFE_RESTART_ONLY_REFRESH_POLICY;
+  }
+  const candidate = value as Record<string, unknown>;
+  if (
+    candidate.version !== 1
+    || !positiveSafeInteger(candidate.revision)
+    || (candidate.mode !== "auto" && candidate.mode !== "restartOnly")
+  ) {
+    return FAIL_SAFE_RESTART_ONLY_REFRESH_POLICY;
+  }
+  let denySourcePluginVersions: readonly string[] | undefined;
+  if (candidate.denySourcePluginVersions !== undefined) {
+    if (!Array.isArray(candidate.denySourcePluginVersions)) {
+      return FAIL_SAFE_RESTART_ONLY_REFRESH_POLICY;
+    }
+    const normalized: string[] = [];
+    for (const item of candidate.denySourcePluginVersions) {
+      if (typeof item !== "string") return FAIL_SAFE_RESTART_ONLY_REFRESH_POLICY;
+      const valid = semver.valid(item.trim());
+      if (valid === null) return FAIL_SAFE_RESTART_ONLY_REFRESH_POLICY;
+      if (!normalized.includes(valid)) normalized.push(valid);
+    }
+    denySourcePluginVersions = normalized;
+  }
+  return {
+    version: 1,
+    revision: candidate.revision,
+    mode: candidate.mode,
+    ...(denySourcePluginVersions === undefined ? {} : { denySourcePluginVersions })
+  };
 }
 
 export function parseElectronRuntimeManifest(
@@ -120,7 +171,10 @@ export function parseElectronRuntimeManifest(
   ) {
     throw new RuntimeArtifactValidationError("ARTIFACT_IDENTITY_INVALID", "Electron runtime artifact identity is invalid", "manifest");
   }
-  const manifest = root as unknown as ElectronRuntimeManifest;
+  const parsedRefreshPolicy = parseElectronRuntimeRefreshPolicy(root.refreshPolicy);
+  const manifest = parsedRefreshPolicy === undefined
+    ? root as unknown as ElectronRuntimeManifest
+    : { ...(root as unknown as ElectronRuntimeManifest), refreshPolicy: parsedRefreshPolicy };
   if (options.requiredShellVersionCode !== undefined) {
     validateNetworkCompatibility(manifest, options.requiredShellVersionCode);
   }

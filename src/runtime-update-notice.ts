@@ -1,18 +1,28 @@
 // PARITY_SPEC: docs/feature-parity/runtime-inplace-refresh.md
 import type { ArkmeAppUpdateSnapshot } from "./app-update.js";
-import type { RuntimeInstallProgress } from "./runtime/manager.js";
+import { isRetryableRuntimeStageError, type RuntimeInstallProgress } from "./runtime/manager.js";
+import type { ElectronRuntimeRefreshPolicy } from "./runtime/manifest.js";
+import { evaluateRuntimeActivationPolicy } from "./runtime-inplace-refresh.js";
 
 export const RUNTIME_UPDATE_NOTICE_SNAPSHOT_CHANNEL = "arkme:runtime-update-notice:snapshot";
 export const RUNTIME_UPDATE_NOTICE_CHANGED_CHANNEL = "arkme:runtime-update-notice:changed";
 export const RUNTIME_UPDATE_NOTICE_DISMISS_CHANNEL = "arkme:runtime-update-notice:dismiss";
 export const RUNTIME_UPDATE_NOTICE_OPEN_CHANNEL = "arkme:runtime-update-notice:open";
 export const RUNTIME_UPDATE_NOTICE_RESTART_CHANNEL = "arkme:runtime-update-notice:restart";
+export const RUNTIME_UPDATE_NOTICE_RESTART_APP_CHANNEL = "arkme:runtime-update-notice:restart-app";
+export const RUNTIME_UPDATE_NOTICE_RETRY_CHANNEL = "arkme:runtime-update-notice:retry";
 export const RUNTIME_UPDATE_NOTICE_PAGE_STATE_CHANNEL = "arkme:runtime-update-notice:page-state";
 export const RUNTIME_UPDATE_NOTICE_REFRESH_GUARD_CHANNEL = "arkme:runtime-update-notice:refresh-guard";
 export const RUNTIME_UPDATE_NOTICE_REFRESH_GUARD_REPLY_CHANNEL = "arkme:runtime-update-notice:refresh-guard-reply";
 
 export type RuntimeUpdateNoticeKind = "installing" | "installed" | "refreshing" | "failed";
 export type RuntimeUpdateNoticeActivationMode = "restart" | "refresh";
+export type RuntimeUpdateInPlaceRefreshBlockedKind =
+  | "active-request"
+  | "probe-error"
+  | "safety-gate"
+  | "cancelled"
+  | "other";
 
 export interface RuntimeUpdateNoticeSnapshot {
   schemaVersion: 1;
@@ -21,13 +31,25 @@ export interface RuntimeUpdateNoticeSnapshot {
   visible: boolean;
   activationMode?: RuntimeUpdateNoticeActivationMode;
   detail?: string;
+  restartFallbackAvailable?: boolean;
+  retryable?: boolean;
 }
 
 export type RuntimeUpdateInPlaceRefreshResult =
   | { ok: true; outcome?: "applied" | "already-active" }
   | { ok: false; outcome: "rolled-back"; detail: string }
   | { ok: false; outcome: "recovery-failed"; detail: string }
-  | { ok: false; outcome?: "blocked"; blockedReason?: string; fallbackToRestart?: boolean };
+  | {
+      ok: false;
+      outcome?: "blocked";
+      blockedReason?: string;
+      blockedKind?: RuntimeUpdateInPlaceRefreshBlockedKind;
+      fallbackToRestart?: boolean;
+    };
+
+export type RuntimeSafeRestartPreparationResult =
+  | { ok: true; releaseGuard?: () => void }
+  | { ok: false; blockedReason: string };
 
 export interface RuntimeUpdateNativeNotification {
   show(): void;
@@ -57,6 +79,10 @@ interface RuntimeUpdateNoticeCoordinatorOptions {
   quit(): void;
   canRefreshInPlace?(): boolean;
   refreshInPlace?(): Promise<RuntimeUpdateInPlaceRefreshResult>;
+  getActivePluginVersion?(): string | undefined;
+  getRefreshPolicy?(): ElectronRuntimeRefreshPolicy | undefined;
+  prepareSafeRestart?(): Promise<RuntimeSafeRestartPreparationResult>;
+  retryInstallation?(): void;
   applicationName?: string;
   diagnostic?(
     event:
@@ -71,7 +97,9 @@ interface RuntimeUpdateNoticeCoordinatorOptions {
       | "refresh-recovery-failed"
       | "refresh-blocked"
       | "failed"
+      | "retry-requested"
       | "restart-requested"
+      | "restart-blocked"
       | "native-notification-failed",
     details: { messageId: string; error?: string }
   ): void;
@@ -100,6 +128,9 @@ export class RuntimeUpdateNoticeCoordinator {
   private current: RuntimeUpdateNoticeSnapshot | undefined;
   private restartRequested = false;
   private suppressedByAppUpdate = false;
+  private consecutiveActiveRequestBlocks = 0;
+  private lastBlockedKind: RuntimeUpdateInPlaceRefreshBlockedKind | undefined;
+  private observedActivePluginVersion: string | undefined;
   private readonly nativeNotifications = new Map<RuntimeUpdateNativeNotification, string>();
 
   constructor(private readonly options: RuntimeUpdateNoticeCoordinatorOptions) {}
@@ -122,18 +153,55 @@ export class RuntimeUpdateNoticeCoordinator {
     return this.suppressedByAppUpdate;
   }
 
+  recomputeActivationPolicy(): void {
+    const activeVersion = this.options.getActivePluginVersion?.();
+    if (activeVersion !== this.observedActivePluginVersion) {
+      this.observedActivePluginVersion = activeVersion;
+      this.consecutiveActiveRequestBlocks = 0;
+      this.lastBlockedKind = undefined;
+    }
+    if (this.current?.kind === "installed") {
+      this.publish();
+    }
+  }
+
   private supportsInPlaceRefresh(): boolean {
     return this.options.refreshInPlace !== undefined && (this.options.canRefreshInPlace?.() ?? true);
   }
 
+  private currentActivationPolicy() {
+    const activePluginVersion = this.options.getActivePluginVersion?.();
+    if (activePluginVersion !== this.observedActivePluginVersion) {
+      this.observedActivePluginVersion = activePluginVersion;
+      this.consecutiveActiveRequestBlocks = 0;
+      this.lastBlockedKind = undefined;
+    }
+    const inPlaceSupported = this.supportsInPlaceRefresh();
+    const remotePolicy = this.options.getRefreshPolicy?.();
+    return evaluateRuntimeActivationPolicy({
+      inPlaceSupported,
+      ...(activePluginVersion === undefined ? {} : { activePluginVersion }),
+      ...(remotePolicy === undefined ? {} : { remotePolicy }),
+      consecutiveActiveRequestBlocks: this.consecutiveActiveRequestBlocks,
+      ...(this.lastBlockedKind === undefined ? {} : { lastBlockedKind: this.lastBlockedKind })
+    });
+  }
+
   private displaySnapshot(snapshot: RuntimeUpdateNoticeSnapshot): RuntimeUpdateNoticeSnapshot {
     // Keep the user's dismissal separate from temporary client-update suppression.
-    const activationMode = snapshot.kind === "installed" && this.supportsInPlaceRefresh()
-      ? ("refresh" as const)
-      : snapshot.activationMode;
+    let activationMode = snapshot.activationMode;
+    let restartFallbackAvailable = snapshot.restartFallbackAvailable;
+    if (snapshot.kind === "installed") {
+      const policy = this.currentActivationPolicy();
+      if (this.options.refreshInPlace !== undefined) {
+        activationMode = policy.primaryMode;
+        restartFallbackAvailable = policy.restartFallbackAvailable ? true : undefined;
+      }
+    }
     return {
       ...snapshot,
       ...(activationMode === undefined ? {} : { activationMode }),
+      ...(restartFallbackAvailable === true ? { restartFallbackAvailable: true } : {}),
       visible: snapshot.visible && !this.suppressedByAppUpdate
     };
   }
@@ -148,6 +216,8 @@ export class RuntimeUpdateNoticeCoordinator {
     this.currentAttemptId = undefined;
     this.current = undefined;
     this.restartRequested = false;
+    this.consecutiveActiveRequestBlocks = 0;
+    this.lastBlockedKind = undefined;
     this.closeAllNativeNotifications();
     if (hadCurrent) {
       this.publishNull();
@@ -158,17 +228,27 @@ export class RuntimeUpdateNoticeCoordinator {
     if (this.currentAttemptId === attemptId && this.current !== undefined) return this.displaySnapshot(this.current);
     this.currentAttemptId = attemptId;
     this.restartRequested = false;
+    this.consecutiveActiveRequestBlocks = 0;
+    this.lastBlockedKind = undefined;
     return this.transition(attemptId, "installing");
   }
 
   completeInstallation(attemptId: string): RuntimeUpdateNoticeSnapshot {
     this.assertCurrentAttempt(attemptId);
+    this.consecutiveActiveRequestBlocks = 0;
+    this.lastBlockedKind = undefined;
     return this.transition(attemptId, "installed");
   }
 
-  failInstallation(attemptId: string): RuntimeUpdateNoticeSnapshot {
+  failInstallation(
+    attemptId: string,
+    options: { retryable?: boolean; detail?: string } = {}
+  ): RuntimeUpdateNoticeSnapshot {
     this.assertCurrentAttempt(attemptId);
-    return this.transition(attemptId, "failed");
+    return this.transition(attemptId, "failed", {
+      ...(options.retryable === true ? { retryable: true } : {}),
+      ...(options.detail === undefined ? {} : { detail: options.detail })
+    });
   }
 
   dismiss(senderUrl: string, messageId: unknown): boolean {
@@ -202,7 +282,8 @@ export class RuntimeUpdateNoticeCoordinator {
       || this.restartRequested
     ) return false;
     this.restartRequested = true;
-    if (this.supportsInPlaceRefresh()) {
+    const policy = this.currentActivationPolicy();
+    if (this.options.refreshInPlace !== undefined && policy.primaryMode === "refresh") {
       const attemptId = this.currentAttemptId;
       const installedMessageId = messageId;
       this.options.diagnostic?.("refresh-requested", { messageId: installedMessageId });
@@ -245,19 +326,27 @@ export class RuntimeUpdateNoticeCoordinator {
             return;
           }
           if (result.fallbackToRestart === true) {
-            this.options.diagnostic?.("restart-requested", { messageId: installedMessageId });
-            this.options.relaunch();
-            this.options.quit();
+            this.executeRestartFlow(installedMessageId, attemptId);
             return;
           }
           const blockedReason = result.blockedReason?.trim() || "当前暂无法刷新，请稍后重试。";
+          if (result.blockedKind === "active-request") {
+            this.consecutiveActiveRequestBlocks += 1;
+            this.lastBlockedKind = "active-request";
+          } else if (result.blockedKind === "probe-error") {
+            this.lastBlockedKind = "probe-error";
+          } else {
+            this.lastBlockedKind = result.blockedKind;
+          }
+          const nextPolicy = this.currentActivationPolicy();
           this.restartRequested = false;
           this.current = {
             schemaVersion: 1,
             messageId: installedMessageId,
             kind: "installed",
             visible: true,
-            activationMode: "refresh",
+            activationMode: nextPolicy.primaryMode,
+            ...(nextPolicy.restartFallbackAvailable ? { restartFallbackAvailable: true } : {}),
             detail: blockedReason
           };
           this.publish();
@@ -266,14 +355,17 @@ export class RuntimeUpdateNoticeCoordinator {
         error => {
           if (this.currentAttemptId !== attemptId) return;
           const reason = error instanceof Error ? error.message : String(error);
+          this.lastBlockedKind = "probe-error";
+          const nextPolicy = this.currentActivationPolicy();
           this.restartRequested = false;
           this.current = {
             schemaVersion: 1,
             messageId: installedMessageId,
             kind: "installed",
             visible: true,
-            activationMode: "refresh",
-            detail: "刷新未完成，请稍后重试或手动重启应用。"
+            activationMode: nextPolicy.primaryMode,
+            ...(nextPolicy.restartFallbackAvailable ? { restartFallbackAvailable: true } : {}),
+            detail: "刷新未完成，请稍后重试或重启应用。"
           };
           this.publish();
           this.options.diagnostic?.("refresh-blocked", { messageId: installedMessageId, error: reason });
@@ -281,10 +373,114 @@ export class RuntimeUpdateNoticeCoordinator {
       );
       return true;
     }
-    this.options.diagnostic?.("restart-requested", { messageId });
-    this.options.relaunch();
-    this.options.quit();
+    this.executeRestartFlow(messageId, this.currentAttemptId);
     return true;
+  }
+
+  restartApp(senderUrl: string, messageId: unknown): boolean {
+    if (!this.isCurrentHarnessPage(senderUrl) || typeof messageId !== "string") return false;
+    if (
+      this.suppressedByAppUpdate
+      || this.current?.kind !== "installed"
+      || this.current.messageId !== messageId
+      || this.restartRequested
+    ) return false;
+    const shown = this.displaySnapshot(this.current);
+    if (shown.activationMode !== "restart" && shown.restartFallbackAvailable !== true) {
+      return false;
+    }
+    this.restartRequested = true;
+    this.executeRestartFlow(messageId, this.currentAttemptId);
+    return true;
+  }
+
+  retry(senderUrl: string, messageId: unknown): boolean {
+    if (!this.isCurrentHarnessPage(senderUrl) || typeof messageId !== "string") return false;
+    if (
+      this.suppressedByAppUpdate
+      || this.current?.kind !== "failed"
+      || this.current.messageId !== messageId
+      || this.current.retryable !== true
+      || this.options.retryInstallation === undefined
+    ) return false;
+    this.options.diagnostic?.("retry-requested", { messageId });
+    this.options.retryInstallation();
+    return true;
+  }
+
+  private executeRestartFlow(installedMessageId: string, attemptId: string | undefined): void {
+    const prepare = this.options.prepareSafeRestart;
+    if (prepare === undefined) {
+      this.options.diagnostic?.("restart-requested", { messageId: installedMessageId });
+      this.options.relaunch();
+      this.options.quit();
+      return;
+    }
+    void Promise.resolve().then(() => prepare()).then(
+      outcome => {
+        if (this.currentAttemptId !== attemptId || this.suppressedByAppUpdate) {
+          if (outcome.ok) outcome.releaseGuard?.();
+          if (this.currentAttemptId === attemptId) {
+            this.restartRequested = false;
+            if (this.current?.kind === "refreshing") {
+              const policy = this.currentActivationPolicy();
+              this.current = {
+                schemaVersion: 1,
+                messageId: installedMessageId,
+                kind: "installed",
+                visible: true,
+                ...(this.options.refreshInPlace === undefined ? {} : { activationMode: policy.primaryMode }),
+                ...(policy.restartFallbackAvailable ? { restartFallbackAvailable: true } : {})
+              };
+            }
+          }
+          return;
+        }
+        if (outcome.ok) {
+          this.options.diagnostic?.("restart-requested", { messageId: installedMessageId });
+          try {
+            this.options.relaunch();
+            this.options.quit();
+          } catch (error) {
+            outcome.releaseGuard?.();
+            this.restartRequested = false;
+            throw error;
+          }
+          return;
+        }
+        const blockedReason = outcome.blockedReason.trim() || "当前暂无法重启更新，请完成当前操作后重试。";
+        this.restartRequested = false;
+        const policy = this.currentActivationPolicy();
+        this.current = {
+          schemaVersion: 1,
+          messageId: installedMessageId,
+          kind: "installed",
+          visible: true,
+          ...(this.options.refreshInPlace === undefined ? {} : { activationMode: policy.primaryMode }),
+          ...(policy.restartFallbackAvailable ? { restartFallbackAvailable: true } : {}),
+          detail: blockedReason
+        };
+        this.publish();
+        this.options.diagnostic?.("restart-blocked", { messageId: installedMessageId, error: blockedReason });
+      },
+      error => {
+        if (this.currentAttemptId !== attemptId) return;
+        const reason = error instanceof Error ? error.message : String(error);
+        this.restartRequested = false;
+        const policy = this.currentActivationPolicy();
+        this.current = {
+          schemaVersion: 1,
+          messageId: installedMessageId,
+          kind: "installed",
+          visible: true,
+          ...(this.options.refreshInPlace === undefined ? {} : { activationMode: policy.primaryMode }),
+          ...(policy.restartFallbackAvailable ? { restartFallbackAvailable: true } : {}),
+          detail: "重启准备未完成，请稍后重试或通过应用菜单退出后重开。"
+        };
+        this.publish();
+        this.options.diagnostic?.("restart-blocked", { messageId: installedMessageId, error: reason });
+      }
+    );
   }
 
   private closeAllNativeNotifications(): void {
@@ -295,12 +491,18 @@ export class RuntimeUpdateNoticeCoordinator {
     this.nativeNotifications.clear();
   }
 
-  private transition(attemptId: string, kind: RuntimeUpdateNoticeKind): RuntimeUpdateNoticeSnapshot {
+  private transition(
+    attemptId: string,
+    kind: RuntimeUpdateNoticeKind,
+    extra: Partial<Pick<RuntimeUpdateNoticeSnapshot, "retryable" | "detail">> = {}
+  ): RuntimeUpdateNoticeSnapshot {
     this.current = {
       schemaVersion: 1,
       messageId: `${attemptId}:${kind}`,
       kind,
-      visible: true
+      visible: true,
+      ...(extra.retryable === true ? { retryable: true } : {}),
+      ...(extra.detail === undefined ? {} : { detail: extra.detail })
     };
     this.publish();
     this.options.diagnostic?.(kind, { messageId: this.current.messageId });
@@ -402,8 +604,13 @@ export async function stageRuntimeUpdateInBackground(options: {
   attemptId: string;
   coordinator: RuntimeUpdateNoticeCoordinator;
   stageLatest(progress: (state: RuntimeInstallProgress) => void): Promise<RuntimeStageLatestResult>;
+  markInstallingImmediately?: boolean;
 }): Promise<RuntimeStageLatestResult> {
   let installationStarted = false;
+  if (options.markInstallingImmediately === true) {
+    installationStarted = true;
+    options.coordinator.beginInstallation(options.attemptId);
+  }
   try {
     const result = await options.stageLatest(() => {
       if (installationStarted) return;
@@ -412,10 +619,17 @@ export async function stageRuntimeUpdateInBackground(options: {
     });
     if (installationStarted && result === "staged") {
       options.coordinator.completeInstallation(options.attemptId);
+    } else if (options.markInstallingImmediately === true && result !== "staged") {
+      options.coordinator.clear();
     }
     return result;
   } catch (error) {
-    if (installationStarted) options.coordinator.failInstallation(options.attemptId);
+    if (installationStarted) {
+      const retryable = isRetryableRuntimeStageError(error);
+      options.coordinator.failInstallation(options.attemptId, retryable
+        ? { retryable: true, detail: "更新下载中断，已保留进度，可点击重试继续。" }
+        : {});
+    }
     throw error;
   }
 }
@@ -435,6 +649,12 @@ export function registerRuntimeUpdateNoticeIpc(
   ));
   ipc.handle(RUNTIME_UPDATE_NOTICE_RESTART_CHANNEL, (event, messageId) => (
     coordinator.restart(event.senderFrame?.url ?? "", messageId)
+  ));
+  ipc.handle(RUNTIME_UPDATE_NOTICE_RESTART_APP_CHANNEL, (event, messageId) => (
+    coordinator.restartApp(event.senderFrame?.url ?? "", messageId)
+  ));
+  ipc.handle(RUNTIME_UPDATE_NOTICE_RETRY_CHANNEL, (event, messageId) => (
+    coordinator.retry(event.senderFrame?.url ?? "", messageId)
   ));
 }
 
