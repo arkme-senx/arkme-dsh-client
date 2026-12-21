@@ -1071,12 +1071,61 @@ describe('runtime update sidebar bridge', () => {
   });
 });
 
-it('seeds durable language and time zone before renderer code and exposes the save acknowledgement', async () => {
+it('seeds durable language, time zone and theme before renderer code and exposes live change subscriptions', async () => {
   const values = new Map<string, string>();
-  const reply = { ok: true, value: { locale: 'en', displayTimeZone: 'Asia/Shanghai' } };
+  const reply = {
+    ok: true,
+    value: { locale: 'en', displayTimeZone: 'Asia/Shanghai', theme: 'dark' },
+    supportedKeys: ['locale', 'displayTimeZone', 'theme'],
+  };
   const result = await executePreload('0.1.0', { presentation: reply, storage: { getItem: key => values.get(key) ?? null, setItem: (key, value) => { values.set(key, value); }, removeItem: key => { values.delete(key); } } });
-  expect(values.get('dsh:locale')).toBe('en'); expect(values.get('arkme.display-time-zone.v1')).toBe('Asia/Shanghai');
-  const bridge = (result.exposed.arkmeDesktop as { presentationPreferences: { set(patch: unknown): unknown } }).presentationPreferences;
+  expect(values.get('dsh:locale')).toBe('en');
+  expect(values.get('arkme.display-time-zone.v1')).toBe('Asia/Shanghai');
+  expect(values.get('dsh:theme')).toBe('dark');
+  const bridge = (result.exposed.arkmeDesktop as {
+    presentationPreferences: {
+      version: number;
+      supportedKeys: readonly string[];
+      current: Record<string, unknown>;
+      set(patch: unknown): unknown;
+      onChanged(listener: (value: unknown) => void): () => void;
+    };
+  }).presentationPreferences;
+  expect(bridge.version).toBe(1);
+  expect(bridge.supportedKeys).toEqual(['locale', 'displayTimeZone', 'theme']);
+  expect(bridge.current).toEqual({ locale: 'en', displayTimeZone: 'Asia/Shanghai', theme: 'dark' });
   expect(bridge.set({ locale: 'zh-CN' })).toEqual(reply);
   expect(result.syncCalls.at(-1)).toEqual({ channel: 'arkme-desktop:presentation-preferences', args: [{ locale: 'zh-CN' }] });
+  expect(bridge.set({ theme: 'light' })).toEqual(reply);
+  expect(result.syncCalls.at(-1)).toEqual({ channel: 'arkme-desktop:presentation-preferences', args: [{ theme: 'light' }] });
+
+  const listener = vi.fn();
+  const stop = bridge.onChanged(listener);
+  result.emit('arkme-desktop:presentation-preferences-changed', { locale: 'zh-CN', theme: 'light' });
+  expect(listener).toHaveBeenCalledTimes(1);
+  expect(listener).toHaveBeenCalledWith({ locale: 'zh-CN', theme: 'light' });
+  stop();
+  result.emit('arkme-desktop:presentation-preferences-changed', { theme: 'dark' });
+  expect(listener).toHaveBeenCalledTimes(1);
+});
+
+it('does not seed theme during preload when runtime omits theme capability or value is invalid', async () => {
+  const rollbackValues = new Map<string, string>([['dsh:theme', 'light']]);
+  const rollbackReply = { ok: true, value: { locale: 'zh-CN', theme: 'dark' }, supportedKeys: ['locale', 'displayTimeZone'] };
+  const rollbackResult = await executePreload('0.1.0', {
+    presentation: rollbackReply,
+    storage: { getItem: key => rollbackValues.get(key) ?? null, setItem: (key, value) => { rollbackValues.set(key, value); }, removeItem: key => { rollbackValues.delete(key); } },
+  });
+  expect(rollbackValues.get('dsh:theme')).toBe('light');
+  const rollbackBridge = (rollbackResult.exposed.arkmeDesktop as { presentationPreferences: { supportedKeys: readonly string[] } }).presentationPreferences;
+  expect(rollbackBridge.supportedKeys).toEqual(['locale', 'displayTimeZone']);
+
+  const invalidValues = new Map<string, string>();
+  const invalidReply = { ok: true, value: { locale: 'zh-CN', theme: 'invalid' }, supportedKeys: ['locale', 'displayTimeZone', 'theme'] };
+  await executePreload('0.1.0', {
+    presentation: invalidReply,
+    storage: { getItem: key => invalidValues.get(key) ?? null, setItem: (key, value) => { invalidValues.set(key, value); }, removeItem: key => { invalidValues.delete(key); } },
+  });
+  expect(invalidValues.get('dsh:locale')).toBe('zh-CN');
+  expect(invalidValues.has('dsh:theme')).toBe(false);
 });

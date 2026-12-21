@@ -691,12 +691,27 @@ contextBridge.exposeInMainWorld("arkmeExternalAi", Object.freeze({
   focusApp: () => ipcRenderer.invoke("arkme-external-ai:focus-app") as Promise<boolean>
 }));
 
-const presentationReply = ipcRenderer.sendSync('arkme-desktop:presentation-preferences') as { ok?: boolean; value?: { locale?: string; displayTimeZone?: string } } | undefined;
+const PRESENTATION_PREFERENCES_CHANNEL = 'arkme-desktop:presentation-preferences';
+const PRESENTATION_PREFERENCES_CHANGED_CHANNEL = 'arkme-desktop:presentation-preferences-changed';
+const presentationReply = ipcRenderer.sendSync(PRESENTATION_PREFERENCES_CHANNEL) as {
+  ok?: boolean;
+  value?: { locale?: string; displayTimeZone?: string; theme?: string };
+  supportedKeys?: unknown;
+} | undefined;
 const presentationBootstrap = presentationReply?.ok ? presentationReply.value ?? {} : {};
+const presentationSupportedKeys = presentationReply?.ok && Array.isArray(presentationReply.supportedKeys)
+  ? presentationReply.supportedKeys.filter((key): key is string => typeof key === 'string')
+  : ['locale', 'displayTimeZone'];
 // Seed the renderer's existing owners before module evaluation; the application file is authoritative.
 try {
   if (presentationBootstrap.locale) localStorage.setItem('dsh:locale', presentationBootstrap.locale);
   if (presentationBootstrap.displayTimeZone) localStorage.setItem('arkme.display-time-zone.v1', presentationBootstrap.displayTimeZone);
+  if (
+    presentationSupportedKeys.includes('theme')
+    && (presentationBootstrap.theme === 'light' || presentationBootstrap.theme === 'dark' || presentationBootstrap.theme === 'system')
+  ) {
+    localStorage.setItem('dsh:theme', presentationBootstrap.theme);
+  }
 } catch { /* The bridge remains usable if browser storage is unavailable. */ }
 
 contextBridge.exposeInMainWorld(
@@ -704,9 +719,22 @@ contextBridge.exposeInMainWorld(
   Object.freeze({
     presentationPreferences: Object.freeze({
       version: 1,
+      supportedKeys: Object.freeze([...presentationSupportedKeys]),
       current: Object.freeze({ ...presentationBootstrap }),
-      read: () => ipcRenderer.sendSync('arkme-desktop:presentation-preferences') as unknown,
-      set: (patch: unknown) => ipcRenderer.sendSync('arkme-desktop:presentation-preferences', patch) as unknown,
+      read: () => ipcRenderer.sendSync(PRESENTATION_PREFERENCES_CHANNEL) as unknown,
+      set: (patch: unknown) => ipcRenderer.sendSync(PRESENTATION_PREFERENCES_CHANNEL, patch) as unknown,
+      onChanged: (listener: (value: unknown) => void) => {
+        if (typeof listener !== 'function') return () => {};
+        const handler = (_event: unknown, value: unknown) => {
+          if (value && typeof value === 'object') {
+            listener(value);
+          }
+        };
+        ipcRenderer.on(PRESENTATION_PREFERENCES_CHANGED_CHANNEL, handler);
+        return () => {
+          ipcRenderer.removeListener(PRESENTATION_PREFERENCES_CHANGED_CHANNEL, handler);
+        };
+      },
     }),
     localChatRead: (accountKey: string, input: unknown) => ipcRenderer.invoke('arkme-chat:read-local', accountKey, input),
     videoClipboard: Object.freeze({
