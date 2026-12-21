@@ -4,8 +4,54 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { DesktopPreferences } from './settings.js';
 
-export interface PresentationPreferences { locale?: 'zh-CN' | 'en'; displayTimeZone?: string }
+export type DesktopThemePreference = 'light' | 'dark' | 'system';
+export interface PresentationPreferences {
+  locale?: 'zh-CN' | 'en';
+  displayTimeZone?: string;
+  theme?: DesktopThemePreference;
+}
+export const LEGACY_PRESENTATION_PREFERENCE_KEYS = Object.freeze(['locale', 'displayTimeZone'] as const);
+export const PRESENTATION_PREFERENCE_KEYS = Object.freeze(['locale', 'displayTimeZone', 'theme'] as const);
 export const PRESENTATION_PREFERENCES_CHANNEL = 'arkme-desktop:presentation-preferences';
+export const PRESENTATION_PREFERENCES_CHANGED_CHANNEL = 'arkme-desktop:presentation-preferences-changed';
+
+export function pluginSupportsDesktopThemePreference(pluginPath: string): boolean {
+  try {
+    const raw = JSON.parse(readFileSync(path.join(pluginPath, 'package.json'), 'utf8')) as {
+      arkme?: { desktopThemePreference?: { version?: unknown } };
+    };
+    return raw?.arkme?.desktopThemePreference?.version === 1;
+  } catch {
+    return false;
+  }
+}
+
+export function projectPresentationPreferences(
+  value: PresentationPreferences,
+  themeEnabled: boolean,
+): PresentationPreferences {
+  if (themeEnabled) return { ...value };
+  return {
+    ...(value.locale === undefined ? {} : { locale: value.locale }),
+    ...(value.displayTimeZone === undefined ? {} : { displayTimeZone: value.displayTimeZone }),
+  };
+}
+
+export function resolveNativeThemeSource(theme: DesktopThemePreference | undefined): DesktopThemePreference {
+  return theme === 'light' || theme === 'dark' || theme === 'system' ? theme : 'system';
+}
+
+export function applyNativeThemeSource(
+  target: { themeSource: DesktopThemePreference },
+  theme: DesktopThemePreference | undefined,
+): DesktopThemePreference {
+  const nextSource = resolveNativeThemeSource(theme);
+  if (target.themeSource !== nextSource) {
+    target.themeSource = nextSource;
+  }
+  return nextSource;
+}
+
 export function normalizePresentationPreferences(value: unknown): PresentationPreferences {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid presentation preferences');
   const raw = value as Record<string, unknown>, result: PresentationPreferences = {};
@@ -16,6 +62,10 @@ export function normalizePresentationPreferences(value: unknown): PresentationPr
   if ('displayTimeZone' in raw) {
     if (typeof raw.displayTimeZone !== 'string' || raw.displayTimeZone.length > 80) throw new Error('Invalid time zone');
     result.displayTimeZone = raw.displayTimeZone === 'system' ? 'system' : new Intl.DateTimeFormat('en', { timeZone: raw.displayTimeZone }).resolvedOptions().timeZone;
+  }
+  if ('theme' in raw) {
+    if (raw.theme !== 'light' && raw.theme !== 'dark' && raw.theme !== 'system') throw new Error('Invalid theme');
+    result.theme = raw.theme;
   }
   return result;
 }
@@ -63,19 +113,34 @@ export class DesktopPreferenceStore {
   }
 }
 
+export interface PresentationPreferencesIpcOptions {
+  themeEnabled?: () => boolean;
+  onUpdated?: (preferences: PresentationPreferences) => void;
+}
+
 export function registerPresentationPreferencesIpc<E extends { returnValue?: unknown }>(
   ipc: { on(channel: string, handler: (event: E, patch?: unknown) => void): unknown },
-  store: DesktopPreferenceStore, authorized: (event: E, write: boolean) => boolean,
+  store: DesktopPreferenceStore,
+  authorized: (event: E, write: boolean) => boolean,
+  options?: PresentationPreferencesIpcOptions,
 ): void {
   ipc.on(PRESENTATION_PREFERENCES_CHANNEL, (event, patch) => {
     if (!authorized(event, patch !== undefined)) { event.returnValue = { ok: false, error: '本机设置访问被拒绝' }; return; }
     try {
+      const themeEnabled = options?.themeEnabled ? options.themeEnabled() : true;
+      const supportedKeys = themeEnabled ? PRESENTATION_PREFERENCE_KEYS : LEGACY_PRESENTATION_PREFERENCE_KEYS;
+      let written = false;
       if (patch !== undefined) {
         if (!patch || typeof patch !== 'object' || Array.isArray(patch)
-          || Object.keys(patch).some(key => !['locale', 'displayTimeZone'].includes(key))) throw new Error('Invalid patch');
+          || Object.keys(patch).some(key => !(supportedKeys as readonly string[]).includes(key))) throw new Error('Invalid patch');
         store.update(normalizePresentationPreferences(patch));
+        written = true;
       }
-      event.returnValue = { ok: true, value: store.presentation() };
+      const projected = projectPresentationPreferences(store.presentation(), themeEnabled);
+      if (written) {
+        try { options?.onUpdated?.(projected); } catch { /* Durable storage already succeeded; side-effect errors must not report save failure. */ }
+      }
+      event.returnValue = { ok: true, value: projected, supportedKeys: [...supportedKeys] };
     } catch { event.returnValue = { ok: false, error: '本机设置保存失败，请重试' }; }
   });
 }
