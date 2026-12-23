@@ -1,12 +1,12 @@
-# 跨端功能契约与避坑索引 v10
+# 跨端功能契约与避坑索引 v12
 
-> 最新编辑时间：2026-12-15 13:09 (UTC+08:00)
+> 最新编辑时间：2026-12-23 15:44 (UTC+08:00)
 
 本目录沉淀桌面宿主仓（`arkme-dsh-client`）的关键架构红线与运行环境约定。
 
 | 功能名称 | 状态 | 最新版本 | 契约文档 | 核心源码入口 | 最近更新 |
 | --- | --- | --- | --- | --- | --- |
-| 桌面端 Arko 随身快捷窗、系统托盘与零弹窗截屏桥（含跨帧/沙箱小程序长屏截图） | 🟠 3 轮评审收敛 + 13/13 单测 + Electron 43 E2E 通过，已集成 `dev`（`feat/c20261210-long-screenshot`） | v2 | [arko-desktop-floating-companion.md](./arko-desktop-floating-companion.md) | `src/arko-quick-window.ts`, `src/arko-long-screenshot.ts`, `src/preload.cts`, `src/main.ts` | 2026-12-10 11:32 |
+| 桌面端 Arko 随身快捷窗、系统托盘与零弹窗截屏桥（含跨帧/沙箱小程序长屏截图、纯无边框、主题底色与按屏位置记忆） | 🚀 4 轮跨模型评审收敛 + 真实 macOS Electron 43 实机验证 + 全量构建/单测门禁通过，合入 `dev` → `master` 发布（`codex/c20261223-arko-quick-window-drag`） | v3 | [arko-desktop-floating-companion.md](./arko-desktop-floating-companion.md) | `src/arko-quick-window.ts`, `src/arko-long-screenshot.ts`, `src/preload.cts`, `src/main.ts` | 2026-12-23 15:44 |
 | 桌面端小程序独立新窗口（单层 36px 融合标题栏、创建期白名单协商、无损缩放与旧壳兼容） | 🟠 2 轮评审收敛 + 16 条单测 + `preload-smoke` + 真实 Electron 43 截图 E2E 全绿，待合入 `dev`/发布（`feat/c20261210-miniapp-slim-chrome`） | v3 | [miniapp-desktop-window.md](./miniapp-desktop-window.md) | `src/miniapp-windows.ts`, `src/miniapp-window-ipc.ts`, `src/preload.cts`, `src/main.ts`, `src/runtime-inplace-refresh.ts` | 2026-12-10 10:36 |
 | Arkme 运行环境客户端内热刷新（免重启激活、防死锁逃生阀、远端熔断策略与弱网下载韧性） | 🔧 已完成 v2 防死锁状态机、共享安全门禁、Manifest `refreshPolicy` 与高水位断点重试/短冷却 | v2 | [runtime-inplace-refresh.md](./runtime-inplace-refresh.md) | `src/main.ts`, `src/runtime-inplace-refresh.ts`, `src/runtime-update-notice.ts`, `src/preload.cts`, `src/runtime/manifest.ts`, `src/runtime/download.ts`, `src/runtime/manager.ts` | 2026-12-15 13:09 |
 | 桌面语言、时区、外观与录音上传目录持久保存 | 🔧 新增外观（`dsh:theme`）跨端口持久化、`supportedKeys` 能力协商与 `nativeTheme.themeSource` 同步（`codex/c20261221-persist-desktop-theme`） | v2 | [desktop-preferences-and-upload-directory.md](./desktop-preferences-and-upload-directory.md) | `src/desktop-presentation-preferences.ts`, `src/preload.cts`, `src/main.ts`, 原生录音 picker | 2026-12-21 09:28 |
