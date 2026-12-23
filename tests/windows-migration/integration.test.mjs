@@ -59,6 +59,11 @@ test.skipIf(process.platform !== 'win32' && !process.env.ARKME_TEST_PWSH)('Windo
  const output = execFileSync(shell,['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',path.resolve('tests/windows-migration/transaction.ps1')],{encoding:'utf8'});
  expect(output).toContain('transaction tests passed');
 });
+test.skipIf(process.platform !== 'win32')('Windows path and transfer failures keep path-free diagnostics', () => {
+ const shell = path.join(process.env.SystemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe');
+ const output = execFileSync(shell,['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',path.resolve('tests/windows-migration/file-diagnostics.ps1')],{encoding:'utf8'});
+ expect(output).toContain('normal move passed');
+}, 60_000);
 test.skipIf(process.platform !== 'win32')('manual repair preserves ownership and downgrade checks when the launcher is missing', () => {
  const shell = path.join(process.env.SystemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe');
  const output = execFileSync(shell,['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',path.resolve('tests/windows-migration/missing-launcher.ps1')],{encoding:'utf8'});

@@ -141,12 +141,23 @@ function Assert-LocalPath([string]$Path) {
   $full = [IO.Path]::GetFullPath($Path).TrimEnd('\')
   if ($full.Length -lt 4) { throw 'A drive root cannot be an install directory.' }
   $cursor = $full
+  $depth=0
   while ($cursor) {
     if (Test-Path -LiteralPath $cursor) {
-      if (((Get-Item -LiteralPath $cursor -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Install paths containing links or junctions are not supported.' }
+      $item=Get-Item -LiteralPath $cursor -Force
+      if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        $failure=[InvalidOperationException]::new('Install paths containing links or junctions are not supported.')
+        try {
+          $kind='unknown'
+          if ($item.LinkType -cin @('Junction','SymbolicLink')) { $kind=$item.LinkType }
+          $failure.Data['installerFile']=[ordered]@{operation='path-check';depth=$depth;linkType=$kind;directory=$item.PSIsContainer}
+        } catch {}
+        throw $failure
+      }
     }
     $parent = [IO.Path]::GetDirectoryName($cursor)
     if ($parent -eq $cursor) { break }
+    $depth++
     $cursor = $parent
   }
   return $full
@@ -169,6 +180,18 @@ function Get-LegacyRegistryLocations {
   [pscustomobject]@{Hive=[Microsoft.Win32.RegistryHive]::LocalMachine;View=[Microsoft.Win32.RegistryView]::Registry64}
   [pscustomobject]@{Hive=[Microsoft.Win32.RegistryHive]::LocalMachine;View=[Microsoft.Win32.RegistryView]::Registry32}
 }
+function Stop-LegacyLayoutMismatch($Location,[string]$Root,[string]$Path) {
+  $failure=[InvalidOperationException]::new('Unknown Flutter uninstall layout.')
+  # Only report categories. Registry command lines and paths can contain private data.
+  $context=[ordered]@{operation='legacy-uninstall';hive=[string]$Location.Hive;view=[string]$Location.View;kind='invalid-command'}
+  if ($Path) {
+    $name=[IO.Path]::GetFileName($Path)
+    $context.kind=if ($name -ieq 'unins000.exe') {'expected-name'} elseif ($name -match '^unins[0-9]{3}\.exe$') {'numbered-other'} else {'other'}
+    $context.sameDirectory=([IO.Path]::GetDirectoryName($Path) -ieq $Root.TrimEnd('\'))
+  }
+  $failure.Data['installerFile']=$context
+  throw $failure
+}
 function Get-LegacyInstall {
   $found = @()
   foreach ($location in @(Get-LegacyRegistryLocations)) {
@@ -185,10 +208,10 @@ function Get-LegacyInstall {
           # Compare canonical filesystem paths on both sides. InstallLocation may
           # already have been expanded from an 8.3 alias by Assert-LocalPath.
           # This is a path-only registration check: never execute or accept args.
-          if ($uninstall -notmatch '\A(?:"([^"\r\n]+)"|([^"\r\n]+))\z') { throw 'Unknown Flutter uninstall layout.' }
+          if ($uninstall -notmatch '\A(?:"([^"\r\n]+)"|([^"\r\n]+))\z') { Stop-LegacyLayoutMismatch $location $root $null }
           $uninstallPath=if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
           $uninstallPath=Assert-LocalPath $uninstallPath
-          if ($uninstallPath -ine (Join-Path $root 'unins000.exe')) { throw 'Unknown Flutter uninstall layout.' }
+          if ($uninstallPath -ine (Join-Path $root 'unins000.exe')) { Stop-LegacyLayoutMismatch $location $root $uninstallPath }
           $found += [pscustomobject]@{ Root=$root; Hive=$hive; View=$view; Version=[string]$key.GetValue('DisplayVersion'); Scope=$(if ($hive -eq 'LocalMachine') {'all'} else {'current'}) }
         } finally { $key.Dispose() }
       } finally { $base.Dispose() }
@@ -1311,10 +1334,31 @@ function Install-StagedFile([string]$Source,[string]$Target,[string]$Hash) {
   if(Test-Path -LiteralPath $temporary){Assert-RestoreTemporary $temporary $Source;Remove-Item -LiteralPath $temporary -Force}
   Copy-DurableFile $Source $temporary
   if ((Get-FileHash -LiteralPath $temporary -Algorithm SHA256).Hash -ine $Hash) { throw 'Transfer integrity check failed.' }
+  $operation='probe'
   try {
-    if (Test-Path -LiteralPath $Target) { [IO.File]::Replace($temporary,$Target,[NullString]::Value) }
-    else { [IO.File]::Move($temporary,$Target) }
-  } catch { throw "Atomic replacement failed: $Target. $($_.Exception.Message)" }
+    if (Test-Path -LiteralPath $Target) {
+      $operation='replace'
+      [IO.File]::Replace($temporary,$Target,[NullString]::Value)
+    } else {
+      $operation='move'
+      [IO.File]::Move($temporary,$Target)
+    }
+  } catch {
+    $cause=$_.Exception
+    $failure=[InvalidOperationException]::new("Atomic replacement failed: $Target. $($cause.Message)")
+    try {
+      $failure.Data['installerFile']=[ordered]@{
+        operation=$operation
+        hresult=$cause.GetBaseException().HResult.ToString('X8')
+        launcher=([IO.Path]::GetFileName($Target) -ieq 'arkme.exe')
+        targetExists=[IO.File]::Exists($Target)
+        targetDirectory=[IO.Directory]::Exists($Target)
+        transferExists=[IO.File]::Exists($temporary)
+        parentExists=[IO.Directory]::Exists([IO.Path]::GetDirectoryName($Target))
+      }
+    } catch {}
+    throw $failure
+  }
   Remove-Item -LiteralPath $Source -Force
 }
 
@@ -1792,7 +1836,7 @@ function Save-InstallerDiagnostic($Report,[string]$Directory,[scriptblock]$Send)
     }
   } catch { Write-Output 'Installer diagnostic delivery deferred; installation result unchanged.' }
 }
-function Complete-InstallerDiagnostic([string]$Result,[string]$Recovery,[string]$Details,[long]$Elapsed) {
+function Complete-InstallerDiagnostic([string]$Result,[string]$Recovery,[string]$Details,[long]$Elapsed,$FileContext=$null) {
   if ($Result -eq 'cancelled' -and $Recovery -ne 'failed') { return }
   if ($Recovery -eq 'failed') { $Result='failure' }
   try {
@@ -1812,7 +1856,11 @@ function Complete-InstallerDiagnostic([string]$Result,[string]$Recovery,[string]
       $nsisDiagnostic=Get-NsisFailureDiagnostic
       $executionDiagnostic=Get-InstallerExecutionDiagnostic
       $recoveryDiagnostic='[installer-recovery] '+($script:MigrationRecoveryDiagnostic|ConvertTo-Json -Compress)
-      $diagnosticLog=(@($nsisDiagnostic,$script:MigrationProcessFailureDiagnostic,$script:MigrationExitFailureDiagnostic,$recoveryDiagnostic,$executionDiagnostic,$diagnosticLog) | Where-Object {$_}) -join "`n"
+      $fileDiagnostic=''
+      if ($FileContext) {
+        try { $fileDiagnostic='[installer-file] '+($FileContext|ConvertTo-Json -Compress) } catch {}
+      }
+      $diagnosticLog=(@($fileDiagnostic,$nsisDiagnostic,$script:MigrationProcessFailureDiagnostic,$script:MigrationExitFailureDiagnostic,$recoveryDiagnostic,$executionDiagnostic,$diagnosticLog) | Where-Object {$_}) -join "`n"
     }
     $report=[ordered]@{schema=1;event_id=[guid]::NewGuid().ToString('N');platform='windows';os_version=[Environment]::OSVersion.Version.ToString();architecture='x64';version=[string]$meta.version;build=[long]$meta.versionCode;stage=$Action;result=$Result;error_code=$code;recovery=$Recovery;scope=$Scope;elapsed_ms=$Elapsed;details=$Details;log=$diagnosticLog}
     $directory=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Jiwo Installer Reports'
@@ -1836,6 +1884,7 @@ if ($Action -eq 'InspectUpdate') {
 $timer=[Diagnostics.Stopwatch]::StartNew()
 $log=Join-Path ([IO.Path]::GetTempPath()) ('jiwo-install-'+[DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss')+'-'+$PID+'.log')
 $transcribing=$false
+$fileContext=$null
 $diagnosticResult=if($FailureContext -eq 'Cancelled'){'cancelled'}elseif($FailureContext -eq 'NSIS'){'failure'}else{'success'}; $diagnosticRecovery='not_needed'; $diagnosticDetails=if($FailureContext -eq 'NSIS'){'NSIS installation failed; recovery requested.'}else{''}
 try { Start-Transcript -LiteralPath $log -ErrorAction Stop | Out-Null; $transcribing=$true } catch { Write-Warning 'Could not create installer diagnostic transcript.' }
 try {
@@ -1932,6 +1981,7 @@ try {
   exit 0
 } catch {
   $failure = $_
+  $fileContext=$failure.Exception.Data['installerFile']
   $message = $failure.Exception.Message
   $failureTrace = $failure.ScriptStackTrace
   $cancelled=$failure.Exception -is [OperationCanceledException]
@@ -1962,6 +2012,6 @@ finally {
   if ($transcribing) { try { Stop-Transcript | Out-Null } catch {} }
   # Recovery and completion markers are already final before any network attempt.
   if ($diagnosticResult -ne 'success' -or $Action -in @('Check','Finalize','Rollback','UpdateCheck','Report')) {
-    Complete-InstallerDiagnostic $diagnosticResult $diagnosticRecovery $diagnosticDetails $timer.ElapsedMilliseconds
+    Complete-InstallerDiagnostic $diagnosticResult $diagnosticRecovery $diagnosticDetails $timer.ElapsedMilliseconds $fileContext
   }
 }

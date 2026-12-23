@@ -1140,6 +1140,8 @@ describe("in-place runtime refresh transactions", () => {
       pluginHostEnvironment: () => ({}),
       invalidateStandaloneShellReadiness: vi.fn(),
       clearStandaloneCoreDshTargetState: vi.fn(),
+      pluginSupportsDesktopThemePreference: () => true,
+      setActiveRuntimeOwnsDesktopTheme: vi.fn(),
       StandaloneCoreSupervisor: class {
         constructor() { supervisorConstructed(); }
       },
@@ -1449,6 +1451,8 @@ describe("in-place runtime refresh transactions", () => {
         shellReadinessValue = null;
       }),
       clearStandaloneCoreDshTargetState: vi.fn(),
+      pluginSupportsDesktopThemePreference: () => true,
+      setActiveRuntimeOwnsDesktopTheme: vi.fn(),
       armStandaloneShellReadiness: vi.fn(() => {
         if (!holdShellReady) {
           p1aCtx.standaloneShellVerifiedUrl = "http://127.0.0.1:41731/";

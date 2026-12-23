@@ -8,9 +8,11 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  nativeTheme,
   screen,
   Tray,
   type IpcMainInvokeEvent,
+  type Rectangle,
 } from "electron";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
@@ -20,10 +22,358 @@ import { captureWindowLongScreenshot, probeWindowLongCapture } from "./arko-long
 
 const PREFIX = "arkme-arko-float:";
 const MAX_IMAGE_BASE64_BYTES = 25 * 1024 * 1024;
+export const ARKO_QUICK_WINDOW_DEFAULT_WIDTH = 460;
+export const ARKO_QUICK_WINDOW_DEFAULT_HEIGHT = 640;
+const MAX_SAVED_QUICK_WINDOW_DISPLAYS = 16;
+const QUICK_WINDOW_POSITION_SAVE_DEBOUNCE_MS = 250;
+const QUICK_WINDOW_PROGRAMMATIC_MOVE_GUARD_MS = 300;
+const QUICK_WINDOW_DISPLAY_CHANGE_SUPPRESS_MS = 500;
+const QUICK_WINDOW_DRAG_SETTLE_MS = 220;
+const QUICK_WINDOW_DISPLAY_KEY_PREFIX = "d:";
 const DEFAULT_ACCELERATORS: readonly [string, string] =
   process.platform === "darwin"
     ? ["Option+Space", "CommandOrControl+Shift+A"]
     : ["Alt+Space", "Control+Shift+A"];
+
+export interface QuickWindowPosition {
+  x: number;
+  y: number;
+}
+
+export function normalizeQuickWindowDisplayKey(rawKey: string): string {
+  const trimmed = rawKey.trim();
+  if (!trimmed || trimmed.length > 64) return "";
+  return trimmed.startsWith(QUICK_WINDOW_DISPLAY_KEY_PREFIX)
+    ? trimmed
+    : `${QUICK_WINDOW_DISPLAY_KEY_PREFIX}${trimmed}`;
+}
+
+export interface QuickWindowBoundsSnapshot {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface QuickWindowPositionTrackerOptions {
+  platform: NodeJS.Platform;
+  initialPositions: Record<string, QuickWindowPosition>;
+  onCommit(positions: Record<string, QuickWindowPosition>): void;
+  now?: () => number;
+  settleDelayMs?: number;
+  programmaticGuardMs?: number;
+  displayChangeSuppressMs?: number;
+}
+
+/**
+ * Platform-aware user-drag position tracker for Arko Quick Window.
+ * - macOS: Electron 43.2.0 aliases `moved` to `move`. `onWillMove()` begins a fresh drag session
+ *   and snapshots pre-drag positions so any mid-drag pause on Display A (even > 1.5s) is rolled back
+ *   when the drag continues onto Display B, while a subsequent independent drag preserves Drag 1's commit.
+ * - Windows: gated by `will-move`; `moved` commits immediately when drag ends.
+ * - Linux: no `will-move`/`moved`, so commits on trailing-edge settle gated by programmatic & display-change suppression.
+ * - All platforms: `flushPending()` commits uncommitted drag candidates BEFORE hide/blur/destroy/dispose.
+ */
+export class QuickWindowPositionTracker {
+  private positions: Record<string, QuickWindowPosition>;
+  private dragBasePositions: Record<string, QuickWindowPosition> | null = null;
+  private userMoveAuthorized = false;
+  private programmaticGuard: { x: number; y: number; until: number } | null = null;
+  private displayChangeSuppressUntil = 0;
+  private pendingCandidate: { displayKey: string; position: QuickWindowPosition } | null = null;
+  private settleTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly now: () => number;
+  private readonly settleDelayMs: number;
+  private readonly programmaticGuardMs: number;
+  private readonly displayChangeSuppressMs: number;
+
+  constructor(private readonly options: QuickWindowPositionTrackerOptions) {
+    this.positions = parseSavedQuickWindowPositions(options.initialPositions);
+    this.now = options.now ?? (() => Date.now());
+    this.settleDelayMs = options.settleDelayMs ?? QUICK_WINDOW_DRAG_SETTLE_MS;
+    this.programmaticGuardMs = options.programmaticGuardMs ?? QUICK_WINDOW_PROGRAMMATIC_MOVE_GUARD_MS;
+    this.displayChangeSuppressMs = options.displayChangeSuppressMs ?? QUICK_WINDOW_DISPLAY_CHANGE_SUPPRESS_MS;
+  }
+
+  getPositions(): Record<string, QuickWindowPosition> {
+    return { ...this.positions };
+  }
+
+  getSavedPosition(displayKey: string): QuickWindowPosition | null {
+    const normalized = normalizeQuickWindowDisplayKey(displayKey);
+    if (!normalized) return null;
+    return this.positions[normalized] ?? null;
+  }
+
+  markProgrammaticPosition(target: QuickWindowPosition): void {
+    this.clearPendingTimer();
+    this.pendingCandidate = null;
+    this.dragBasePositions = null;
+    this.userMoveAuthorized = false;
+    this.programmaticGuard = {
+      x: target.x,
+      y: target.y,
+      until: this.now() + this.programmaticGuardMs,
+    };
+  }
+
+  onDisplayChange(): void {
+    // Discard any uncommitted candidate and briefly suppress OS-driven relocation moves
+    // (e.g., monitor unplug migrating a visible window onto the remaining display).
+    this.clearPendingTimer();
+    this.pendingCandidate = null;
+    this.dragBasePositions = null;
+    this.userMoveAuthorized = false;
+    this.displayChangeSuppressUntil = this.now() + this.displayChangeSuppressMs;
+  }
+
+  onWillMove(): void {
+    // Electron emits `will-move` strictly for manual user drags on macOS/Windows.
+    // On Windows, WM_MOVING emits `will-move` repeatedly throughout a single drag until `moved` (WM_EXITSIZEMOVE),
+    // so repeated `will-move` calls within an active Windows drag must NOT prematurely commit mid-drag positions.
+    this.displayChangeSuppressUntil = 0;
+    this.programmaticGuard = null;
+    if (this.options.platform === "win32" && this.userMoveAuthorized) {
+      return;
+    }
+    this.clearPendingTimer();
+    this.commitPending(true);
+    this.dragBasePositions = { ...this.positions };
+    this.userMoveAuthorized = true;
+  }
+
+  onMove(input: {
+    bounds: QuickWindowBoundsSnapshot;
+    displayKey: string;
+    workArea: Rectangle;
+    visible: boolean;
+  }): void {
+    if (!input.visible) return;
+    const t = this.now();
+    const usesWillMoveGate = this.options.platform === "darwin" || this.options.platform === "win32";
+
+    if (usesWillMoveGate) {
+      if (!this.userMoveAuthorized) {
+        return;
+      }
+      if (this.dragBasePositions === null) {
+        this.dragBasePositions = { ...this.positions };
+      }
+    } else {
+      if (t <= this.displayChangeSuppressUntil) return;
+      if (
+        this.programmaticGuard !== null &&
+        t <= this.programmaticGuard.until &&
+        Math.abs(input.bounds.x - this.programmaticGuard.x) <= 2 &&
+        Math.abs(input.bounds.y - this.programmaticGuard.y) <= 2
+      ) {
+        return;
+      }
+      this.programmaticGuard = null;
+    }
+
+    const clamped = clampArkoQuickWindowPosition(
+      { x: input.bounds.x, y: input.bounds.y },
+      input.workArea,
+      {
+        width: input.bounds.width || ARKO_QUICK_WINDOW_DEFAULT_WIDTH,
+        height: input.bounds.height || ARKO_QUICK_WINDOW_DEFAULT_HEIGHT,
+      },
+    );
+    const normalizedKey = normalizeQuickWindowDisplayKey(input.displayKey);
+    if (!normalizedKey) return;
+    this.pendingCandidate = { displayKey: normalizedKey, position: clamped };
+
+    // Windows emits a dedicated `moved` event on drag release, so wait for `onMoved()` or `flushPending()`
+    // instead of prematurely committing mid-drag pauses. macOS/Linux rely on trailing-edge settle.
+    if (this.options.platform === "win32") return;
+
+    this.clearPendingTimer();
+    this.settleTimer = setTimeout(() => {
+      this.settleTimer = null;
+      this.commitPending(false);
+    }, this.settleDelayMs);
+  }
+
+  onMoved(input?: {
+    bounds: QuickWindowBoundsSnapshot;
+    displayKey: string;
+    workArea: Rectangle;
+    visible: boolean;
+  }): void {
+    // On macOS, Electron aliases `moved` to `move`; rely strictly on trailing-edge settle.
+    if (this.options.platform === "darwin") return;
+    if (this.options.platform === "win32") {
+      if (!this.userMoveAuthorized) return;
+      if (input && input.visible) {
+        this.onMove(input);
+      }
+      this.clearPendingTimer();
+      this.commitPending(true);
+    }
+  }
+
+  flushPending(): boolean {
+    this.clearPendingTimer();
+    const committed = this.commitPending(true);
+    this.userMoveAuthorized = false;
+    this.dragBasePositions = null;
+    return committed;
+  }
+
+  dispose(): void {
+    this.flushPending();
+  }
+
+  private clearPendingTimer(): void {
+    if (this.settleTimer !== null) {
+      clearTimeout(this.settleTimer);
+      this.settleTimer = null;
+    }
+  }
+
+  private commitPending(endSession: boolean): boolean {
+    const candidate = this.pendingCandidate;
+    this.pendingCandidate = null;
+    if (endSession || this.options.platform !== "darwin") {
+      this.userMoveAuthorized = false;
+    }
+    if (!candidate) {
+      if (endSession) this.dragBasePositions = null;
+      return false;
+    }
+    // On macOS, keep the pre-drag snapshot active until the next explicit session boundary
+    // (next `will-move`, `blur`, `hide`, `displayChange`, or programmatic move), so a long
+    // mid-drag pause on Display A is still rolled back cleanly when the drag finishes on Display B.
+    const base = this.options.platform === "darwin" && this.dragBasePositions !== null
+      ? this.dragBasePositions
+      : this.positions;
+    const nextPositions = updateSavedQuickWindowPositions(
+      base,
+      candidate.displayKey,
+      candidate.position,
+    );
+    if (endSession) {
+      this.dragBasePositions = null;
+    }
+    const prevKeys = Object.keys(this.positions);
+    const nextKeys = Object.keys(nextPositions);
+    const unchanged =
+      prevKeys.length === nextKeys.length &&
+      nextKeys.every((k, index) => {
+        if (prevKeys[index] !== k) return false;
+        const cur = this.positions[k];
+        const next = nextPositions[k];
+        return cur !== undefined && next !== undefined && cur.x === next.x && cur.y === next.y;
+      });
+    if (unchanged) {
+      return false;
+    }
+    this.positions = nextPositions;
+    this.options.onCommit(this.getPositions());
+    return true;
+  }
+}
+
+/**
+ * Pure frameless window chrome for Arko Quick Window across all platforms.
+ * Deliberately omits `titleBarStyle: "hiddenInset"` / `"hidden"` alongside `frame: false`
+ * so macOS never renders conflicting traffic-light chrome over the custom quick-window header.
+ */
+export function resolveArkoQuickWindowChromeOptions(
+  _platform: NodeJS.Platform,
+): { frame: false } {
+  return { frame: false };
+}
+
+export function resolveArkoQuickWindowBackgroundColor(shouldUseDarkColors: boolean): string {
+  return shouldUseDarkColors ? "#17191d" : "#ffffff";
+}
+
+function normalizeZero(value: number): number {
+  return Math.round(value) + 0;
+}
+
+export function clampArkoQuickWindowPosition(
+  pos: QuickWindowPosition,
+  workArea: Rectangle,
+  windowSize: { width: number; height: number },
+): QuickWindowPosition {
+  const width = Math.max(1, Math.round(windowSize.width));
+  const height = Math.max(1, Math.round(windowSize.height));
+  const minX = workArea.x;
+  const maxX = Math.max(minX, workArea.x + workArea.width - width);
+  const minY = workArea.y;
+  const maxY = Math.max(minY, workArea.y + workArea.height - height);
+  return {
+    x: normalizeZero(Math.max(minX, Math.min(maxX, pos.x))),
+    y: normalizeZero(Math.max(minY, Math.min(maxY, pos.y))),
+  };
+}
+
+export function resolveArkoQuickWindowPosition(input: {
+  workArea: Rectangle;
+  windowSize: { width: number; height: number };
+  savedPosition?: QuickWindowPosition | null;
+}): QuickWindowPosition {
+  const { workArea, windowSize, savedPosition } = input;
+  if (
+    savedPosition &&
+    typeof savedPosition.x === "number" &&
+    typeof savedPosition.y === "number" &&
+    Number.isFinite(savedPosition.x) &&
+    Number.isFinite(savedPosition.y)
+  ) {
+    return clampArkoQuickWindowPosition(savedPosition, workArea, windowSize);
+  }
+  const defaultPos: QuickWindowPosition = {
+    x: workArea.x + (workArea.width - windowSize.width) / 2,
+    y: workArea.y + Math.max(40, (workArea.height - windowSize.height) * 0.28),
+  };
+  return clampArkoQuickWindowPosition(defaultPos, workArea, windowSize);
+}
+
+export function parseSavedQuickWindowPositions(raw: unknown): Record<string, QuickWindowPosition> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const result: Record<string, QuickWindowPosition> = {};
+  let count = 0;
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (count >= MAX_SAVED_QUICK_WINDOW_DISPLAYS) break;
+    const normalizedKey = normalizeQuickWindowDisplayKey(key);
+    if (!normalizedKey) continue;
+    if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+    const { x, y } = value as Record<string, unknown>;
+    if (
+      typeof x !== "number" ||
+      typeof y !== "number" ||
+      !Number.isFinite(x) ||
+      !Number.isFinite(y) ||
+      Math.abs(x) > 100_000 ||
+      Math.abs(y) > 100_000
+    ) {
+      continue;
+    }
+    if (!(normalizedKey in result)) {
+      count += 1;
+    }
+    result[normalizedKey] = { x: normalizeZero(x), y: normalizeZero(y) };
+  }
+  return result;
+}
+
+export function updateSavedQuickWindowPositions(
+  previous: Record<string, QuickWindowPosition>,
+  displayKey: string,
+  position: QuickWindowPosition,
+): Record<string, QuickWindowPosition> {
+  const normalizedKey = normalizeQuickWindowDisplayKey(displayKey);
+  if (!normalizedKey) return parseSavedQuickWindowPositions(previous);
+  const normalizedPrev = parseSavedQuickWindowPositions(previous);
+  const entries = Object.entries(normalizedPrev).filter(([key]) => key !== normalizedKey);
+  entries.push([normalizedKey, { x: normalizeZero(position.x), y: normalizeZero(position.y) }]);
+  const bounded = entries.slice(-MAX_SAVED_QUICK_WINDOW_DISPLAYS);
+  return Object.fromEntries(bounded);
+}
 
 const PRIMARY_MODIFIER_TOKENS = new Set([
   "command",
@@ -208,6 +558,47 @@ export function installArkoQuickWindow(
   let activeLongCapture: { captureId: string; controller: AbortController; promise: Promise<unknown> } | null = null;
 
   const shortcutFile = path.join(app.getPath("userData"), "arko-quick-shortcut.json");
+  const positionsFile = path.join(app.getPath("userData"), "arko-quick-window-positions.json");
+
+  const readSavedPositions = (): Record<string, QuickWindowPosition> => {
+    try {
+      const parsed = JSON.parse(readFileSync(positionsFile, "utf8")) as unknown;
+      return parseSavedQuickWindowPositions(parsed);
+    } catch {
+      return {};
+    }
+  };
+
+  let positionSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const persistPositionsNow = (positions: Record<string, QuickWindowPosition> = positionTracker.getPositions()): void => {
+    if (positionSaveTimer !== null) {
+      clearTimeout(positionSaveTimer);
+      positionSaveTimer = null;
+    }
+    try {
+      writeFileSync(positionsFile + ".tmp", JSON.stringify(positions));
+      renameSync(positionsFile + ".tmp", positionsFile);
+    } catch (error) {
+      options.onLog?.("arko-quick-position-save-failed", error);
+    }
+  };
+
+  const schedulePersistPositions = (): void => {
+    if (positionSaveTimer !== null) clearTimeout(positionSaveTimer);
+    positionSaveTimer = setTimeout(() => {
+      positionSaveTimer = null;
+      persistPositionsNow();
+    }, QUICK_WINDOW_POSITION_SAVE_DEBOUNCE_MS);
+  };
+
+  const positionTracker = new QuickWindowPositionTracker({
+    platform: process.platform,
+    initialPositions: readSavedPositions(),
+    onCommit: () => {
+      schedulePersistPositions();
+    },
+  });
 
   const readSavedShortcut = (): string | null => {
     try {
@@ -277,14 +668,56 @@ export function installArkoQuickWindow(
     tray.setContextMenu(menu);
   };
 
-  const positionNearCursor = (win: BrowserWindow): void => {
+  const setProgrammaticPosition = (win: BrowserWindow, next: QuickWindowPosition): void => {
+    positionTracker.markProgrammaticPosition(next);
+    win.setPosition(next.x, next.y, false);
+  };
+
+  const positionQuickWindow = (win: BrowserWindow, mode: "cursor" | "clamp-current"): void => {
+    const bounds = win.getBounds();
+    const windowSize = {
+      width: bounds.width || ARKO_QUICK_WINDOW_DEFAULT_WIDTH,
+      height: bounds.height || ARKO_QUICK_WINDOW_DEFAULT_HEIGHT,
+    };
+    if (mode === "clamp-current") {
+      const display = screen.getDisplayMatching(bounds);
+      const clamped = clampArkoQuickWindowPosition(
+        { x: bounds.x, y: bounds.y },
+        display.workArea,
+        windowSize,
+      );
+      if (clamped.x !== bounds.x || clamped.y !== bounds.y) {
+        setProgrammaticPosition(win, clamped);
+      }
+      return;
+    }
     const cursor = screen.getCursorScreenPoint();
     const display = screen.getDisplayNearestPoint(cursor);
-    const workArea = display.workArea;
-    const [w = 460, h = 640] = win.getSize();
-    const x = Math.round(workArea.x + (workArea.width - w) / 2);
-    const y = Math.round(workArea.y + Math.max(40, (workArea.height - h) * 0.28));
-    win.setPosition(x, y, false);
+    const displayKey = String(display.id);
+    const next = resolveArkoQuickWindowPosition({
+      workArea: display.workArea,
+      windowSize,
+      savedPosition: positionTracker.getSavedPosition(displayKey),
+    });
+    setProgrammaticPosition(win, next);
+  };
+
+  const readMoveSample = (win: BrowserWindow) => {
+    const bounds = win.getBounds();
+    const display = screen.getDisplayMatching(bounds);
+    return {
+      bounds,
+      displayKey: String(display.id),
+      workArea: display.workArea,
+      visible: win.isVisible(),
+    };
+  };
+
+  const onDisplayMetricsChanged = (): void => {
+    positionTracker.onDisplayChange();
+    if (quickWin && !quickWin.isDestroyed() && quickWin.isVisible()) {
+      positionQuickWindow(quickWin, "clamp-current");
+    }
   };
 
   const ensureQuickWindow = async (): Promise<BrowserWindow | null> => {
@@ -307,18 +740,17 @@ export function installArkoQuickWindow(
       targetUrl.hash = "";
 
       const win = new BrowserWindow({
-        width: 460,
-        height: 640,
+        width: ARKO_QUICK_WINDOW_DEFAULT_WIDTH,
+        height: ARKO_QUICK_WINDOW_DEFAULT_HEIGHT,
         minWidth: 380,
         minHeight: 460,
         show: false,
         title: "Arko 随身助手",
-        frame: false,
-        titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "hidden",
+        ...resolveArkoQuickWindowChromeOptions(process.platform),
         resizable: true,
         alwaysOnTop: true,
         skipTaskbar: true,
-        backgroundColor: "#ffffff",
+        backgroundColor: resolveArkoQuickWindowBackgroundColor(nativeTheme.shouldUseDarkColors),
         autoHideMenuBar: true,
         webPreferences: {
           session: main.webContents.session,
@@ -335,7 +767,44 @@ export function installArkoQuickWindow(
       }
       win.setAlwaysOnTop(true, "floating");
 
+      const onThemeUpdated = (): void => {
+        if (!win.isDestroyed()) {
+          win.setBackgroundColor(resolveArkoQuickWindowBackgroundColor(nativeTheme.shouldUseDarkColors));
+        }
+      };
+      nativeTheme.on("updated", onThemeUpdated);
+
+      const onWillMove = (): void => {
+        positionTracker.onWillMove();
+      };
+      const onMove = (): void => {
+        if (!win.isDestroyed()) {
+          positionTracker.onMove(readMoveSample(win));
+        }
+      };
+      const onMoved = (): void => {
+        if (!win.isDestroyed()) {
+          positionTracker.onMoved(readMoveSample(win));
+        }
+      };
+      const onBlur = (): void => {
+        positionTracker.flushPending();
+      };
+      win.on("will-move", onWillMove);
+      win.on("move", onMove);
+      win.on("moved", onMoved);
+      win.on("blur", onBlur);
+
+      let windowListenersCleaned = false;
+      const cleanupWindowListeners = (): void => {
+        if (windowListenersCleaned) return;
+        windowListenersCleaned = true;
+        positionTracker.flushPending();
+        nativeTheme.removeListener("updated", onThemeUpdated);
+      };
+
       win.on("closed", () => {
+        cleanupWindowListeners();
         if (quickWin === win) {
           quickWin = null;
           quickWinId = null;
@@ -366,6 +835,7 @@ export function installArkoQuickWindow(
       try {
         await win.loadURL(targetUrl.href);
         if (generation !== startGen || options.isBlocked() || win.isDestroyed()) {
+          cleanupWindowListeners();
           if (!win.isDestroyed()) win.destroy();
           if (quickWin === win) {
             quickWin = null;
@@ -376,6 +846,7 @@ export function installArkoQuickWindow(
         return win;
       } catch (error) {
         options.onLog?.("arko-quick-window-load-failed", error);
+        cleanupWindowListeners();
         if (!win.isDestroyed()) win.destroy();
         if (quickWin === win) {
           quickWin = null;
@@ -396,6 +867,7 @@ export function installArkoQuickWindow(
   };
 
   const hide = (): void => {
+    positionTracker.flushPending();
     if (quickWin && !quickWin.isDestroyed()) {
       quickWin.hide();
     }
@@ -407,7 +879,7 @@ export function installArkoQuickWindow(
       return;
     }
     if (quickWin && !quickWin.isDestroyed() && pendingQuickWindow === null && quickWin.isVisible()) {
-      quickWin.hide();
+      hide();
       return;
     }
     const focused = BrowserWindow.getFocusedWindow();
@@ -423,7 +895,7 @@ export function installArkoQuickWindow(
     const myToggleSeq = ++toggleSeq;
     const win = await ensureQuickWindow();
     if (!win || win.isDestroyed() || options.isBlocked() || myToggleSeq !== toggleSeq) return;
-    positionNearCursor(win);
+    positionQuickWindow(win, "cursor");
     win.show();
     win.focus();
     win.webContents.send(PREFIX + "shortcut-trigger");
@@ -431,6 +903,7 @@ export function installArkoQuickWindow(
 
   const invalidate = (): void => {
     generation += 1;
+    positionTracker.flushPending();
     if (activeLongCapture) {
       activeLongCapture.controller.abort();
     }
@@ -848,9 +1321,15 @@ export function installArkoQuickWindow(
     }
   });
 
+  let displayListenersInstalled = false;
   const bootstrap = () => {
     registerShortcut(readSavedShortcut());
     installTray();
+    if (!displayListenersInstalled) {
+      displayListenersInstalled = true;
+      screen.on("display-metrics-changed", onDisplayMetricsChanged);
+      screen.on("display-removed", onDisplayMetricsChanged);
+    }
   };
   if (app.isReady()) {
     bootstrap();
@@ -859,6 +1338,15 @@ export function installArkoQuickWindow(
   }
 
   const dispose = (): void => {
+    if (displayListenersInstalled) {
+      displayListenersInstalled = false;
+      screen.removeListener("display-metrics-changed", onDisplayMetricsChanged);
+      screen.removeListener("display-removed", onDisplayMetricsChanged);
+    }
+    positionTracker.dispose();
+    if (positionSaveTimer !== null) {
+      persistPositionsNow();
+    }
     if (shortcutRegistered && activeAccelerator) {
       try {
         globalShortcut.unregister(activeAccelerator);

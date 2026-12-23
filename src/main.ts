@@ -1,4 +1,12 @@
-import { DesktopPreferenceStore, registerPresentationPreferencesIpc } from './desktop-presentation-preferences.js';
+import {
+  applyNativeThemeSource,
+  DesktopPreferenceStore,
+  pluginSupportsDesktopThemePreference,
+  PRESENTATION_PREFERENCES_CHANGED_CHANNEL,
+  registerPresentationPreferencesIpc,
+  type DesktopThemePreference,
+  type PresentationPreferences,
+} from './desktop-presentation-preferences.js';
 // PARITY_SPEC: docs/feature-parity/on-demand-harness-install.md
 import { installGameWindowNative } from './game-window-native.js';
 import { createElectronDesktopImageProcessor } from './desktop-image-processor.js';
@@ -1662,6 +1670,7 @@ async function bootstrap(manualRetry = false): Promise<void> {
     }
   }
   uprightShellMode = false;
+  setActiveRuntimeOwnsDesktopTheme(false);
   await ensurePreviousHarnessExitedOnce(userDataPath);
   await ensureDshProfileRecoveredForScope(accountScope.dshHome);
   setDesktopDshEngineState({ upright: false, status: "ready", installed: true, lazy: false, warmupScheduled: false });
@@ -2089,6 +2098,7 @@ async function startUprightStandaloneCore(
         signal: abort.signal
       };
       activeHarnessOrigin = ready.origin;
+      setActiveRuntimeOwnsDesktopTheme(pluginSupportsDesktopThemePreference(runtime.standalonePluginPath));
       const window = mainWindow;
       if (window !== null && !window.isDestroyed()) {
         const goneGen = mainRendererGoneGeneration;
@@ -3469,6 +3479,9 @@ async function launchHarnessRuntime(
   reloadingBadRelease = false,
   expectedGeneration?: number
 ): Promise<LaunchRuntime> {
+  if (!uprightShellMode) {
+    setActiveRuntimeOwnsDesktopTheme(false);
+  }
   let runtime = initialRuntime;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     assertDshGenerationActive(expectedGeneration);
@@ -4323,6 +4336,33 @@ registerDesktopBrandingIpc<Electron.IpcMainInvokeEvent | Electron.IpcMainEvent>(
   return isCurrentHarnessSender(sender.webContentsId, sender.url) || (!write && sender.url.split("?")[0] === statusPageUrl);
 }, error => { logDiagnostic("desktop-branding-failed", error); });
 
+let activeRuntimeOwnsDesktopTheme = false;
+
+function syncDesktopNativeTheme(theme: DesktopThemePreference | undefined): void {
+  applyNativeThemeSource(nativeTheme, theme);
+  if (mainWindow !== null && !mainWindow.isDestroyed()) {
+    mainWindow.setBackgroundColor(resolveNativeWindowBackgroundColor(nativeTheme.shouldUseDarkColors));
+  }
+}
+
+function setActiveRuntimeOwnsDesktopTheme(enabled: boolean): void {
+  activeRuntimeOwnsDesktopTheme = enabled;
+  syncDesktopNativeTheme(enabled ? desktopPreferencesStore.read().theme : "system");
+}
+
+function broadcastPresentationPreferencesChanged(value: PresentationPreferences): void {
+  if (activeHarnessOrigin === null) return;
+  for (const window of BrowserWindow.getAllWindows()) {
+    if (window.isDestroyed() || window.webContents.isDestroyed?.() === true || window.webContents.isCrashed?.() === true) continue;
+    const frameUrl = window.webContents.mainFrame?.url;
+    if (!frameUrl) continue;
+    try {
+      if (new URL(frameUrl).origin !== activeHarnessOrigin) continue;
+      window.webContents.send(PRESENTATION_PREFERENCES_CHANGED_CHANNEL, value);
+    } catch { /* Ignore windows mid-navigation or with non-URL origins. */ }
+  }
+}
+
 registerPresentationPreferencesIpc<Electron.IpcMainEvent>(ipcMain, desktopPreferencesStore, (event, write) => {
   if (event.senderFrame === null || event.senderFrame !== event.sender.mainFrame || activeHarnessOrigin === null) return false;
   try {
@@ -4330,6 +4370,14 @@ registerPresentationPreferencesIpc<Electron.IpcMainEvent>(ipcMain, desktopPrefer
     return write ? isCurrentHarnessSender(event.sender.id, event.senderFrame.url)
       : BrowserWindow.getAllWindows().some(window => !window.isDestroyed() && window.webContents.id === event.sender.id);
   } catch { return false; }
+}, {
+  themeEnabled: () => activeRuntimeOwnsDesktopTheme,
+  onUpdated: updated => {
+    if (activeRuntimeOwnsDesktopTheme) {
+      syncDesktopNativeTheme(updated.theme);
+    }
+    broadcastPresentationPreferencesChanged(updated);
+  },
 });
 
 const callWindow = installCallWindow({
@@ -4607,6 +4655,15 @@ function createMainWindow(): void {
     mainRendererRecoveryTimer = null;
     mainRendererRecoveryTimerGeneration = null;
   }
+  // Apply persisted appearance before constructing the window so cold startup
+  // and macOS window recreation paint the right native chrome and background.
+  // Before runtime resolution completes, prefer the durable theme; once an
+  // unsupported rollback plugin or non-upright DSH shell is active, stick to system.
+  syncDesktopNativeTheme(
+    activeLaunchRuntime === null || activeRuntimeOwnsDesktopTheme
+      ? desktopPreferencesStore.read().theme
+      : "system"
+  );
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 820,
