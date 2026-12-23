@@ -1,6 +1,6 @@
-# 桌面端小程序独立新窗口契约与避坑清单 v3
+# 桌面端小程序独立新窗口契约与避坑清单 v4
 
-> 最新编辑时间：2026-12-10 10:17 (UTC-08:00)
+> 最新编辑时间：2026-12-23 00:26 (UTC-08:00)
 
 本契约记录 `arkme-dsh-client`（Electron 壳）与 `arkme-dsh-plugin`（桌面插件）协同实现的「桌面端小程序独立新窗口」架构、安全边界、兼容规则与验收红线。
 
@@ -18,7 +18,7 @@
 
 ## 2. 关键交互与生命周期口径
 
-- **多开与去重**：不同小程序（或不同 `launchParams`，如不同团队 `team_jotmo_id` / 不同通知路由）支持同时开多个独立窗口并按级联偏移排布；相同 `(accountKey, extensionId, canonicalLaunchParams)` 重复点击先走 `focusExisting` 还原并聚焦既有窗口，不重复创建会话也不丢失页面状态；本地开发预览（`local:${accountKey}:${extensionId}`）重新打开时经 `context-changed` 原地热切新会话并补偿关闭旧会话。
+- **多开与去重**：不同小程序（或不同 `launchParams`，如不同团队 `team_jotmo_id` / 不同通知路由）支持同时开多个独立窗口并按级联偏移排布；相同 `(accountKey, extensionId, canonicalLaunchParams)` 重复点击先走 `focusExisting` 还原并聚焦既有窗口，不重复创建会话也不丢失页面状态；本地开发预览（`local:${accountKey}:${extensionId}`）重新打开时经 `context-changed` 原地热切新会话并补偿关闭旧会话。`MiniAppWindowTarget` 额外透传向后兼容可选字段 `teamLabel` / `teamScene` / `teamAccentColor`（`window.arkmeMiniApp.version` 仍为 `1`），供 36px 瘦顶栏展示清晰的团队归属标识条。
 - **尺寸联动**：开窗前基于既有 `arkme_miniapp_size_mode:v1:<accountKey>:<extensionId>` 与 `display.layout/orientation` 计算初始窗口尺寸并夹紧到当前显示器 `workArea`；窗内切换桌面（`1380×900`）/ 手机 / 全屏通过 `arkme-miniapp:set-bounds` 调整原生窗口 bounds/最大化；`presentation="window"` 隐藏与 OS 标题栏重复的内嵌关闭按钮避免窄窗头部换行。
 - **单层 36px 融合标题栏与渐进披露**：独立窗口顶部统一为永不折行的单行栏（macOS/Windows 融合态 `36px`；旧壳/Linux 回退态 `34px`），标题与高频切换（宽窗 `[桌面|手机]` + `[⟳]`，`<520px` 窄窗自动收敛为一键互切 `[🖥↔📱]`，始终保底连续拖拽区）常驻，完整标题/形态徽标/版本来源、最大化、条件模拟下拉刷新、权限与通知设置、条件复制链接及开发预览与体验体检全部收纳于 `[⋯]` 菜单且零丢失；支持 `⌘R/Ctrl+R`、`⌘,/Ctrl+,`、`⌘⇧M/Ctrl+Shift+M` 经主进程 `before-input-event` 透传（聚焦沙箱 iframe 内同样生效）；弹层、菜单或权限面板打开期间自动禁用 drag 区域，权限面板左侧明确显示「返回小程序」不与 `nav.back` 混淆；macOS 原生全屏自动收起左侧交通灯占位，Windows 主题切换同步更新 `setTitleBarOverlay`。
 - **跨窗回主窗与崩溃回收**：小程序内「让 Arko 修复 / 升级宽屏」走 `arkme-miniapp:prefill-arko` IPC 唤醒并聚焦主窗口写入草稿（锁屏期主进程强制拒绝）；子窗 `visit-open` 向主进程登记 `{ sessionId, visitId, openedAtMs }`，子窗关闭或渲染进程崩溃时由主进程经 `arkme-miniapp:closed` 通知主窗补发幂等 `miniapps.desktop.close`（主进程 `close(id)` 附 1.5s 超时升级 `destroy()` 兜底，账号切换/作用域变更/退出时主进程立即 `destroy()` 回收；应用退出停机时由 `ArkmeDesktopMiniAppRuntime.close()` 统一结清活跃会话）。
