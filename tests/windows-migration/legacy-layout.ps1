@@ -10,6 +10,11 @@ $root=Join-Path $env:TEMP ('arkme legacy layout '+[guid]::NewGuid().ToString('N'
 $null=New-Item -ItemType Directory $root
 $junction=Join-Path $root 'link'
 $failures=@();$count=0
+function Get-ReleaseManifest { @{version='3.0.48';versionCode=326} }
+function Save-InstallerDiagnostic($Report,$Directory,$Send) { $script:captured=$Report }
+$script:log=Join-Path $root 'transcript'
+$script:Action='Check'
+$script:Scope='all'
 function Check-Layout([string]$Name,[string]$RegisteredRoot,[string]$Command,[bool]$Expected) {
  $key=[Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($LegacyKey)
  try {
@@ -19,7 +24,27 @@ function Check-Layout([string]$Name,[string]$RegisteredRoot,[string]$Command,[bo
   $key.SetValue('UninstallString',$Command)
  } finally {$key.Dispose()}
  $accepted=$false;$errorText=''
- try { $legacy=Get-LegacyInstall;$accepted=($legacy.Root -ieq $root) } catch {$errorText=$_.Exception.Message}
+ try { $legacy=Get-LegacyInstall;$accepted=($legacy.Root -ieq $root) } catch {
+  $errorText=$_.Exception.Message
+  $reason=switch($Name) {
+   'other uninstaller index' {'numbered-other'}
+   'different root' {'expected-name'}
+   'command arguments' {'invalid-command'}
+   'unexpected file' {'other'}
+  }
+  if($reason){
+   if($errorText -ne 'Unknown Flutter uninstall layout.'){throw}
+   Write-Output "$Name rejected at line $($_.InvocationInfo.ScriptLineNumber)"
+   $script:captured=$null
+   Complete-InstallerDiagnostic 'failure' 'not_needed' $errorText 10 $_.Exception.Data['installerFile']
+   $line=($script:captured.log -split "`n")[0]
+   if(!$line.StartsWith('[installer-file] ') -or $line.Contains($root) -or $line.Contains('private.exe')){throw 'Missing or unsafe layout diagnostic'}
+   $data=$line.Substring('[installer-file] '.Length)|ConvertFrom-Json
+   if($data.operation -ne 'legacy-uninstall' -or $data.kind -ne $reason -or $data.hive -ne 'CurrentUser' -or $data.view -ne 'Registry64'){throw 'Wrong layout diagnostic'}
+   if($reason -ne 'invalid-command' -and $data.sameDirectory -ne ($Name -ne 'different root')){throw 'Wrong directory classification'}
+   Write-Output $line
+  }
+ }
  $script:count++
  if($accepted -ne $Expected){$script:failures+=($Name+': '+$errorText);Write-Output ('FAIL '+$Name+': '+$errorText)}
  else {Write-Output ('PASS '+$Name)}
@@ -39,6 +64,7 @@ try {
  Check-Layout 'case insensitive long path' $root $file.ToUpperInvariant() $true
  Check-Layout 'unquoted long path' $root $file $true
  Check-Layout 'other uninstaller index' $root (Join-Path $root 'unins001.exe') $false
+ Check-Layout 'unexpected file' $root (Join-Path $root 'private.exe') $false
  Check-Layout 'different root' $root (Join-Path $env:TEMP 'unins000.exe') $false
  Check-Layout 'command arguments' $root ('"'+$file+'" /SILENT') $false
  Check-Layout 'command chaining' $root ('"'+$file+'" & calc.exe') $false

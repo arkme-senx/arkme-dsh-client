@@ -180,6 +180,18 @@ function Get-LegacyRegistryLocations {
   [pscustomobject]@{Hive=[Microsoft.Win32.RegistryHive]::LocalMachine;View=[Microsoft.Win32.RegistryView]::Registry64}
   [pscustomobject]@{Hive=[Microsoft.Win32.RegistryHive]::LocalMachine;View=[Microsoft.Win32.RegistryView]::Registry32}
 }
+function Stop-LegacyLayoutMismatch($Location,[string]$Root,[string]$Path) {
+  $failure=[InvalidOperationException]::new('Unknown Flutter uninstall layout.')
+  # Only report categories. Registry command lines and paths can contain private data.
+  $context=[ordered]@{operation='legacy-uninstall';hive=[string]$Location.Hive;view=[string]$Location.View;kind='invalid-command'}
+  if ($Path) {
+    $name=[IO.Path]::GetFileName($Path)
+    $context.kind=if ($name -ieq 'unins000.exe') {'expected-name'} elseif ($name -match '^unins[0-9]{3}\.exe$') {'numbered-other'} else {'other'}
+    $context.sameDirectory=([IO.Path]::GetDirectoryName($Path) -ieq $Root.TrimEnd('\'))
+  }
+  $failure.Data['installerFile']=$context
+  throw $failure
+}
 function Get-LegacyInstall {
   $found = @()
   foreach ($location in @(Get-LegacyRegistryLocations)) {
@@ -196,10 +208,10 @@ function Get-LegacyInstall {
           # Compare canonical filesystem paths on both sides. InstallLocation may
           # already have been expanded from an 8.3 alias by Assert-LocalPath.
           # This is a path-only registration check: never execute or accept args.
-          if ($uninstall -notmatch '\A(?:"([^"\r\n]+)"|([^"\r\n]+))\z') { throw 'Unknown Flutter uninstall layout.' }
+          if ($uninstall -notmatch '\A(?:"([^"\r\n]+)"|([^"\r\n]+))\z') { Stop-LegacyLayoutMismatch $location $root $null }
           $uninstallPath=if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
           $uninstallPath=Assert-LocalPath $uninstallPath
-          if ($uninstallPath -ine (Join-Path $root 'unins000.exe')) { throw 'Unknown Flutter uninstall layout.' }
+          if ($uninstallPath -ine (Join-Path $root 'unins000.exe')) { Stop-LegacyLayoutMismatch $location $root $uninstallPath }
           $found += [pscustomobject]@{ Root=$root; Hive=$hive; View=$view; Version=[string]$key.GetValue('DisplayVersion'); Scope=$(if ($hive -eq 'LocalMachine') {'all'} else {'current'}) }
         } finally { $key.Dispose() }
       } finally { $base.Dispose() }
