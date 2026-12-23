@@ -76,6 +76,8 @@ export interface MiniAppWindowBoundsRequest {
   maximized?: boolean;
 }
 
+export type MiniAppTeamScene = "family" | "company" | "class" | "circle";
+
 export interface MiniAppWindowTarget {
   accountKey: string;
   windowKey: string;
@@ -87,6 +89,9 @@ export interface MiniAppWindowTarget {
   initialBounds?: MiniAppWindowBoundsRequest;
   preferredChrome?: MiniAppWindowPreferredChrome;
   resolvedChrome?: MiniAppWindowResolvedChrome;
+  teamLabel?: string;
+  teamScene?: MiniAppTeamScene;
+  teamAccentColor?: string;
 }
 
 export interface MiniAppWindowClosedPayload {
@@ -276,6 +281,20 @@ function validateTarget(value: unknown): MiniAppWindowTarget {
   }
   if (raw.preferredChrome === "unified-v1") {
     target.preferredChrome = "unified-v1";
+  }
+  if (typeof raw.teamLabel === "string") {
+    const cleaned = raw.teamLabel.replace(/[\u0000-\u001F\u007F\u200B-\u200F\u2028\u2029\u202A-\u202E\uFEFF]/g, "").trim();
+    const label = Array.from(cleaned).slice(0, 48).join("");
+    if (label) target.teamLabel = label;
+  }
+  if (typeof raw.teamScene === "string") {
+    const scene = raw.teamScene.trim().toLowerCase();
+    if (scene === "family" || scene === "company" || scene === "class" || scene === "circle") {
+      target.teamScene = scene;
+    }
+  }
+  if (typeof raw.teamAccentColor === "string" && /^#[0-9a-fA-F]{6}$/.test(raw.teamAccentColor.trim())) {
+    target.teamAccentColor = raw.teamAccentColor.trim();
   }
   return target;
 }
