@@ -504,4 +504,46 @@ describe("MiniAppWindows", () => {
     );
     expect(manager.context(1)?.preferredChrome).toBeUndefined();
   });
+
+  it("sanitizes optional teamLabel, teamScene and teamAccentColor on window target", async () => {
+    const { manager } = setup();
+    await manager.open(makeTarget({
+      sessionId: "s-fam",
+      extensionId: "mp-fam",
+      windowKey: "cloud:prod:11:mp-fam:id:1|",
+      teamLabel: "  我们家  ",
+      teamScene: "FAMILY" as unknown as "family",
+      teamAccentColor: "#D97706",
+    }));
+    expect(manager.context(1)).toMatchObject({
+      teamLabel: "我们家",
+      teamScene: "family",
+      teamAccentColor: "#D97706",
+    });
+
+    await manager.open(makeTarget({
+      sessionId: "s-bad",
+      extensionId: "mp-bad",
+      windowKey: "cloud:prod:11:mp-bad:id:2|",
+      teamLabel: "   \u200B\u202E  ",
+      teamScene: "invalid-scene" as unknown as "family",
+      teamAccentColor: "javascript:red",
+    }));
+    expect(manager.context(2)?.teamLabel).toBeUndefined();
+    expect(manager.context(2)?.teamScene).toBeUndefined();
+    expect(manager.context(2)?.teamAccentColor).toBeUndefined();
+
+    const longEmoji = `${"家".repeat(47)}🏠🎉`;
+    await manager.open(makeTarget({
+      sessionId: "s-emoji",
+      extensionId: "mp-emoji",
+      windowKey: "cloud:prod:11:mp-emoji:id:3|",
+      teamLabel: longEmoji,
+      teamAccentColor: " #d97706 ",
+    }));
+    const ctx3 = manager.context(3);
+    expect(Array.from(ctx3?.teamLabel ?? "").length).toBe(48);
+    expect(ctx3?.teamLabel).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+    expect(ctx3?.teamAccentColor).toBe("#d97706");
+  });
 });
