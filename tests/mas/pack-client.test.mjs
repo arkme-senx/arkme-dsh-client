@@ -13,10 +13,12 @@ it('creates website-compatible ASAR paths and replaces stale unpacked output',as
   await writeFile(path.join(root,'app.asar.unpacked/dist/preload.cjs'),'stale');
   await writeFile(path.join(root,'app/package.json'),'{}');
   await writeFile(path.join(root,'app/dist/preload.cjs'),'module.exports = {};');
+  await writeFile(path.join(root,'app/dist/call-preload.cjs'),'module.exports = { call: true };');
   await writeFile(path.join(root,'app/dist/harness-process-lifetime.js'),'export {};');
   await writeFile(path.join(root,'app/node_modules/example/index.js'),'module.exports=1;');
   await packClient(root);
   expect(await readFile(path.join(root,'app.asar.unpacked/dist/preload.cjs'),'utf8')).toBe('module.exports = {};');
+  expect(await readFile(path.join(root,'app.asar.unpacked/dist/call-preload.cjs'),'utf8')).toBe('module.exports = { call: true };');
   expect(extractFile(path.join(root,'app.asar'),'node_modules/example/index.js').toString()).toBe('module.exports=1;');
   expect(statFile(path.join(root,'app.asar'),'node_modules/example',false).link).toBeUndefined();
  }finally{await rm(root,{recursive:true,force:true});}

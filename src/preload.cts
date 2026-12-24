@@ -1306,17 +1306,22 @@ contextBridge.exposeInMainWorld('arkmeScreenshotShortcut', Object.freeze({
 }));
 
 if (window.top === window && (process.platform === 'darwin' || process.platform === 'win32')) {
-  contextBridge.exposeInMainWorld('arkmeCallWindow', {
+  contextBridge.exposeInMainWorld('arkmeCallWindow', Object.freeze({
     sync: (id: string, basePath: string, visible: boolean, compact: boolean, fullscreen: boolean, error: string) =>
       ipcRenderer.send('arkme-call:sync', id, basePath, visible, compact, fullscreen, error),
     release: (id: string) => ipcRenderer.send('arkme-call:release', id),
     command: (id: string, type: string, payload: unknown) => ipcRenderer.send('arkme-call:command', id, type, payload),
+    requestMediaPermissions: (request: { camera?: boolean; microphone?: boolean }) =>
+      ipcRenderer.invoke('arkme-call:request-media-permissions', {
+        camera: request?.camera === true,
+        microphone: request?.microphone === true,
+      }),
     listen: (callback: (id: string, event: string, value: string) => void) => {
       const listener = (_: Electron.IpcRendererEvent, id: string, event: string, value: string) => callback(id, event, value);
       ipcRenderer.on('arkme-call:event', listener);
       return () => { ipcRenderer.removeListener('arkme-call:event', listener); };
     }
-  });
+  }));
 }
 
 // Scoped desktop DSH engine lifecycle bridge for Upright Shell architecture.

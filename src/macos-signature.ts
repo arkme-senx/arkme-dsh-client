@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/desktop-video-call-resilience.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 export interface MacCodeSigningDetails {
   identifier: string;
   teamIdentifier: string;
@@ -14,7 +15,8 @@ const requiredRuntimeEntitlements = [
   "com.apple.security.cs.allow-jit",
   "com.apple.security.cs.allow-unsigned-executable-memory",
   "com.apple.security.cs.disable-library-validation",
-  "com.apple.security.device.audio-input"
+  "com.apple.security.device.audio-input",
+  "com.apple.security.device.camera"
 ] as const;
 
 export function validateMacCodeSigningDetails(output: string, expected: {
@@ -76,6 +78,18 @@ export function validateMacLocationUsageDescriptions(values: {
 }): void {
   if (values.location.trim() === "" || values.whenInUse.trim() === "") {
     throw new Error("Signed Harness requires non-empty macOS location usage descriptions");
+  }
+}
+
+export function validateMacMediaUsageDescriptions(values: {
+  camera: string;
+  microphone: string;
+}): void {
+  if (values.microphone.trim() === "") {
+    throw new Error("Signed Harness requires a non-empty macOS microphone usage description");
+  }
+  if (values.camera.trim() === "") {
+    throw new Error("Signed Harness requires a non-empty macOS camera usage description");
   }
 }
 

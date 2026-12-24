@@ -1,6 +1,26 @@
-import { BrowserWindow, ipcMain, WebContentsView, type Rectangle, type WebContents } from 'electron';
+// PARITY_SPEC: docs/feature-parity/desktop-video-call-resilience.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
+import { BrowserWindow, ipcMain, systemPreferences, WebContentsView, type Rectangle, type WebContents } from 'electron';
 
 const callBackground = '#101216';
+
+export interface NativeMediaPermissionsRequest {
+  camera?: boolean;
+  microphone?: boolean;
+}
+
+export interface NativeMediaPermissionsResponse {
+  supported: boolean;
+  platform: NodeJS.Platform;
+  cameraStatus?: string;
+  microphoneStatus?: string;
+  cameraGranted?: boolean;
+  microphoneGranted?: boolean;
+}
+
+export interface MacMediaAccessAdapter {
+  getMediaAccessStatus(mediaType: 'camera' | 'microphone'): string;
+  askForMediaAccess(mediaType: 'camera' | 'microphone'): Promise<boolean>;
+}
 
 interface CallSession {
   id: string;
@@ -14,24 +34,128 @@ interface CallSession {
   error: string;
 }
 
+function sanitizeCallConsoleMessage(value: string, maxLength = 1_000): string {
+  const bounded = value.length > 4_096 ? value.slice(0, 4_096) : value;
+  return bounded
+    .replace(/data:image\/[a-zA-Z0-9.+-]+(?:;[^;,\s"'}\]]*)*,[^\s"'}\]]+/gi, '[redacted-data-url]')
+    .replace(/(["']authorization["']\s*:\s*["'])(?!\[redacted\])(?:\\.|[^"'\r\n])*(["'])/gi, '$1[redacted]$2')
+    .replace(/\bAuthorization\s*[:=]\s*(?!\[redacted\])(?:[A-Za-z][A-Za-z0-9._-]{0,24}\s+)?(?:[A-Za-z0-9_.-]+=(?:"[^"\r\n]*"|[^\s,}\]\r\n]+)(?:\s*,\s*[A-Za-z0-9_.-]+=(?:"[^"\r\n]*"|[^\s,}\]\r\n]+))*|[^\s"'&,}\]\r\n]+)/gi, 'Authorization: [redacted]')
+    .replace(/\bBearer\s+(?!\[redacted\])[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]')
+    .replace(/([?&](?:userSig|access_?token|refresh_?token|token|secret|password|credential|sig)=)(?!\[redacted\])[^&#\s"'}\]]+/gi, '$1[redacted]')
+    .replace(/(["']?(?:userSig|access_?token|refresh_?token|token|secret|password|credential|authorization)["']?\s*[:=]\s*["']?)(?:[A-Za-z][A-Za-z0-9._-]{0,24}\s+)?(?!\[redacted\])[^"',}\s&\]]+/gi, '$1[redacted]')
+    .slice(0, maxLength);
+}
+
+function sanitizeSourceUrl(sourceId: string): string {
+  if (!sourceId) return '';
+  if (/^data:/i.test(sourceId)) return '[redacted-source]';
+  try {
+    const parsed = new URL(sourceId);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return `${parsed.origin}${parsed.pathname}`.slice(0, 256);
+    }
+    if (parsed.protocol === 'file:') {
+      return `file://${parsed.pathname}`.slice(0, 256);
+    }
+    return '[redacted-source]';
+  } catch {
+    const stripped = sourceId.split(/[?#]/, 1)[0] ?? '';
+    return sanitizeCallConsoleMessage(stripped, 256);
+  }
+}
+
+export async function resolveNativeCallMediaPermissions(
+  request: NativeMediaPermissionsRequest,
+  options: {
+    platform?: NodeJS.Platform;
+    mediaAccess?: MacMediaAccessAdapter;
+    isStillTrusted?: () => boolean;
+  } = {},
+): Promise<NativeMediaPermissionsResponse> {
+  const platform = options.platform ?? process.platform;
+  if (platform !== 'darwin') {
+    return { supported: false, platform };
+  }
+  const stillTrusted = () => options.isStillTrusted ? options.isStillTrusted() : true;
+  if (!stillTrusted()) {
+    return { supported: false, platform };
+  }
+  const mediaAccess: MacMediaAccessAdapter = options.mediaAccess ?? systemPreferences;
+  const resolveKind = async (kind: 'camera' | 'microphone', requested: boolean): Promise<{ status: string; granted: boolean; aborted?: boolean }> => {
+    if (!requested) {
+      return { status: 'not-requested', granted: true };
+    }
+    if (!stillTrusted()) {
+      return { status: 'aborted', granted: false, aborted: true };
+    }
+    let status = mediaAccess.getMediaAccessStatus(kind);
+    if (status === 'not-determined') {
+      if (!stillTrusted()) {
+        return { status: 'aborted', granted: false, aborted: true };
+      }
+      try {
+        await mediaAccess.askForMediaAccess(kind);
+      } catch {
+        // Fall through to re-read status from systemPreferences.
+      }
+      if (!stillTrusted()) {
+        return { status: 'aborted', granted: false, aborted: true };
+      }
+      status = mediaAccess.getMediaAccessStatus(kind);
+    }
+    return { status, granted: status === 'granted' };
+  };
+  // Prompt sequentially so macOS TCC permission alerts never collide on screen.
+  const microphone = await resolveKind('microphone', request.microphone === true);
+  if (microphone.aborted || !stillTrusted()) {
+    return { supported: false, platform };
+  }
+  const camera = await resolveKind('camera', request.camera === true);
+  if (camera.aborted || !stillTrusted()) {
+    return { supported: false, platform };
+  }
+  return {
+    supported: true,
+    platform,
+    microphoneStatus: microphone.status,
+    microphoneGranted: microphone.granted,
+    cameraStatus: camera.status,
+    cameraGranted: camera.granted,
+  };
+}
+
 // The receiver needs a live SDK document, but no native window until a call is visible.
 // Attach that same view for incoming calls so its pending SDK invitation survives.
 export function installCallWindow(options: {
   main: () => BrowserWindow | null;
   origin: () => string | null;
   preload: string;
+  onDiagnostic?: (message: string, details?: unknown) => void;
+  mediaAccess?: MacMediaAccessAdapter;
 }) {
   let active: CallSession | undefined;
-  const trusted = (event: Electron.IpcMainEvent) => {
+  let mediaPermissionQueue: Promise<void> = Promise.resolve();
+  let lifecycleGeneration = 0;
+  const trusted = (event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent, expectedOrigin?: string) => {
     const origin = options.origin();
-    return !!origin && event.sender === options.main()?.webContents && !!event.senderFrame &&
-      event.senderFrame === event.sender.mainFrame && event.senderFrame.url.startsWith(origin + '/');
+    const main = options.main();
+    return !!origin && (expectedOrigin === undefined || origin === expectedOrigin) &&
+      !!main && !main.isDestroyed() && event.sender === main.webContents &&
+      (!('isDestroyed' in event.sender) || typeof event.sender.isDestroyed !== 'function' || !event.sender.isDestroyed()) &&
+      !!event.senderFrame && event.senderFrame === event.sender.mainFrame &&
+      event.senderFrame.url.startsWith(origin + '/');
   };
+  function enqueueMediaPermissionTask<T>(task: () => Promise<T>): Promise<T> {
+    const next = mediaPermissionQueue.then(task, task);
+    mediaPermissionQueue = next.then(() => undefined, () => undefined);
+    return next;
+  }
   function notify(call: CallSession, kind: string, value = '') {
     const main = options.main();
     if (call === active && main && !main.isDestroyed()) main.webContents.send('arkme-call:event', call.id, kind, value);
   }
   function dispose() {
+    lifecycleGeneration += 1;
     const previous = active;
     active = undefined;
     if (!previous) return;
@@ -52,6 +176,25 @@ export function installCallWindow(options: {
     contents.on('will-navigate', event => event.preventDefault());
     contents.on('will-redirect', event => event.preventDefault());
     contents.on('will-attach-webview', event => event.preventDefault());
+    // Single-argument listener uses Electron 43 Event<WebContentsConsoleMessageEventParams> without deprecation warning.
+    contents.on('console-message', (event) => {
+      const details = event as unknown as { level?: string | number; message?: unknown; lineNumber?: unknown; sourceId?: unknown };
+      const level = details?.level;
+      const message = typeof details?.message === 'string' ? details.message : '';
+      if (!message) return;
+      const isErrorOrWarn = level === 'error' || level === 'warning' || (typeof level === 'number' && level >= 2);
+      const isCallDiag = message.includes('[DesktopCallDiag]') || message.includes('[DesktopCall]');
+      if (!isErrorOrWarn && !isCallDiag) return;
+      const line = typeof details?.lineNumber === 'number' ? details.lineNumber : 0;
+      const sourceId = typeof details?.sourceId === 'string' ? sanitizeSourceUrl(details.sourceId) : '';
+      options.onDiagnostic?.('call-window-console', {
+        callId: call.id,
+        level,
+        message: sanitizeCallConsoleMessage(message),
+        line,
+        sourceId,
+      });
+    });
     contents.on('before-input-event', (event, input) => {
       if (call.window?.isVisible() && input.type === 'keyDown' && input.key === 'Escape') {
         event.preventDefault();
@@ -102,6 +245,63 @@ export function installCallWindow(options: {
     }
   }
 
+  ipcMain.handle('arkme-call:request-media-permissions', async (event, rawRequest: unknown) => {
+    const initialOrigin = options.origin();
+    if (!initialOrigin || !trusted(event, initialOrigin)) {
+      return { supported: false, platform: process.platform };
+    }
+    const initialLifecycleGeneration = lifecycleGeneration;
+    const sender = event.sender;
+    let senderNavigatedOrGone = false;
+    const onDidStartNavigation = (_navEvent: unknown, _url: unknown, isInPlace: unknown, isMainFrame: unknown) => {
+      if (isMainFrame === true && isInPlace !== true) {
+        senderNavigatedOrGone = true;
+      }
+    };
+    const onSenderGone = () => {
+      senderNavigatedOrGone = true;
+    };
+    const attachable = sender as unknown as {
+      on?: (channel: string, listener: (...args: unknown[]) => void) => void;
+      removeListener?: (channel: string, listener: (...args: unknown[]) => void) => void;
+    };
+    attachable.on?.('did-start-navigation', onDidStartNavigation);
+    attachable.on?.('render-process-gone', onSenderGone);
+    attachable.on?.('destroyed', onSenderGone);
+
+    const request: NativeMediaPermissionsRequest = rawRequest !== null && typeof rawRequest === 'object'
+      ? {
+        camera: (rawRequest as { camera?: unknown }).camera === true,
+        microphone: (rawRequest as { microphone?: unknown }).microphone === true,
+      }
+      : { camera: false, microphone: false };
+    try {
+      return await enqueueMediaPermissionTask(async () => {
+        const checkTrusted = () => !senderNavigatedOrGone && lifecycleGeneration === initialLifecycleGeneration && trusted(event, initialOrigin);
+        if (!checkTrusted()) {
+          return { supported: false, platform: process.platform };
+        }
+        const result = await resolveNativeCallMediaPermissions(request, {
+          ...(options.mediaAccess ? { mediaAccess: options.mediaAccess } : {}),
+          isStillTrusted: checkTrusted,
+        });
+        options.onDiagnostic?.('call-window-media-permissions', {
+          supported: result.supported,
+          platform: result.platform,
+          cameraRequested: request.camera === true,
+          microphoneRequested: request.microphone === true,
+          cameraStatus: result.cameraStatus,
+          microphoneStatus: result.microphoneStatus,
+        });
+        return result;
+      });
+    } finally {
+      attachable.removeListener?.('did-start-navigation', onDidStartNavigation);
+      attachable.removeListener?.('render-process-gone', onSenderGone);
+      attachable.removeListener?.('destroyed', onSenderGone);
+    }
+  });
+
   ipcMain.on('arkme-call:sync', (event, id, basePath, visible, compact, fullscreen, error) => {
     const origin = options.origin();
     if (!trusted(event) || !origin || typeof basePath !== 'string' || !/^\/(?:[A-Za-z0-9_-]+\/)*call$/.test(basePath) || typeof id !== 'string' || !/^[\w-]{1,128}$/.test(id) ||
@@ -148,5 +348,8 @@ export function installCallWindow(options: {
   function isVisible(): boolean {
     return Boolean(active && (active.wantsVisible || active.window?.isVisible()));
   }
-  return { dispose, isVisible };
+  function isCallWebContents(id: number): boolean {
+    return Boolean(active && !active.view.webContents.isDestroyed() && active.view.webContents.id === id);
+  }
+  return { dispose, isVisible, isCallWebContents };
 }
