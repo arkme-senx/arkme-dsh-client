@@ -4384,6 +4384,7 @@ const callWindow = installCallWindow({
   main: () => mainWindow,
   origin: () => activeHarnessOrigin,
   preload: path.join(path.dirname(resolveArkmePreloadPath(moduleDirectory, app.isPackaged, process.resourcesPath)), 'call-preload.cjs'),
+  onDiagnostic: logDiagnostic,
 });
 
 const conversationWindows = installConversationWindowIpc({
@@ -4705,6 +4706,7 @@ function createMainWindow(): void {
   }
   installHarnessPermissionPolicy(mainWindow.webContents.session, {
     isLocationWebContents: id => longArticleWindows.isActive(id) && longArticleWindows.context(id)?.surface === "location",
+    isMediaWebContents: id => callWindow.isCallWebContents(id) || conversationWindows.isActive(id) || arkoQuickWindow.isActive(id),
     isDeviceLocked: () => desktopDeviceLock?.protected === true,
     getActiveHarnessOrigin: () => activeHarnessOrigin,
     getMainWebContentsId: () => {

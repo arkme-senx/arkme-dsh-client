@@ -7,8 +7,8 @@ export async function packClient(resources) {
  await rm(path.join(resources,'app.asar'),{force:true});
  await rm(path.join(resources,'app.asar.unpacked'),{recursive:true,force:true});
  await createPackageWithOptions(source,path.join(resources,'app.asar'),{
-  unpack:'**/{preload.cjs,harness-process-lifetime.js,*.node,*.dylib}'
+  unpack:'**/{preload.cjs,call-preload.cjs,harness-process-lifetime.js,*.node,*.dylib}'
  });
- for(const file of ['dist/preload.cjs','dist/harness-process-lifetime.js']) await access(path.join(resources,'app.asar.unpacked',file));
+ for(const file of ['dist/preload.cjs','dist/call-preload.cjs','dist/harness-process-lifetime.js']) await access(path.join(resources,'app.asar.unpacked',file));
  await rm(source,{recursive:true});
 }

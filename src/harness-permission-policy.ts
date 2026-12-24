@@ -1,3 +1,4 @@
+// PARITY_SPEC: docs/feature-parity/desktop-video-call-resilience.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
 import type { Session } from "electron";
 
 export interface HarnessGeolocationPermissionInput {
@@ -11,11 +12,24 @@ export interface HarnessGeolocationPermissionInput {
   requestingWebContentsUrl: string | undefined;
 }
 
+export interface HarnessMediaPermissionInput {
+  activeHarnessOrigin: string | null;
+  embeddingOrigin: string | undefined;
+  isMainFrame: boolean;
+  mainWebContentsId: number | null;
+  isAllowedMediaWebContents: boolean;
+  requestingOrigin: string | undefined;
+  securityOrigin?: string | undefined;
+  requestingUrl: string | undefined;
+  requestingWebContentsId: number | null;
+  requestingWebContentsUrl: string | undefined;
+}
+
 export interface HarnessPermissionDiagnostic {
   allowed: boolean;
   embeddingOrigin: string | null;
   isMainFrame: boolean;
-  permission: "geolocation";
+  permission: "geolocation" | "media";
   phase: "check" | "request";
   requestingOrigin: string | null;
   webContentsMatches: boolean;
@@ -25,6 +39,7 @@ export interface HarnessPermissionPolicyContext {
   getActiveHarnessOrigin: () => string | null;
   getMainWebContentsId: () => number | null;
   isLocationWebContents?: (id: number) => boolean;
+  isMediaWebContents?: (id: number) => boolean;
   isDeviceLocked?: () => boolean;
   diagnostic?: (details: HarnessPermissionDiagnostic) => void;
 }
@@ -98,6 +113,28 @@ export function shouldAllowHarnessGeolocation(input: HarnessGeolocationPermissio
   return requestSources.every(value => parseRequestOrigin(value) === activeHarnessOrigin);
 }
 
+export function shouldAllowHarnessMedia(input: HarnessMediaPermissionInput): boolean {
+  const activeHarnessOrigin = parseLocalHarnessOrigin(input.activeHarnessOrigin);
+  if (activeHarnessOrigin === null) return false;
+  if (input.requestingWebContentsId === null) return false;
+
+  const isMainWindow = input.mainWebContentsId !== null && input.requestingWebContentsId === input.mainWebContentsId;
+  const webContentsAllowed = isMainWindow || (input.isMainFrame && input.isAllowedMediaWebContents);
+  if (!webContentsAllowed) return false;
+
+  if (
+    input.requestingWebContentsUrl === undefined
+    || parseRequestOrigin(input.requestingWebContentsUrl) !== activeHarnessOrigin
+  ) {
+    return false;
+  }
+
+  const requestSources = [input.requestingOrigin, input.securityOrigin, input.requestingUrl, input.embeddingOrigin]
+    .filter((value): value is string => value !== undefined);
+  if (requestSources.length === 0) return false;
+  return requestSources.every(value => parseRequestOrigin(value) === activeHarnessOrigin);
+}
+
 function emitDiagnostic(
   context: HarnessPermissionPolicyContext,
   details: HarnessPermissionDiagnostic
@@ -115,6 +152,38 @@ export function installHarnessPermissionPolicy(
 ): void {
   permissionSession.setPermissionCheckHandler((webContents, permission, requestingOrigin, details) => {
     if (permission === "notifications" && context.isDeviceLocked?.()) return false;
+    if (permission === "media") {
+      const requestingWebContentsId = webContents?.id ?? null;
+      const mainWebContentsId = context.getMainWebContentsId();
+      const isAllowedMediaWebContents = requestingWebContentsId !== null
+        && (context.isMediaWebContents?.(requestingWebContentsId) === true);
+      const securityOrigin = (details as { securityOrigin?: string }).securityOrigin;
+      const allowed = shouldAllowHarnessMedia({
+        activeHarnessOrigin: context.getActiveHarnessOrigin(),
+        embeddingOrigin: details.embeddingOrigin,
+        isMainFrame: details.isMainFrame,
+        mainWebContentsId,
+        isAllowedMediaWebContents,
+        requestingOrigin,
+        securityOrigin,
+        requestingUrl: details.requestingUrl,
+        requestingWebContentsId,
+        requestingWebContentsUrl: webContents === null || webContents.isDestroyed()
+          ? undefined
+          : webContents.getURL()
+      });
+      emitDiagnostic(context, {
+        allowed,
+        embeddingOrigin: diagnosticRequestOrigin(details.embeddingOrigin, undefined),
+        isMainFrame: details.isMainFrame,
+        permission: "media",
+        phase: "check",
+        requestingOrigin: diagnosticRequestOrigin(details.requestingUrl, securityOrigin ?? requestingOrigin),
+        webContentsMatches: requestingWebContentsId !== null
+          && (requestingWebContentsId === mainWebContentsId || isAllowedMediaWebContents)
+      });
+      return allowed;
+    }
     if (permission !== "geolocation") return permission !== "deprecated-sync-clipboard-read";
 
     const requestingWebContentsId = webContents?.id ?? null;
@@ -147,6 +216,35 @@ export function installHarnessPermissionPolicy(
 
   permissionSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
     if (permission === "notifications" && context.isDeviceLocked?.()) { callback(false); return; }
+    if (permission === "media") {
+      const requestingWebContentsId = webContents.id;
+      const mainWebContentsId = context.getMainWebContentsId();
+      const isAllowedMediaWebContents = context.isMediaWebContents?.(requestingWebContentsId) === true;
+      const securityOrigin = (details as { securityOrigin?: string }).securityOrigin;
+      const allowed = shouldAllowHarnessMedia({
+        activeHarnessOrigin: context.getActiveHarnessOrigin(),
+        embeddingOrigin: undefined,
+        isMainFrame: details.isMainFrame,
+        mainWebContentsId,
+        isAllowedMediaWebContents,
+        requestingOrigin: undefined,
+        securityOrigin,
+        requestingUrl: details.requestingUrl,
+        requestingWebContentsId,
+        requestingWebContentsUrl: webContents.isDestroyed() ? undefined : webContents.getURL()
+      });
+      emitDiagnostic(context, {
+        allowed,
+        embeddingOrigin: null,
+        isMainFrame: details.isMainFrame,
+        permission: "media",
+        phase: "request",
+        requestingOrigin: diagnosticRequestOrigin(details.requestingUrl, securityOrigin),
+        webContentsMatches: requestingWebContentsId === mainWebContentsId || isAllowedMediaWebContents
+      });
+      callback(allowed);
+      return;
+    }
     if (permission !== "geolocation") {
       callback(true);
       return;
