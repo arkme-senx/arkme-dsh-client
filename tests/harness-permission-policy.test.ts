@@ -3,7 +3,9 @@ import { describe, expect, test, vi } from "vitest";
 import {
   installHarnessPermissionPolicy,
   shouldAllowHarnessGeolocation,
-  type HarnessGeolocationPermissionInput
+  shouldAllowHarnessMedia,
+  type HarnessGeolocationPermissionInput,
+  type HarnessMediaPermissionInput
 } from "../src/harness-permission-policy.js";
 
 const harnessOrigin = "http://127.0.0.1:41234";
@@ -98,6 +100,7 @@ function installedPolicy(options: {
   activeHarnessOrigin?: string | null;
   locked?: () => boolean;
   locationWindow?: (id: number) => boolean;
+  mediaWindow?: (id: number) => boolean;
   currentUrl?: string;
   diagnostic?: Parameters<typeof installHarnessPermissionPolicy>[1]["diagnostic"];
 } = {}): {
@@ -126,6 +129,7 @@ function installedPolicy(options: {
       : options.activeHarnessOrigin,
     getMainWebContentsId: () => 7,
     ...(options.locationWindow ? { isLocationWebContents: options.locationWindow } : {}),
+    ...(options.mediaWindow ? { isMediaWebContents: options.mediaWindow } : {}),
     ...(options.locked === undefined ? {} : { isDeviceLocked: options.locked }),
     ...(options.diagnostic === undefined ? {} : { diagnostic: options.diagnostic })
   });
@@ -224,24 +228,121 @@ describe("installHarnessPermissionPolicy", () => {
     expect(callback).toHaveBeenCalledWith(false);
   });
 
-  test("preserves the previous default-grant behavior for non-geolocation permissions", () => {
+  test("preserves the previous default-grant behavior for non-geolocation/non-media permissions", () => {
     const diagnostic = vi.fn();
     const { check, request, webContents } = installedPolicy({ diagnostic });
 
+    expect(check(webContents, "fullscreen", "https://example.com", {
+      isMainFrame: false,
+      requestingUrl: "https://example.com/video"
+    })).toBe(true);
+    const callback = vi.fn();
+    request(webContents, "fullscreen", callback, {
+      isMainFrame: false,
+      requestingUrl: "https://example.com/video",
+      securityOrigin: "https://example.com"
+    });
+    expect(callback).toHaveBeenCalledWith(true);
+    expect(diagnostic).not.toHaveBeenCalled();
+  });
+
+  test("scopes media permissions to the active Harness origin and trusted WebContents", () => {
+    const diagnostic = vi.fn();
+    let callWindowActive = true;
+    const { check, request, webContents } = installedPolicy({
+      diagnostic,
+      mediaWindow: id => callWindowActive && id === 11
+    });
+
+    // Main window + same-origin subframe allowed
+    expect(check(webContents, "media", harnessOrigin, {
+      isMainFrame: true,
+      mediaType: "video",
+      requestingUrl: `${harnessOrigin}/chat/private/21`
+    })).toBe(true);
+    expect(check(webContents, "media", harnessOrigin, {
+      embeddingOrigin: harnessOrigin,
+      isMainFrame: false,
+      mediaType: "audio",
+      requestingUrl: `${harnessOrigin}/arkme-self/api/call/index.html`
+    })).toBe(true);
+
+    // Registered call/conversation/quick top-frame allowed
+    const callContents = {
+      getURL: () => `${harnessOrigin}/arkme-self/api/call/index.html`,
+      id: 11,
+      isDestroyed: () => false
+    } as unknown as WebContents;
+    expect(check(callContents, "media", harnessOrigin, {
+      isMainFrame: true,
+      mediaType: "video",
+      requestingUrl: `${harnessOrigin}/arkme-self/api/call/index.html`
+    })).toBe(true);
+    const callCallback = vi.fn();
+    request(callContents, "media", callCallback, {
+      isMainFrame: true,
+      mediaTypes: ["audio", "video"],
+      requestingUrl: `${harnessOrigin}/arkme-self/api/call/index.html`,
+      securityOrigin: harnessOrigin
+    });
+    expect(callCallback).toHaveBeenCalledWith(true);
+
+    // External origin, cross-origin subframe, other port, unknown WebContents, and inactive call window DENIED
     expect(check(webContents, "media", "https://example.com", {
       isMainFrame: false,
       mediaType: "video",
       requestingUrl: "https://example.com/camera"
-    })).toBe(true);
-    const callback = vi.fn();
-    request(webContents, "media", callback, {
+    })).toBe(false);
+    const externalCallback = vi.fn();
+    request(webContents, "media", externalCallback, {
       isMainFrame: false,
       mediaTypes: ["audio", "video"],
       requestingUrl: "https://example.com/camera",
       securityOrigin: "https://example.com"
     });
-    expect(callback).toHaveBeenCalledWith(true);
-    expect(diagnostic).not.toHaveBeenCalled();
+    expect(externalCallback).toHaveBeenCalledWith(false);
+    expect(check(callContents, "media", harnessOrigin, {
+      isMainFrame: false,
+      requestingUrl: `${harnessOrigin}/embed`
+    })).toBe(false);
+    expect(check(webContents, "media", "http://127.0.0.1:49999", {
+      isMainFrame: true,
+      requestingUrl: "http://127.0.0.1:49999/chat"
+    })).toBe(false);
+    // Even if requestingOrigin and requestingUrl match Harness, mismatched Electron securityOrigin MUST be denied!
+    expect(check(webContents, "media", harnessOrigin, {
+      isMainFrame: true,
+      mediaType: "video",
+      requestingUrl: `${harnessOrigin}/chat/private/21`,
+      securityOrigin: "https://evil.example"
+    })).toBe(false);
+    const untrustedContents = {
+      getURL: () => `${harnessOrigin}/chat/private/1`,
+      id: 99,
+      isDestroyed: () => false
+    } as unknown as WebContents;
+    expect(check(untrustedContents, "media", harnessOrigin, {
+      isMainFrame: true,
+      requestingUrl: `${harnessOrigin}/chat/private/1`
+    })).toBe(false);
+    callWindowActive = false;
+    expect(check(callContents, "media", harnessOrigin, {
+      isMainFrame: true,
+      requestingUrl: `${harnessOrigin}/arkme-self/api/call/index.html`
+    })).toBe(false);
+
+    expect(shouldAllowHarnessMedia({
+      activeHarnessOrigin: null,
+      embeddingOrigin: undefined,
+      isMainFrame: true,
+      mainWebContentsId: 7,
+      isAllowedMediaWebContents: true,
+      requestingOrigin: harnessOrigin,
+      requestingUrl: `${harnessOrigin}/chat`,
+      requestingWebContentsId: 7,
+      requestingWebContentsUrl: `${harnessOrigin}/chat`
+    } satisfies HarnessMediaPermissionInput)).toBe(false);
+    expect(diagnostic).toHaveBeenCalledWith(expect.objectContaining({ permission: "media", allowed: false }));
   });
 
   test("preserves Electron's denied deprecated synchronous clipboard check", () => {

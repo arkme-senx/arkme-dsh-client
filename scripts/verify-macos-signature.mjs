@@ -9,7 +9,8 @@ import {
   validateMacHelperIdentifiers,
   validateMacHelperProcessEntitlements,
   validateMacLocationUsageDescriptions,
-  validateMacMainProcessEntitlements
+  validateMacMainProcessEntitlements,
+  validateMacMediaUsageDescriptions
 } from "../dist/macos-signature.js";
 
 const { values, positionals } = parseArgs({
@@ -97,9 +98,10 @@ validateMacMainProcessEntitlements(
 );
 
 const infoPlist = path.join(appPath, "Contents", "Info.plist");
-if (readPlistString(infoPlist, "NSMicrophoneUsageDescription").trim() === "") {
-  throw new Error("Signed Harness requires a non-empty macOS microphone usage description");
-}
+validateMacMediaUsageDescriptions({
+  camera: readPlistString(infoPlist, "NSCameraUsageDescription"),
+  microphone: readPlistString(infoPlist, "NSMicrophoneUsageDescription")
+});
 validateMacLocationUsageDescriptions({
   location: readPlistString(infoPlist, "NSLocationUsageDescription"),
   whenInUse: readPlistString(infoPlist, "NSLocationWhenInUseUsageDescription")
@@ -117,7 +119,7 @@ for (const [tool, args] of [
 }
 console.log(
   `Verified signed Harness ${details.identifier} `
-  + `(TeamIdentifier=${details.teamIdentifier}, CoreLocation=enabled, Microphone=enabled, notification-permission=enabled)`
+  + `(TeamIdentifier=${details.teamIdentifier}, CoreLocation=enabled, Camera=enabled, Microphone=enabled, notification-permission=enabled)`
 );
 
 function readPlistString(plistPath, key) {

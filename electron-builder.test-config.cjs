@@ -18,6 +18,8 @@ module.exports = {
     extendInfo: {
       ...(build.mac?.extendInfo ?? {}),
       CFBundleExecutable: "arkme Test",
+      NSCameraUsageDescription: "Arkme 需要访问摄像头，用于视频通话。",
+      NSMicrophoneUsageDescription: "Arkme 需要访问麦克风，用于语音通话、视频通话和录音。",
       NSLocationUsageDescription: "Arkme 仅在你开启位置记录后，将当前位置写入你发送的快记快照。",
       NSLocationWhenInUseUsageDescription: "Arkme 仅在你开启位置记录后，将当前位置写入你发送的快记快照。"
     }

@@ -167,6 +167,8 @@ describe("application manifest", () => {
       CFBundleExecutable: "arkme",
       CFBundleDevelopmentRegion: "en",
       CFBundleLocalizations: ["en", "zh-Hans", "zh-Hant"],
+      NSCameraUsageDescription: "即我需要访问摄像头，用于视频通话。",
+      NSMicrophoneUsageDescription: "即我需要访问麦克风，用于语音通话、视频通话和录音。",
       NSLocationUsageDescription: expected,
       NSLocationWhenInUseUsageDescription: expected
     });
@@ -177,6 +179,8 @@ describe("application manifest", () => {
       CFBundleExecutable: "arkme Test",
       CFBundleDevelopmentRegion: "en",
       CFBundleLocalizations: ["en", "zh-Hans", "zh-Hant"],
+      NSCameraUsageDescription: "Arkme 需要访问摄像头，用于视频通话。",
+      NSMicrophoneUsageDescription: "Arkme 需要访问麦克风，用于语音通话、视频通话和录音。",
       NSLocationUsageDescription: "Arkme 仅在你开启位置记录后，将当前位置写入你发送的快记快照。",
       NSLocationWhenInUseUsageDescription: "Arkme 仅在你开启位置记录后，将当前位置写入你发送的快记快照。"
     });
@@ -191,15 +195,28 @@ describe("application manifest", () => {
       "com.apple.security.cs.allow-unsigned-executable-memory",
       "com.apple.security.cs.disable-library-validation",
       "com.apple.security.device.audio-input",
+      "com.apple.security.device.camera",
       "com.apple.security.personal-information.location"
     ]) {
       expect(entitlements).toContain(`<key>${key}</key>\n  <true/>`);
     }
     const inherited = await readFile(path.join(projectRoot, manifest.build.mac.entitlementsInherit!), "utf8");
-    for (const key of ["com.apple.security.cs.allow-jit", "com.apple.security.cs.allow-unsigned-executable-memory", "com.apple.security.cs.disable-library-validation", "com.apple.security.device.audio-input"]) {
+    for (const key of [
+      "com.apple.security.cs.allow-jit",
+      "com.apple.security.cs.allow-unsigned-executable-memory",
+      "com.apple.security.cs.disable-library-validation",
+      "com.apple.security.device.audio-input",
+      "com.apple.security.device.camera"
+    ]) {
       expect(inherited).toContain(`<key>${key}</key>\n  <true/>`);
     }
     expect(inherited).not.toContain("com.apple.security.personal-information.location");
+    const masDevEntitlements = await readFile(
+      path.join(projectRoot, "build", "mas", "entitlements.dev.plist"),
+      "utf8"
+    );
+    expect(masDevEntitlements).toContain("<key>com.apple.security.device.camera</key><true/>");
+    expect(masDevEntitlements).toContain("<key>com.apple.security.device.audio-input</key><true/>");
   });
 
   test("pins the browser-process CoreLocation FFI as a production dependency", async () => {
