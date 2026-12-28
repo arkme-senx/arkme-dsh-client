@@ -1,5 +1,6 @@
 // PARITY_SPEC: docs/feature-parity/desktop-video-call-resilience.md (跨端对齐必读：产品红线、已下线项与实测避坑清单)
-import { BrowserWindow, ipcMain, systemPreferences, WebContentsView, type Rectangle, type WebContents } from 'electron';
+// PARITY_SPEC: docs/feature-parity/call-screen-keep-awake.md (跨端对齐必读：视频通话防息屏保活与纯语音听筒贴耳熄屏契约)
+import { BrowserWindow, ipcMain, powerSaveBlocker, systemPreferences, WebContentsView, type Rectangle, type WebContents } from 'electron';
 
 const callBackground = '#101216';
 
@@ -22,6 +23,25 @@ export interface MacMediaAccessAdapter {
   askForMediaAccess(mediaType: 'camera' | 'microphone'): Promise<boolean>;
 }
 
+export interface DisplaySleepBlockerAdapter {
+  start(type: 'prevent-app-suspension' | 'prevent-display-sleep'): number;
+  stop(id: number): void;
+  isStarted(id: number): boolean;
+}
+
+type DesktopCallMediaKind = 'audio' | 'video' | 'unknown';
+
+const ACTIVE_CALL_EVENT_TYPES = new Set(['incoming', 'calling', 'begin']);
+const TERMINAL_CALL_EVENT_TYPES = new Set([
+  'end',
+  'user_reject',
+  'user_no_response',
+  'user_line_busy',
+  'not_connected',
+  'permission_denied',
+  'fatal_error',
+]);
+
 interface CallSession {
   id: string;
   view: WebContentsView;
@@ -32,6 +52,8 @@ interface CallSession {
   shellReady: boolean;
   wantsVisible: boolean;
   error: string;
+  mediaType: DesktopCallMediaKind;
+  callActive: boolean;
 }
 
 function sanitizeCallConsoleMessage(value: string, maxLength = 1_000): string {
@@ -132,10 +154,57 @@ export function installCallWindow(options: {
   preload: string;
   onDiagnostic?: (message: string, details?: unknown) => void;
   mediaAccess?: MacMediaAccessAdapter;
+  powerSaveBlocker?: DisplaySleepBlockerAdapter;
 }) {
   let active: CallSession | undefined;
   let mediaPermissionQueue: Promise<void> = Promise.resolve();
   let lifecycleGeneration = 0;
+  let displaySleepBlockerId: number | null = null;
+  const sleepBlocker: DisplaySleepBlockerAdapter = options.powerSaveBlocker ?? powerSaveBlocker;
+  function stopDisplaySleepBlocker() {
+    if (displaySleepBlockerId === null) return;
+    const id = displaySleepBlockerId;
+    displaySleepBlockerId = null;
+    try {
+      if (sleepBlocker.isStarted(id)) {
+        sleepBlocker.stop(id);
+      }
+    } catch {
+      // Best-effort cleanup during teardown.
+    }
+  }
+  function shouldBlockDisplaySleep(call: CallSession | undefined): boolean {
+    if (!call || !call.wantsVisible || !call.callActive || call.mediaType !== 'video') {
+      return false;
+    }
+    const win = call.window;
+    if (!win) return false;
+    if (typeof win.isDestroyed === 'function' && win.isDestroyed()) return false;
+    if (typeof win.isVisible === 'function' && !win.isVisible()) return false;
+    if (typeof win.isMinimized === 'function' && win.isMinimized()) return false;
+    return true;
+  }
+  function syncDisplaySleepBlocker() {
+    if (shouldBlockDisplaySleep(active)) {
+      if (displaySleepBlockerId === null || !sleepBlocker.isStarted(displaySleepBlockerId)) {
+        displaySleepBlockerId = sleepBlocker.start('prevent-display-sleep');
+      }
+    } else {
+      stopDisplaySleepBlocker();
+    }
+  }
+  function parseMediaKind(value: unknown): DesktopCallMediaKind | undefined {
+    if (value === 'video') return 'video';
+    if (value === 'audio') return 'audio';
+    return undefined;
+  }
+  function parseCallCommandMediaKind(record: Record<string, unknown>): DesktopCallMediaKind | undefined {
+    const explicit = parseMediaKind(record.mediaType ?? record.media_type);
+    if (explicit) return explicit;
+    if (record.video === true) return 'video';
+    if (record.video === false) return 'audio';
+    return undefined;
+  }
   const trusted = (event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent, expectedOrigin?: string) => {
     const origin = options.origin();
     const main = options.main();
@@ -158,6 +227,7 @@ export function installCallWindow(options: {
     lifecycleGeneration += 1;
     const previous = active;
     active = undefined;
+    stopDisplaySleepBlocker();
     if (!previous) return;
     previous.window?.destroy();
     if (!previous.view.webContents.isDestroyed()) previous.view.webContents.close();
@@ -169,7 +239,17 @@ export function installCallWindow(options: {
       nodeIntegration: false, backgroundThrottling: false
     }});
     view.setBackgroundColor(callBackground);
-    const call: CallSession = { id, view, basePath, compact: false, shellReady: false, wantsVisible: false, error: '' };
+    const call: CallSession = {
+      id,
+      view,
+      basePath,
+      compact: false,
+      shellReady: false,
+      wantsVisible: false,
+      error: '',
+      mediaType: 'unknown',
+      callActive: false,
+    };
     active = call;
     const contents = view.webContents;
     contents.setWindowOpenHandler(() => ({ action: 'deny' }));
@@ -201,7 +281,14 @@ export function installCallWindow(options: {
         notify(call, 'cancel');
       }
     });
-    const failed = () => notify(call, 'message', JSON.stringify({ type: 'fatal_error', message: '通话界面加载失败，请重试' }));
+    const failed = () => {
+      if (active === call) {
+        call.callActive = false;
+        call.mediaType = 'unknown';
+        syncDisplaySleepBlocker();
+      }
+      notify(call, 'message', JSON.stringify({ type: 'fatal_error', message: '通话界面加载失败，请重试' }));
+    };
     contents.on('render-process-gone', failed);
     void contents.loadURL(origin + basePath + '/index.html?callRequestId=' + encodeURIComponent(id)).catch(failed);
     return call;
@@ -219,6 +306,17 @@ export function installCallWindow(options: {
       call.view.setBounds({ x: 0, y: 0, width, height });
     };
     win.on('resize', layout);
+    win.on('show', () => syncDisplaySleepBlocker());
+    win.on('restore', () => syncDisplaySleepBlocker());
+    win.on('hide', () => syncDisplaySleepBlocker());
+    win.on('minimize', () => syncDisplaySleepBlocker());
+    win.on('closed', () => {
+      if (active === call) {
+        call.callActive = false;
+        call.mediaType = 'unknown';
+        syncDisplaySleepBlocker();
+      }
+    });
     win.on('close', event => {
       if (active !== call) return;
       event.preventDefault();
@@ -232,6 +330,7 @@ export function installCallWindow(options: {
     if (!call.wantsVisible || !call.window || call.window.isVisible() || (!call.shellReady && !call.error)) return;
     call.window.show();
     call.view.webContents.focus();
+    syncDisplaySleepBlocker();
   }
   function resize(call: CallSession, win: BrowserWindow, compact: boolean, fullscreen: boolean) {
     if (win.isFullScreen() !== fullscreen) win.setFullScreen(fullscreen);
@@ -317,11 +416,25 @@ export function installCallWindow(options: {
       call.view.webContents.send('arkme-call:error', call.error);
     }
     reveal(call);
+    syncDisplaySleepBlocker();
   });
   ipcMain.on('arkme-call:release', (event, id) => { if (trusted(event) && active?.id === id) dispose(); });
   const commands = new Set(['bootstrap','call','hangup','terminate','logout','media_permission_result']);
   ipcMain.on('arkme-call:command', (event, id, type, payload) => {
     if (!trusted(event) || !active || id !== active.id || !commands.has(type)) return;
+    if (type === 'call') {
+      active.callActive = true;
+      active.mediaType = 'unknown';
+      if (payload && typeof payload === 'object') {
+        const parsed = parseCallCommandMediaKind(payload as Record<string, unknown>);
+        if (parsed) active.mediaType = parsed;
+      }
+      syncDisplaySleepBlocker();
+    } else if (type === 'hangup' || type === 'terminate' || type === 'logout') {
+      active.callActive = false;
+      active.mediaType = 'unknown';
+      syncDisplaySleepBlocker();
+    }
     active.view.webContents.send('arkme-call:deliver', JSON.stringify({ type, payload }));
   });
   const fromView = (event: Electron.IpcMainEvent) => active && event.sender === active.view.webContents &&
@@ -333,14 +446,36 @@ export function installCallWindow(options: {
   });
   ipcMain.on('arkme-call:message', (event, value) => {
     if (!active || !fromView(event) || typeof value !== 'string' || value.length > 65536) return;
-    if (!active.shellReady) {
-      try {
+    let parsed: Record<string, unknown> | undefined;
+    try {
+      const candidate: unknown = JSON.parse(value);
+      if (candidate !== null && typeof candidate === 'object' && !Array.isArray(candidate)) {
+        parsed = candidate as Record<string, unknown>;
+      }
+    } catch {
+      if (!active.shellReady) return;
+    }
+    if (parsed) {
+      const msgType = typeof parsed.type === 'string' ? parsed.type : '';
+      if (!active.shellReady && msgType === 'state') {
         // The call UI emits state after mounting its existing loading screen, before SDK login.
-        if (JSON.parse(value)?.type === 'state') {
-          active.shellReady = true;
-          reveal(active);
-        }
-      } catch { return; }
+        active.shellReady = true;
+        reveal(active);
+      }
+      const mediaKind = parseMediaKind(parsed.mediaType ?? parsed.media_type);
+      if (mediaKind) {
+        active.mediaType = mediaKind;
+      }
+      if (ACTIVE_CALL_EVENT_TYPES.has(msgType)) {
+        active.callActive = true;
+      } else if (TERMINAL_CALL_EVENT_TYPES.has(msgType)) {
+        active.callActive = false;
+        active.mediaType = 'unknown';
+      } else if (msgType === 'state' && typeof parsed.hasActiveCall === 'boolean') {
+        active.callActive = parsed.hasActiveCall;
+        if (!parsed.hasActiveCall) active.mediaType = 'unknown';
+      }
+      syncDisplaySleepBlocker();
     }
     notify(active, 'message', value);
   });

@@ -17,8 +17,66 @@ const createdViewContents: Array<{
   close: ReturnType<typeof vi.fn>;
 }> = [];
 
+const createdWindows: Array<{
+  listeners: Map<string, Array<(...args: unknown[]) => void>>;
+  visible: boolean;
+  minimized: boolean;
+  destroyed: boolean;
+  fullscreen: boolean;
+  emit: (event: string, ...args: unknown[]) => void;
+  show: ReturnType<typeof vi.fn>;
+  hide: ReturnType<typeof vi.fn>;
+  destroy: ReturnType<typeof vi.fn>;
+}> = [];
+
 vi.mock("electron", () => ({
-  BrowserWindow: class {},
+  BrowserWindow: class {
+    listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+    visible = false;
+    minimized = false;
+    destroyed = false;
+    fullscreen = false;
+    contentView = { addChildView: vi.fn() };
+    constructor() {
+      createdWindows.push(this);
+    }
+    emit(event: string, ...args: unknown[]) {
+      for (const listener of this.listeners.get(event) ?? []) listener(...args);
+    }
+    on = vi.fn((event: string, listener: (...args: unknown[]) => void) => {
+      const list = this.listeners.get(event) ?? [];
+      list.push(listener);
+      this.listeners.set(event, list);
+    });
+    setMenu = vi.fn();
+    getContentSize = vi.fn(() => [960, 640]);
+    isFullScreen = vi.fn(() => this.fullscreen);
+    setFullScreen = vi.fn((v: boolean) => { this.fullscreen = v; });
+    getNormalBounds = vi.fn(() => ({ x: 0, y: 0, width: 960, height: 640 }));
+    setSize = vi.fn();
+    setBounds = vi.fn();
+    isVisible = vi.fn(() => this.visible);
+    isMinimized = vi.fn(() => this.minimized);
+    isDestroyed = vi.fn(() => this.destroyed);
+    show = vi.fn(() => {
+      this.visible = true;
+      this.emit("show");
+    });
+    hide = vi.fn(() => {
+      this.visible = false;
+      this.emit("hide");
+    });
+    destroy = vi.fn(() => {
+      this.visible = false;
+      this.destroyed = true;
+      this.emit("closed");
+    });
+  },
+  powerSaveBlocker: {
+    start: vi.fn(() => 1),
+    stop: vi.fn(),
+    isStarted: vi.fn(() => false),
+  },
   WebContentsView: class {
     webContents: (typeof createdViewContents)[number];
     constructor() {
@@ -34,10 +92,12 @@ vi.mock("electron", () => ({
         loadURL: vi.fn(async () => undefined),
         send: vi.fn(),
         close: vi.fn(),
-      };
+        focus: vi.fn(),
+      } as unknown as (typeof createdViewContents)[number];
       createdViewContents.push(this.webContents);
     }
     setBackgroundColor = vi.fn();
+    setBounds = vi.fn();
   },
   systemPreferences: {
     getMediaAccessStatus: vi.fn(() => "denied"),
@@ -606,5 +666,175 @@ describe("call-preload transport sanitization", () => {
       channel: "arkme-call:request-media-permissions",
       args: [{ camera: true, microphone: true }],
     });
+  });
+});
+
+describe("installCallWindow display sleep blocker", () => {
+  function setupBlockerHarness() {
+    ipcHandleMap.clear();
+    ipcOnMap.clear();
+    createdViewContents.length = 0;
+    createdWindows.length = 0;
+
+    let nextId = 10;
+    const activeIds = new Set<number>();
+    const startCalls: string[] = [];
+    const stopCalls: number[] = [];
+    const blocker = {
+      start: vi.fn((type: "prevent-app-suspension" | "prevent-display-sleep") => {
+        const id = ++nextId;
+        activeIds.add(id);
+        startCalls.push(type);
+        return id;
+      }),
+      stop: vi.fn((id: number) => {
+        activeIds.delete(id);
+        stopCalls.push(id);
+      }),
+      isStarted: vi.fn((id: number) => activeIds.has(id)),
+    };
+
+    const mainFrame = { url: "http://127.0.0.1:41234/chat/private/21" };
+    const mainWebContents = { mainFrame, send: vi.fn(), session: {} };
+    const mainWindow = { webContents: mainWebContents, isDestroyed: () => false };
+
+    const controller = installCallWindow({
+      main: () => mainWindow as never,
+      origin: () => "http://127.0.0.1:41234",
+      preload: "/tmp/call-preload.cjs",
+      powerSaveBlocker: blocker,
+    });
+
+    const mainEvent = { sender: mainWebContents, senderFrame: mainFrame };
+    const sync = ipcOnMap.get("arkme-call:sync")!;
+    const command = ipcOnMap.get("arkme-call:command")!;
+    const message = ipcOnMap.get("arkme-call:message")!;
+    const release = ipcOnMap.get("arkme-call:release")!;
+
+    return {
+      controller,
+      blocker,
+      activeIds,
+      startCalls,
+      stopCalls,
+      mainEvent,
+      sync,
+      command,
+      message,
+      release,
+      viewEvent: () => {
+        const vc = createdViewContents[createdViewContents.length - 1]!;
+        const frame = { id: 1 };
+        (vc as unknown as { mainFrame: unknown }).mainFrame = frame;
+        return { sender: vc, senderFrame: frame };
+      },
+    };
+  }
+
+  it("blocks display sleep during visible video calls and releases on minimize, hide, hangup, crash, and dispose", () => {
+    const h = setupBlockerHarness();
+
+    // Open visible call window and signal shell ready + active video call
+    h.sync(h.mainEvent, "call-1", "/call", true, false, false, "");
+    h.command(h.mainEvent, "call-1", "call", { mediaType: "video" });
+    expect(h.activeIds.size).toBe(0); // Not revealed until shellReady
+
+    h.message(h.viewEvent(), JSON.stringify({ type: "state", hasActiveCall: true, mediaType: "video" }));
+    expect(h.startCalls).toEqual(["prevent-display-sleep"]);
+    expect(h.activeIds.size).toBe(1);
+
+    // Duplicate state messages do not leak extra blocker IDs
+    h.message(h.viewEvent(), JSON.stringify({ type: "begin", mediaType: "video" }));
+    expect(h.startCalls).toEqual(["prevent-display-sleep"]);
+    expect(h.activeIds.size).toBe(1);
+
+    // Minimizing releases display sleep blocker; restoring re-acquires it
+    const win = createdWindows[0]!;
+    win.minimized = true;
+    win.emit("minimize");
+    expect(h.activeIds.size).toBe(0);
+    expect(h.stopCalls.length).toBe(1);
+
+    win.minimized = false;
+    win.emit("restore");
+    expect(h.activeIds.size).toBe(1);
+
+    // Hiding window releases blocker
+    h.sync(h.mainEvent, "call-1", "/call", false, false, false, "");
+    expect(h.activeIds.size).toBe(0);
+
+    // Showing again re-acquires, then terminal event releases
+    h.sync(h.mainEvent, "call-1", "/call", true, false, false, "");
+    expect(h.activeIds.size).toBe(1);
+    h.message(h.viewEvent(), JSON.stringify({ type: "end" }));
+    expect(h.activeIds.size).toBe(0);
+
+    // Re-start video call and verify render-process-gone releases blocker
+    h.message(h.viewEvent(), JSON.stringify({ type: "incoming", mediaType: "video" }));
+    expect(h.activeIds.size).toBe(1);
+    createdViewContents[0]!.listeners.get("render-process-gone")?.();
+    expect(h.activeIds.size).toBe(0);
+
+    // Re-start video call and verify dispose releases blocker
+    h.message(h.viewEvent(), JSON.stringify({ type: "calling", mediaType: "video" }));
+    expect(h.activeIds.size).toBe(1);
+    h.controller.dispose();
+    expect(h.activeIds.size).toBe(0);
+  });
+
+  it("never acquires display sleep blocker for audio-only calls or ambiguous numeric mediaType", () => {
+    const h = setupBlockerHarness();
+    h.sync(h.mainEvent, "call-audio", "/call", true, false, false, "");
+    h.command(h.mainEvent, "call-audio", "call", { mediaType: "audio" });
+    h.message(h.viewEvent(), JSON.stringify({ type: "state", hasActiveCall: true, mediaType: "audio" }));
+    h.message(h.viewEvent(), JSON.stringify({ type: "begin", mediaType: "audio" }));
+    // Ambiguous numeric TUICallKit enum values (e.g. 1=AUDIO) must not be treated as video
+    h.message(h.viewEvent(), JSON.stringify({ type: "state", hasActiveCall: true, mediaType: 1 }));
+    expect(h.startCalls).toEqual([]);
+    expect(h.activeIds.size).toBe(0);
+    h.release(h.mainEvent, "call-audio");
+  });
+
+  it("resets mediaType after terminal events and releases on hangup, terminate, logout, closed, and loadURL failure", async () => {
+    const h = setupBlockerHarness();
+    h.sync(h.mainEvent, "call-reset", "/call", true, false, false, "");
+    h.command(h.mainEvent, "call-reset", "call", { mediaType: "video" });
+    h.message(h.viewEvent(), JSON.stringify({ type: "state", hasActiveCall: true, mediaType: "video" }));
+    expect(h.activeIds.size).toBe(1);
+
+    // hangup command immediately releases and clears mediaType so a follow-up call without mediaType stays unblocked
+    h.command(h.mainEvent, "call-reset", "hangup", {});
+    expect(h.activeIds.size).toBe(0);
+    h.command(h.mainEvent, "call-reset", "call", {});
+    h.message(h.viewEvent(), JSON.stringify({ type: "begin" }));
+    expect(h.activeIds.size).toBe(0);
+
+    // Re-activate video call and test terminate & logout commands
+    h.command(h.mainEvent, "call-reset", "call", { video: true });
+    expect(h.activeIds.size).toBe(1);
+    h.command(h.mainEvent, "call-reset", "terminate", {});
+    expect(h.activeIds.size).toBe(0);
+
+    h.command(h.mainEvent, "call-reset", "call", { mediaType: "video" });
+    expect(h.activeIds.size).toBe(1);
+    h.command(h.mainEvent, "call-reset", "logout", {});
+    expect(h.activeIds.size).toBe(0);
+
+    // Window closed event releases blocker
+    h.command(h.mainEvent, "call-reset", "call", { mediaType: "video" });
+    expect(h.activeIds.size).toBe(1);
+    createdWindows[0]!.emit("closed");
+    expect(h.activeIds.size).toBe(0);
+
+    // loadURL failure releases blocker on new session
+    h.sync(h.mainEvent, "call-fail", "/call", true, false, false, "");
+    const vc = createdViewContents[createdViewContents.length - 1]!;
+    vc.loadURL.mockRejectedValueOnce(new Error("load failed"));
+    h.command(h.mainEvent, "call-fail", "call", { mediaType: "video" });
+    h.message(h.viewEvent(), JSON.stringify({ type: "state", hasActiveCall: true, mediaType: "video" }));
+    expect(h.activeIds.size).toBe(1);
+    h.message(h.viewEvent(), JSON.stringify({ type: "fatal_error" }));
+    expect(h.activeIds.size).toBe(0);
+    h.controller.dispose();
   });
 });
