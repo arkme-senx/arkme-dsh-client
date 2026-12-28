@@ -1360,6 +1360,7 @@ if (window.top === window) {
     visitStarted: (info: unknown) => ipcRenderer.invoke(miniAppPrefix + "visit-started", info),
     setTitle: (title: string) => ipcRenderer.invoke(miniAppPrefix + "set-title", title),
     setBounds: (bounds: unknown) => ipcRenderer.invoke(miniAppPrefix + "set-bounds", bounds),
+    getBounds: () => ipcRenderer.invoke(miniAppPrefix + "get-bounds"),
     prefillArko: (prompt: string) => ipcRenderer.invoke(miniAppPrefix + "prefill-arko", prompt),
     close: () => ipcRenderer.invoke(miniAppPrefix + "close"),
     onContextChanged: (listener: (value: unknown) => void) => {

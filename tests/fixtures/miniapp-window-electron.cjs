@@ -321,7 +321,7 @@ async function waitFor(fn, timeoutMs = 12_000, intervalMs = 50) {
 
   assert.equal(await mainWin.webContents.executeJavaScript(`window.arkmeMiniApp.account('prod:11')`), true);
 
-  // 1. Open MiniApp A (responsive wide, unified-v1 chrome) in a NEW Electron window
+  // 1. Open MiniApp A (responsive wide, unified-v1 chrome) in a NEW Electron window (new comfortable default 1096x796)
   await mainWin.webContents.executeJavaScript(`window.arkmeMiniApp.open(${JSON.stringify({
     accountKey: 'prod:11',
     windowKey: 'cloud:prod:11:mp-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:',
@@ -330,12 +330,13 @@ async function waitFor(fn, timeoutMs = 12_000, intervalMs = 50) {
     title: sessionA.name,
     shareUrl: 'https://jotmo.cc/share/e2e-wide',
     session: sessionA,
-    initialBounds: { width: 1396, height: 936, maximized: false },
+    initialBounds: { width: 1096, height: 796, maximized: false },
     preferredChrome: 'unified-v1',
   })})`);
 
-  const allAfterA = BrowserWindow.getAllWindows();
-  assert.equal(allAfterA.length, 2, 'Opening MiniApp A must create a 2nd independent BrowserWindow');
+  const visibleWindows = () => BrowserWindow.getAllWindows().filter(w => !w.isDestroyed() && w.isVisible());
+  const allAfterA = visibleWindows();
+  assert.equal(allAfterA.length, 2, 'Opening MiniApp A must create a 2nd visible independent BrowserWindow');
   const winA = allAfterA.find(w => w.id !== mainWin.id);
   assert.ok(winA, 'MiniApp A window must exist');
   winA.webContents.on('console-message', (_ev, level, message) => {
@@ -388,7 +389,36 @@ async function waitFor(fn, timeoutMs = 12_000, intervalMs = 50) {
   assert.equal(mainClicks, '2', 'Main window controls must remain fully interactive while MiniApp window is open');
   assert.equal(await mainWin.webContents.executeJavaScript(`document.querySelector('[aria-modal="true"]')`), null, 'Main window must have zero modal backdrop');
 
-  // 2. Open MiniApp B (compact portrait, unified-v1 chrome) simultaneously -> 3 independent windows!
+  // 1b. Resize MiniApp A in desktop mode (e.g. 860x620) -> switch to phone mode -> switch back to desktop mode:
+  //     must restore the user's adjusted 860x620 size (never snap back to 1096x796 / 1396x936) and never reload iframe!
+  await winA.webContents.executeJavaScript(`window.__iframeRefA = document.querySelector('iframe')`);
+  winA.setBounds({ ...winA.getBounds(), width: 860, height: 620 });
+  await waitFor(async () => {
+    const b = winA.getBounds();
+    return Math.abs(b.width - 860) <= 4 && Math.abs(b.height - 620) <= 4;
+  }, 5_000);
+  // Wait past resize debounce so user resize is recorded cleanly, then toggle Desktop -> Phone -> Desktop
+  await new Promise(resolve => setTimeout(resolve, 320));
+  const liveBeforePhone = await winA.webContents.executeJavaScript(`window.arkmeMiniApp.getBounds()`);
+  assert.ok(liveBeforePhone && Math.abs(liveBeforePhone.width - 860) <= 4 && Math.abs(liveBeforePhone.height - 620) <= 4, `getBounds() must report 860x620, got ${JSON.stringify(liveBeforePhone)}`);
+  await winA.webContents.executeJavaScript(`document.querySelector('[data-miniapp-size-btn="compact"]')?.click()`);
+  await waitFor(async () => winA.getBounds().width <= 500, 5_000);
+  await new Promise(resolve => setTimeout(resolve, 150));
+  await winA.webContents.executeJavaScript(`document.querySelector('[data-miniapp-size-btn="wide"]')?.click()`);
+  await waitFor(async () => {
+    const b = winA.getBounds();
+    return Math.abs(b.width - 860) <= 4 && Math.abs(b.height - 620) <= 4;
+  }, 5_000);
+  assert.equal(await winA.webContents.executeJavaScript(`document.querySelector('iframe') === window.__iframeRefA`), true, 'Desktop -> Phone -> Desktop toggle must preserve iframe node');
+
+  // 2. Wait for warm standby window to pre-warm in background, record its native BrowserWindow id,
+  //    then open MiniApp B and assert it deterministically CLAIMS the warm standby window (zero cold BrowserWindow spawn)!
+  await waitFor(async () => miniAppWindows.hasStandby, 5_000);
+  const hiddenStandbyWin = BrowserWindow.getAllWindows().find(w => !w.isDestroyed() && !w.isVisible() && w.id !== mainWin.id && w.id !== winA.id);
+  assert.ok(hiddenStandbyWin, 'A hidden warm standby BrowserWindow must exist once hasStandby is true');
+  const expectedWarmId = hiddenStandbyWin.id;
+
+  const warmOpenT0 = Date.now();
   await mainWin.webContents.executeJavaScript(`window.arkmeMiniApp.open(${JSON.stringify({
     accountKey: 'prod:11',
     windowKey: 'cloud:prod:11:mp-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:',
@@ -400,9 +430,12 @@ async function waitFor(fn, timeoutMs = 12_000, intervalMs = 50) {
     initialBounds: { width: 436, height: 856, maximized: false },
     preferredChrome: 'unified-v1',
   })})`);
-  assert.equal(BrowserWindow.getAllWindows().length, 3, 'Multiple MiniApps must be able to run simultaneously in independent windows');
-  const winB = BrowserWindow.getAllWindows().find(w => w.id !== mainWin.id && w.id !== winA.id);
+  const warmOpenMs = Date.now() - warmOpenT0;
+  assert.equal(visibleWindows().length, 3, 'Multiple MiniApps must be able to run simultaneously in independent windows');
+  const winB = visibleWindows().find(w => w.id !== mainWin.id && w.id !== winA.id);
   assert.ok(winB, 'MiniApp B window must exist');
+  assert.equal(winB.id, expectedWarmId, `MiniApp B must deterministically claim warm standby window #${expectedWarmId} (got #${winB.id})`);
+  console.log(`E2E warm standby hit verified: claimed BrowserWindow #${winB.id} in ${warmOpenMs}ms`);
 
   await waitFor(async () => winB.getTitle().includes('饮水打卡助手 · 运行中'), 12_000);
 
@@ -420,10 +453,10 @@ async function waitFor(fn, timeoutMs = 12_000, intervalMs = 50) {
   assert.equal(headerMetricsB.density, 'narrow');
   assert.equal(headerMetricsB.height, expectedHeaderHeight, `Compact 436px window header must never wrap; got ${JSON.stringify(headerMetricsB)}`);
 
-  // Focus dedup check: focusExisting for MiniApp A returns true without spawning a 4th window
+  // Focus dedup check: focusExisting for MiniApp A returns true without spawning a 4th visible window
   const focusedA = await mainWin.webContents.executeJavaScript(`window.arkmeMiniApp.focusExisting('prod:11', 'cloud:prod:11:mp-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:')`);
   assert.equal(focusedA, true);
-  assert.equal(BrowserWindow.getAllWindows().length, 3);
+  assert.equal(visibleWindows().length, 3);
 
   // Capture screenshots for visual verification if requested
   if (screenshotDir) {
@@ -467,7 +500,7 @@ async function waitFor(fn, timeoutMs = 12_000, intervalMs = 50) {
     const prefills = await mainWin.webContents.executeJavaScript(`window.__prefills`);
     return Array.isArray(prefills) && prefills.length === 1 && prefills[0].prompt.includes('responsive_layout_v1');
   }, 5_000);
-  await waitFor(async () => winB.isDestroyed() && BrowserWindow.getAllWindows().length === 2, 5_000);
+  await waitFor(async () => winB.isDestroyed() && visibleWindows().length === 2, 5_000);
   await waitFor(async () => {
     const closedEvents = await mainWin.webContents.executeJavaScript(`window.__closedEvents`);
     return closedEvents.some(e => e.sessionId === sessionB.sessionId && typeof e.visitId === 'string');
@@ -506,7 +539,7 @@ async function waitFor(fn, timeoutMs = 12_000, intervalMs = 50) {
     session: sessionB,
     initialBounds: { width: 436, height: 856, maximized: false },
   })})`);
-  const winLegacy = BrowserWindow.getAllWindows().find(w => w.id !== mainWin.id && w.id !== winA.id);
+  const winLegacy = visibleWindows().find(w => w.id !== mainWin.id && w.id !== winA.id);
   assert.ok(winLegacy, 'Legacy compatibility window must open');
   await waitFor(async () => await winLegacy.webContents.executeJavaScript(`Boolean(document.querySelector('[data-miniapp-window-header="true"]'))`), 8_000);
   const legacyMetrics = await winLegacy.webContents.executeJavaScript(`(() => {
@@ -517,7 +550,7 @@ async function waitFor(fn, timeoutMs = 12_000, intervalMs = 50) {
   assert.equal(legacyMetrics.dragActive, 'false');
   assert.equal(legacyMetrics.height, 34);
   winLegacy.close();
-  await waitFor(async () => winLegacy.isDestroyed() && BrowserWindow.getAllWindows().length === 2, 5_000);
+  await waitFor(async () => winLegacy.isDestroyed() && visibleWindows().length === 2, 5_000);
 
   guardBlocked = '设备已锁定，请解锁后再打开小程序';
   const lockBlockedErr = await mainWin.webContents.executeJavaScript(`window.arkmeMiniApp.open(${JSON.stringify({
@@ -558,10 +591,10 @@ async function waitFor(fn, timeoutMs = 12_000, intervalMs = 50) {
   })}).then(() => null, e => String(e.message || e))`);
   assert.ok(childOpenErr && childOpenErr.includes('Untrusted miniapp opener'), `Child miniapp window must be rejected from open(), got: ${childOpenErr}`);
 
-  // 6. Test account switch automatically invalidates and closes MiniApp A + emits closed event
+  // 6. Test account switch automatically invalidates and closes MiniApp A + any hidden standby window + emits closed event
   assert.equal(miniAppWindows.size, 1);
   await mainWin.webContents.executeJavaScript(`window.arkmeMiniApp.account('prod:99')`);
-  await waitFor(async () => winA.isDestroyed() && BrowserWindow.getAllWindows().length === 1 && miniAppWindows.size === 0, 5_000);
+  await waitFor(async () => winA.isDestroyed() && visibleWindows().length === 1 && miniAppWindows.size === 0 && !miniAppWindows.hasStandby, 5_000);
   await waitFor(async () => {
     const closedEvents = await mainWin.webContents.executeJavaScript(`window.__closedEvents`);
     return closedEvents.some(e => e.sessionId === sessionA.sessionId);
