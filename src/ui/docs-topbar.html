@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';" />
+  <title>即我文档</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bar-bg: #f8fafc;
+      --bar-border: rgba(15, 23, 42, 0.10);
+      --text-main: #0f172a;
+      --text-muted: #64748b;
+      --pill-bg: rgba(37, 99, 235, 0.10);
+      --pill-fg: #2563eb;
+      --btn-hover: rgba(15, 23, 42, 0.07);
+      --toast-bg: rgba(15, 23, 42, 0.85);
+      --toast-fg: #ffffff;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bar-bg: #17191d;
+        --bar-border: rgba(255, 255, 255, 0.10);
+        --text-main: #f1f5f9;
+        --text-muted: #94a3b8;
+        --pill-bg: rgba(96, 165, 250, 0.16);
+        --pill-fg: #60a5fa;
+        --btn-hover: rgba(255, 255, 255, 0.10);
+        --toast-bg: rgba(241, 245, 249, 0.92);
+        --toast-fg: #0f172a;
+      }
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 36px;
+      overflow: hidden;
+      background: var(--bar-bg);
+      color: var(--text-main);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+      user-select: none;
+    }
+    .bar {
+      height: 36px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 10px;
+      border-bottom: 1px solid var(--bar-border);
+      -webkit-app-region: drag;
+    }
+    .left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      padding-left: var(--left-inset, 0px);
+    }
+    .title {
+      font-size: 13px;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 360px;
+    }
+    .badge {
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--pill-bg);
+      color: var(--pill-fg);
+      flex-shrink: 0;
+    }
+    .toast {
+      font-size: 11.5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--toast-bg);
+      color: var(--toast-fg);
+      opacity: 0;
+      transition: opacity 0.15s ease;
+      pointer-events: none;
+    }
+    .toast.show { opacity: 1; }
+    .actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      padding-right: var(--right-inset, 0px);
+      -webkit-app-region: no-drag;
+    }
+    button {
+      height: 26px;
+      padding: 0 8px;
+      border: 1px solid transparent;
+      border-radius: 7px;
+      background: transparent;
+      color: var(--text-main);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    button:hover { background: var(--btn-hover); }
+    button.more {
+      border-color: var(--bar-border);
+      padding: 0 10px;
+      font-weight: 700;
+      letter-spacing: 1px;
+    }
+  </style>
+</head>
+<body>
+  <div class="bar">
+    <div class="left">
+      <span class="title" id="title">即我文档</span>
+      <span class="badge">官方</span>
+      <span class="toast" id="toast"></span>
+    </div>
+    <div class="actions">
+      <button type="button" id="btn-refresh" title="刷新文档">刷新</button>
+      <button type="button" id="btn-browser" title="在系统浏览器中打开当前文档">浏览器打开</button>
+      <button type="button" id="btn-more" class="more" title="更多操作（在浏览器中打开 / 复制链接）" aria-label="更多">···</button>
+    </div>
+  </div>
+  <script>
+    (function() {
+      var api = window.arkmeDocsToolbar;
+      var titleEl = document.getElementById('title');
+      var toastEl = document.getElementById('toast');
+      var toastTimer = null;
+      function showToast(msg) {
+        if (!msg) return;
+        toastEl.textContent = msg;
+        toastEl.classList.add('show');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(function() { toastEl.classList.remove('show'); }, 2200);
+      }
+      document.getElementById('btn-refresh').addEventListener('click', function() {
+        api && api.refresh && api.refresh();
+      });
+      document.getElementById('btn-browser').addEventListener('click', function() {
+        api && api.openInBrowser && api.openInBrowser();
+      });
+      document.getElementById('btn-more').addEventListener('click', function(ev) {
+        var rect = ev.currentTarget.getBoundingClientRect();
+        api && api.openMoreMenu && api.openMoreMenu({ x: Math.round(rect.left), y: Math.round(rect.bottom + 2) });
+      });
+      if (api && api.onState) {
+        api.onState(function(state) {
+          if (!state || typeof state !== 'object') return;
+          if (typeof state.title === 'string' && state.title.trim()) {
+            titleEl.textContent = state.title.trim();
+          }
+          if (typeof state.leftInsetPx === 'number') {
+            document.documentElement.style.setProperty('--left-inset', state.leftInsetPx + 'px');
+          }
+          if (typeof state.rightInsetPx === 'number') {
+            document.documentElement.style.setProperty('--right-inset', state.rightInsetPx + 'px');
+          }
+          if (typeof state.toast === 'string' && state.toast) {
+            showToast(state.toast);
+          }
+        });
+      }
+    })();
+  </script>
+</body>
+</html>

@@ -1,11 +1,12 @@
-# 桌面端小程序独立新窗口契约与避坑清单 v5
+# 桌面端小程序独立新窗口契约与避坑清单 v6
 
-> 最新编辑时间：2026-12-28 00:28 (UTC-08:00)
+> 最新编辑时间：2026-12-28 08:25 (UTC-08:00)
 
 本契约记录 `arkme-dsh-client`（Electron 壳）与 `arkme-dsh-plugin`（桌面插件）协同实现的「桌面端小程序独立新窗口」架构、安全边界、兼容规则与验收红线。
 
 ## 1. 产品拍板与明确禁止项（DO NOTs）
 
+- **第一方在线系统小程序（`arkme-system-online-web`，如即我文档 `system_slug="docs"`）使用独立按账号单例 `WebContentsView` 窗口**：不进入 8 窗轻量小程序池与热待命池，严禁塞入沙箱 `<iframe>`；顶部采用 36px 融合单行工具栏（含「刷新」「浏览器打开」「`···`」原生菜单），内容区使用 Electron `WebContentsView` 直接挂载固定白名单 HTTPS 源（PROD 仅 `https://docs.jotmo.cc`，TEST 额外允许 `https://jotmo-docs.senguo.me`）及按账号隔离的持久化分区 `persist:docs-<hash>`，并仅在同端口 loopback 白名单放行 `/arkme-self/api/docs-sso/complete` 免密跳转；外部非白名单导航一律交由系统浏览器打开；隐藏壳级浮窗 Arko，账号切换/登出/锁屏/主窗关闭时同步销毁并清理旧账号存储分区；与轻量小程序同享 `hasOpenMiniAppWindows()` 热刷新门禁保护。
 - **桌面端打开小程序必须使用独立新窗口（不阻塞主窗口）**：在新版 Electron 壳（`window.arkmeMiniApp.version === 1`）下，全部入口（统一市集、老市集与分享详情、最新开发预览横幅、通知中心小程序卡片、团队详情/全局 `arkmeUi.openMiniApp`、独立会话窗口触发）一律在独立 `BrowserWindow`（`?arkmeMiniApp=1`）中打开小程序；主窗口不得再渲染全屏模态遮罩，用户可并行操作聊天、录音、市集、通知与设置。
 - **严禁将 `previewUrl` 作为顶层页面加载或放宽 CSP**：独立窗口必须加载同源 `<mainOrigin>?arkmeMiniApp=1` 最小根页面，并在其内继续使用沙箱 `<iframe sandbox="allow-scripts allow-forms allow-downloads">` 加载 `http://127.0.0.1:<isolatedPort>/miniapp-preview/<sessionId>/...`，保持原有 `frame-ancestors` 与顶层 `sec-fetch-dest !== 'iframe'` 403 拒绝策略不变。
 - **严禁在 `presentation="window"` 下重载 iframe 或因误按 `Escape` 关闭整窗**：切换紧凑 / 宽屏 / 全屏及开发预览宽度时保持 `key={`${session.sessionId}-${reloadSeq}`}` 稳定不变；`Escape` 仅关闭内部高危确认弹层、权限设置抽屉或诊断抽屉，整窗关闭走原生标题栏关闭键、`Cmd+W`/`Ctrl+W` 或 `mp.ui.close`。
