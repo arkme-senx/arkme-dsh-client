@@ -546,4 +546,270 @@ describe("MiniAppWindows", () => {
     expect(ctx3?.teamLabel).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
     expect(ctx3?.teamAccentColor).toBe("#d97706");
   });
+
+  it("returns normal live bounds via getBounds() only for active child windows", async () => {
+    const liveBounds = { width: 920, height: 680, maximized: false, fullScreen: false };
+    const manager = new MiniAppWindows({
+      scope: () => "runtime-1",
+      create: () => ({
+        id: 10,
+        show: vi.fn(),
+        focus: vi.fn(),
+        restore: vi.fn(),
+        maximize: vi.fn(),
+        isMinimized: () => false,
+        isFullScreen: () => liveBounds.fullScreen,
+        close: vi.fn(),
+        destroy: vi.fn(),
+        load: vi.fn(async () => {}),
+        setTitle: vi.fn(),
+        setLayoutBounds: vi.fn(),
+        getNormalBounds: () => ({ ...liveBounds }),
+        send: vi.fn(),
+        on: vi.fn(),
+      }),
+    });
+    manager.setAccount("prod:11");
+    await manager.open(makeTarget());
+    expect(manager.getBounds(10)).toEqual(liveBounds);
+    expect(manager.getBounds(999)).toBeNull();
+    manager.setAccount("prod:22");
+    expect(manager.getBounds(10)).toBeNull();
+  });
+
+  it("pre-warms 1 hidden standby window without occupying MAX_MINIAPP_WINDOWS, claims it cleanly, and tears down on account/lock/idle/closeAll", async () => {
+    vi.useFakeTimers();
+    try {
+      let scope = "runtime-1";
+      let guard: MiniAppWindowOpenGuardResult = { ok: true };
+      let nextId = 100;
+      const createdFresh: number[] = [];
+      const createdStandby: Array<{
+        id: number;
+        destroyed: boolean;
+        closedListeners: Array<() => void>;
+        load: ReturnType<typeof vi.fn>;
+        show: ReturnType<typeof vi.fn>;
+        focus: ReturnType<typeof vi.fn>;
+        destroy: ReturnType<typeof vi.fn>;
+        prepareForClaim: ReturnType<typeof vi.fn>;
+      }> = [];
+
+      const makeHandle = (isStandby: boolean) => {
+        const id = nextId++;
+        const closedListeners: Array<() => void> = [];
+        const rec = {
+          id,
+          destroyed: false,
+          closedListeners,
+          load: vi.fn(async () => {}),
+          show: vi.fn(),
+          focus: vi.fn(),
+          restore: vi.fn(),
+          maximize: vi.fn(),
+          isMinimized: () => false,
+          isFullScreen: () => false,
+          isDestroyed: () => rec.destroyed,
+          close: vi.fn(() => {
+            rec.destroyed = true;
+            for (const fn of [...closedListeners]) fn();
+          }),
+          destroy: vi.fn(() => {
+            rec.destroyed = true;
+            for (const fn of [...closedListeners]) fn();
+          }),
+          setTitle: vi.fn(),
+          setLayoutBounds: vi.fn(),
+          prepareForClaim: vi.fn(),
+          send: vi.fn(),
+          on: (_event: "closed", listener: () => void) => { closedListeners.push(listener); },
+        };
+        if (isStandby) createdStandby.push(rec);
+        else createdFresh.push(id);
+        return rec;
+      };
+
+      const manager = new MiniAppWindows({
+        scope: () => scope,
+        canOpen: () => guard,
+        resolveChrome: preferred => resolveMiniAppWindowChrome(preferred, "darwin"),
+        create: () => makeHandle(false),
+        createStandby: () => makeHandle(true),
+        standbyWarmDelayMs: 100,
+        standbyIdleTtlMs: 5_000,
+      });
+
+      // Logging in schedules a standby window without counting toward active size
+      manager.setAccount("prod:11");
+      expect(manager.hasStandby).toBe(false);
+      vi.advanceTimersByTime(120);
+      expect(manager.hasStandby).toBe(true);
+      expect(manager.size).toBe(0);
+      expect(createdStandby.length).toBe(1);
+
+      const warm1 = createdStandby[0]!;
+      // Standby is NOT exposed as an active miniapp window (for main-process privilege checks),
+      // while isActiveOrStandby allows parked renderer health checks and awaitContext holds pending promise.
+      expect(manager.isActive(warm1.id)).toBe(false);
+      expect(manager.isActiveOrStandby(warm1.id)).toBe(true);
+      const pendingCtxPromise = Promise.resolve(manager.awaitContext(warm1.id));
+
+      // Same-account setAccount call (invoked before open) MUST NOT discard valid warm standby
+      manager.setAccount("prod:11");
+      expect(manager.hasStandby).toBe(true);
+      expect(warm1.destroy).not.toHaveBeenCalled();
+
+      // Opening a unified-v1 window claims warm1 without calling create()!
+      const target1 = makeTarget({ sessionId: "s-warm-1", preferredChrome: "unified-v1" });
+      await manager.open(target1);
+      expect(createdFresh.length).toBe(0);
+      expect(warm1.prepareForClaim).toHaveBeenCalledWith(expect.objectContaining({ sessionId: "s-warm-1" }), 0);
+      expect(warm1.show).toHaveBeenCalledTimes(1);
+      expect(warm1.focus).toHaveBeenCalledTimes(1);
+      expect(manager.isActive(warm1.id)).toBe(true);
+      await expect(pendingCtxPromise).resolves.toMatchObject({ sessionId: "s-warm-1" });
+
+      // Standby automatically replenishes after warm delay
+      vi.advanceTimersByTime(120);
+      expect(createdStandby.length).toBe(2);
+      const warm2 = createdStandby[1]!;
+      const pendingCtx2 = Promise.resolve(manager.awaitContext(warm2.id));
+
+      // Account switch immediately destroys warm2 and resolves pending context with null (zero cross-account leak)
+      manager.setAccount("prod:22");
+      expect(warm2.destroy).toHaveBeenCalledTimes(1);
+      await expect(pendingCtx2).resolves.toBeNull();
+      expect(manager.size).toBe(0);
+
+      // Fresh standby for prod:22 expires cleanly on idle TTL
+      vi.advanceTimersByTime(120);
+      expect(createdStandby.length).toBe(3);
+      const warm3 = createdStandby[2]!;
+      vi.advanceTimersByTime(5_100);
+      expect(warm3.destroy).toHaveBeenCalledTimes(1);
+      expect(manager.hasStandby).toBe(false);
+
+      // Device lock destroys standby during reconcileScope and prevents new standby creation
+      manager.setAccount("prod:33");
+      vi.advanceTimersByTime(120);
+      expect(createdStandby.length).toBe(4);
+      const warm4 = createdStandby[3]!;
+      guard = { ok: false, reason: "设备已锁定" };
+      manager.reconcileScope();
+      expect(warm4.destroy).toHaveBeenCalledTimes(1);
+      expect(manager.hasStandby).toBe(false);
+
+      // closeAll destroys standby cleanly
+      guard = { ok: true };
+      scope = "runtime-2";
+      manager.setAccount("prod:44");
+      vi.advanceTimersByTime(120);
+      expect(createdStandby.length).toBe(5);
+      const warm5 = createdStandby[4]!;
+      manager.closeAll();
+      expect(warm5.destroy).toHaveBeenCalledTimes(1);
+      expect(manager.hasStandby).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("handles standby preload rejection and prepareForClaim failure safely and falls back to fresh window creation", async () => {
+    vi.useFakeTimers();
+    try {
+      let nextId = 300;
+      let standbyMode: "fail-load" | "fail-claim" = "fail-load";
+      let rejectWarmLoad!: (err: Error) => void;
+      const freshIds: number[] = [];
+      const standbyRecords: Array<{ id: number; destroy: ReturnType<typeof vi.fn> }> = [];
+
+      const makeHandle = (isStandby: boolean) => {
+        const id = nextId++;
+        let destroyed = false;
+        const closedListeners: Array<() => void> = [];
+        const destroy = vi.fn(() => {
+          destroyed = true;
+          for (const fn of [...closedListeners]) fn();
+        });
+        const load = vi.fn(() => {
+          if (isStandby && standbyMode === "fail-load") {
+            return new Promise<void>((_resolve, reject) => { rejectWarmLoad = reject; });
+          }
+          return Promise.resolve();
+        });
+        const prepareForClaim = vi.fn(() => {
+          if (isStandby && standbyMode === "fail-claim") {
+            throw new Error("claim-failed-in-test");
+          }
+        });
+        if (isStandby) standbyRecords.push({ id, destroy });
+        else freshIds.push(id);
+        return {
+          id,
+          show: vi.fn(),
+          focus: vi.fn(),
+          restore: vi.fn(),
+          maximize: vi.fn(),
+          isMinimized: () => false,
+          isFullScreen: () => false,
+          isDestroyed: () => destroyed,
+          close: destroy,
+          destroy,
+          load,
+          setTitle: vi.fn(),
+          setLayoutBounds: vi.fn(),
+          prepareForClaim,
+          send: vi.fn(),
+          on: (_event: "closed", listener: () => void) => { closedListeners.push(listener); },
+        };
+      };
+
+      const manager = new MiniAppWindows({
+        scope: () => "runtime-1",
+        resolveChrome: preferred => resolveMiniAppWindowChrome(preferred, "darwin"),
+        create: () => makeHandle(false),
+        createStandby: () => makeHandle(true),
+        standbyWarmDelayMs: 50,
+        standbyIdleTtlMs: 5_000,
+      });
+
+      // 1. Standby load rejects while renderer awaits context -> discarded, waiter gets null, next open falls back to fresh create()
+      manager.setAccount("prod:11");
+      vi.advanceTimersByTime(60);
+      expect(manager.hasStandby).toBe(true);
+      const w1 = standbyRecords[0]!;
+      const waiter1 = Promise.resolve(manager.awaitContext(w1.id));
+      rejectWarmLoad(new Error("standby-load-err"));
+      await Promise.resolve();
+      await Promise.resolve();
+      await expect(waiter1).resolves.toBeNull();
+      expect(manager.hasStandby).toBe(false);
+      expect(w1.destroy).toHaveBeenCalledTimes(1);
+
+      standbyMode = "fail-claim";
+      await manager.open(makeTarget({ sessionId: "s-fresh-after-load-err", windowKey: "k-1", preferredChrome: "unified-v1" }));
+      expect(freshIds.length).toBe(1);
+      expect(manager.size).toBe(1);
+
+      // 2. Replenished standby throws inside prepareForClaim -> open rejects, waiter gets null, entry removed, window destroyed, subsequent open succeeds fresh
+      vi.advanceTimersByTime(60);
+      expect(manager.hasStandby).toBe(true);
+      const w2 = standbyRecords[1]!;
+      const waiter2 = Promise.resolve(manager.awaitContext(w2.id));
+      await expect(
+        manager.open(makeTarget({ sessionId: "s-claim-err", windowKey: "k-2", preferredChrome: "unified-v1" })),
+      ).rejects.toThrow("claim-failed-in-test");
+      await expect(waiter2).resolves.toBeNull();
+      expect(w2.destroy).toHaveBeenCalledTimes(1);
+      expect(manager.hasStandby).toBe(false);
+      expect(manager.size).toBe(1);
+
+      await manager.open(makeTarget({ sessionId: "s-fresh-after-claim-err", windowKey: "k-2", preferredChrome: "unified-v1" }));
+      expect(freshIds.length).toBe(2);
+      expect(manager.size).toBe(2);
+      manager.closeAll();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
