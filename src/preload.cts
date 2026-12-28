@@ -1395,6 +1395,19 @@ if (window.top === window) {
     },
   }));
 
+  // First-party online system MiniApp singleton WebContentsView host for Jotmo Docs.
+  const docsMiniAppPrefix = "arkme-docs-miniapp:";
+  contextBridge.exposeInMainWorld("arkmeDocsMiniApp", Object.freeze({
+    version: 1,
+    open: (target: unknown) => ipcRenderer.invoke(docsMiniAppPrefix + "open", target),
+    close: () => ipcRenderer.invoke(docsMiniAppPrefix + "close"),
+    onOpenInBrowser: (listener: (value: { accountKey?: string | null; path: string }) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, value: { accountKey?: string | null; path: string }) => listener(value);
+      ipcRenderer.on(docsMiniAppPrefix + "open-in-browser", handler);
+      return () => { ipcRenderer.removeListener(docsMiniAppPrefix + "open-in-browser", handler); };
+    },
+  }));
+
   const arkoFloatPrefix = "arkme-arko-float:";
   contextBridge.exposeInMainWorld("arkmeArkoFloat", Object.freeze({
     toggleQuickWindow: () => ipcRenderer.invoke(arkoFloatPrefix + "toggle"),

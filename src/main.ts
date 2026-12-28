@@ -73,6 +73,7 @@ import { installAttachmentPreviewNative } from "./attachment-preview-native.js";
 import { installDayReviewConfirmationWindow } from "./day-review-confirmation-window.js";
 import { installLongArticleWindowIpc } from "./long-article-window-ipc.js";
 import { installMiniAppWindowIpc } from "./miniapp-window-ipc.js";
+import { installDocsMiniAppWindowIpc, resolveDocsMiniAppAssetPaths } from "./docs-miniapp-window.js";
 import { installArkoQuickWindow } from "./arko-quick-window.js";
 import { DesktopSessionSelection } from "./session-selection.js";
 import { DesktopRecordingFiles, type RecordingFilesContext } from './recording-import-files.js';
@@ -633,7 +634,10 @@ const desktopDeviceLock = process.platform === "darwin" || process.platform === 
   available: () => runDeviceAuthentication(deviceAuthExecutable(app.isPackaged ? process.resourcesPath : moduleDirectory), "--check"),
   authenticate: signal => runDeviceAuthentication(deviceAuthExecutable(app.isPackaged ? process.resourcesPath : moduleDirectory), "--authenticate", signal),
   changed: snapshot => {
-    if (snapshot.locked || snapshot.sessionEnded) videoClipboard?.invalidate();
+    if (snapshot.locked || snapshot.sessionEnded) {
+      videoClipboard?.invalidate();
+      if (typeof docsMiniAppWindow !== "undefined") docsMiniAppWindow.closeAll();
+    }
     if (snapshot.locked && !deviceLockProtected) desktopNotifications.closeVisibleNotifications();
     deviceLockProtected = snapshot.locked;
     deviceLockSurfaces?.update(snapshot);
@@ -736,7 +740,7 @@ async function prepareDesktopSafeRestart(
     isDshEngineStarting: () => dshEngineStartPromise !== null || desktopDshEngineState.status === "starting",
     hasOpenLongArticleWindows: () => longArticleWindows.size > 0,
     hasOpenConversationWindows: () => conversationWindows.size > 0,
-    hasOpenMiniAppWindows: () => miniAppWindows.size > 0,
+    hasOpenMiniAppWindows: () => miniAppWindows.size > 0 || docsMiniAppWindow.isOpen(),
     isCallWindowVisible: () => callWindow.isVisible(),
     hasActiveHarnessRenderer: () => (
       uprightShellMode
@@ -1331,6 +1335,7 @@ async function stopHarnessForExit(): Promise<void> {
   await desktopSessionSelection.flush();
   appExitRequested = true;
   miniAppWindows.closeAll();
+  if (typeof docsMiniAppWindow !== "undefined") docsMiniAppWindow.closeAll();
   runtimeRefreshAbort?.abort();
   const pendingRefresh = runtimeRefreshInFlight;
   if (pendingRefresh !== null) {
@@ -2485,7 +2490,7 @@ async function performApplyStagedRuntimeInPlace(signal: AbortSignal): Promise<Ru
     isDshEngineStarting: () => dshEngineStartPromise !== null || desktopDshEngineState.status === "starting",
     hasOpenLongArticleWindows: () => longArticleWindows.size > 0,
     hasOpenConversationWindows: () => conversationWindows.size > 0,
-    hasOpenMiniAppWindows: () => miniAppWindows.size > 0,
+    hasOpenMiniAppWindows: () => miniAppWindows.size > 0 || docsMiniAppWindow.isOpen(),
     isCallWindowVisible: () => callWindow.isVisible(),
     getPageState: () => rendererRuntimePageState,
     acquireRendererRefreshGuard: () => requestRendererRefreshGuard("acquire"),
@@ -3206,6 +3211,10 @@ async function attestDesktopAccountScope(
         miniAppWindows.setAccount(null);
         miniAppWindows.closeAll();
       }
+      if (typeof docsMiniAppWindow !== "undefined") {
+        docsMiniAppWindow.setAccount(null);
+        docsMiniAppWindow.closeAll();
+      }
       await renderAccountScopeWaiting();
     }
     if (runtimeRefreshActive) throw new Error("正在刷新运行环境，请稍后再切换账号");
@@ -3238,6 +3247,10 @@ async function prepareDesktopAccountScope(
         if (typeof miniAppWindows !== "undefined") {
           miniAppWindows.setAccount(null);
           miniAppWindows.closeAll();
+        }
+        if (typeof docsMiniAppWindow !== "undefined") {
+          docsMiniAppWindow.setAccount(null);
+          docsMiniAppWindow.closeAll();
         }
         await renderAccountScopeWaiting();
         accountScopeReady = false;
@@ -3272,6 +3285,10 @@ async function commitDesktopAccountScope(
       if (typeof miniAppWindows !== "undefined") {
         miniAppWindows.setAccount(null);
         miniAppWindows.closeAll();
+      }
+      if (typeof docsMiniAppWindow !== "undefined") {
+        docsMiniAppWindow.setAccount(null);
+        docsMiniAppWindow.closeAll();
       }
     }
     if (transition.identity.kind === "guest" && desktopDeviceLock?.snapshot().sessionEnded) await desktopDeviceLock.completeLocalLogout();
@@ -3311,6 +3328,10 @@ async function renderAccountScopeWaiting(): Promise<void> {
   if (typeof miniAppWindows !== "undefined") {
     miniAppWindows.setAccount(null);
     miniAppWindows.closeAll();
+  }
+  if (typeof docsMiniAppWindow !== "undefined") {
+    docsMiniAppWindow.setAccount(null);
+    docsMiniAppWindow.closeAll();
   }
   if (uprightShellMode) return;
   if (activeHarnessOrigin !== null) await conversationWindows.prepareToClose();
@@ -3357,6 +3378,10 @@ async function switchAccountScopeRuntime(): Promise<void> {
   if (typeof miniAppWindows !== "undefined") {
     miniAppWindows.setAccount(null);
     miniAppWindows.closeAll();
+  }
+  if (typeof docsMiniAppWindow !== "undefined") {
+    docsMiniAppWindow.setAccount(null);
+    docsMiniAppWindow.closeAll();
   }
   desktopSessionSelection.invalidate();
   const store = accountScopeStore;
@@ -4420,6 +4445,24 @@ const miniAppWindows = installMiniAppWindowIpc({
   },
 });
 
+const docsMiniAppAssets = resolveDocsMiniAppAssetPaths(moduleDirectory, app.isPackaged, process.resourcesPath);
+const docsMiniAppWindow = installDocsMiniAppWindowIpc({
+  conversationSender: id => conversationWindows.isActive(id),
+  main: () => mainWindow,
+  origin: () => activeHarnessOrigin,
+  allowTestOrigin: () => runtimeEnvironment !== "prod",
+  docsPreload: () => docsMiniAppAssets.docsPreload,
+  toolbarPreload: () => docsMiniAppAssets.toolbarPreload,
+  toolbarHtmlPath: () => docsMiniAppAssets.toolbarHtmlPath,
+  appName: () => appName,
+  canOpen: () => {
+    if (appExitRequested) return { ok: false, reason: "应用正在退出，无法打开即我文档" };
+    if (desktopDeviceLock?.protected === true) return { ok: false, reason: "设备已锁定，请解锁后再打开即我文档" };
+    if (runtimeRefreshActive) return { ok: false, reason: "正在刷新运行环境，请稍后再试" };
+    return { ok: true };
+  },
+});
+
 const arkoQuickWindow = installArkoQuickWindow({
   main: () => mainWindow,
   origin: () => activeHarnessOrigin,
@@ -4730,9 +4773,9 @@ function createMainWindow(): void {
   mainWindow.on('closed', () => callWindow.dispose());
   mainWindow.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => { if (mainFrame && !inPlace) callWindow.dispose(); });
   mainWindow.webContents.on('render-process-gone', () => callWindow.dispose());
-  mainWindow.on('closed', () => { conversationWindows.closeAll(); miniAppWindows.closeAll(); arkoQuickWindow.invalidate(); });
-  mainWindow.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => { if (mainFrame && !inPlace) { conversationWindows.closeAll(); miniAppWindows.closeAll(); arkoQuickWindow.invalidate(); } });
-  mainWindow.webContents.on('render-process-gone', () => { conversationWindows.closeAll(); miniAppWindows.closeAll(); arkoQuickWindow.invalidate(); });
+  mainWindow.on('closed', () => { conversationWindows.closeAll(); miniAppWindows.closeAll(); docsMiniAppWindow.closeAll(); arkoQuickWindow.invalidate(); });
+  mainWindow.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => { if (mainFrame && !inPlace) { conversationWindows.closeAll(); miniAppWindows.closeAll(); docsMiniAppWindow.closeAll(); arkoQuickWindow.invalidate(); } });
+  mainWindow.webContents.on('render-process-gone', () => { conversationWindows.closeAll(); miniAppWindows.closeAll(); docsMiniAppWindow.closeAll(); arkoQuickWindow.invalidate(); });
   installNavigationPolicy(mainWindow);
   registerMacWindowDragRegionReinstall(process.platform, mainWindow, error => {
     logDiagnostic("mac-window-drag-region-failed", error);
