@@ -8,6 +8,8 @@ export const MINIAPP_WINDOW_UNIFIED_HEADER_HEIGHT_PX = 36;
 export const MINIAPP_WINDOW_NATIVE_HEADER_HEIGHT_PX = 34;
 export const MINIAPP_WINDOW_MAC_TRAFFIC_LIGHT_INSET_PX = 76;
 export const MINIAPP_WINDOW_CLOSE_FORCE_TIMEOUT_MS = 1_500;
+export const MINIAPP_WINDOW_STANDBY_WARM_DELAY_MS = 1_500;
+export const MINIAPP_WINDOW_STANDBY_IDLE_TTL_MS = 90_000;
 const MINIAPP_WINDOW_CASCADE_STEP_PX = 28;
 const MAX_TARGET_JSON_BYTES = 2_000_000;
 const MAX_PROMPT_LENGTH = 32_768;
@@ -76,6 +78,13 @@ export interface MiniAppWindowBoundsRequest {
   maximized?: boolean;
 }
 
+export interface MiniAppWindowLiveBounds {
+  width: number;
+  height: number;
+  maximized: boolean;
+  fullScreen: boolean;
+}
+
 export type MiniAppTeamScene = "family" | "company" | "class" | "circle";
 
 export interface MiniAppWindowTarget {
@@ -115,11 +124,14 @@ export interface MiniAppWindowHandle {
   maximize(): void;
   isMinimized(): boolean;
   isFullScreen?(): boolean;
+  isDestroyed?(): boolean;
   close(): void;
   destroy(): void;
   load(): Promise<void>;
   setTitle(title: string): void;
   setLayoutBounds(bounds: MiniAppWindowBoundsRequest): void;
+  getNormalBounds?(): MiniAppWindowLiveBounds;
+  prepareForClaim?(target: MiniAppWindowTarget, existingCount: number): void;
   send(event: string, value?: unknown): void;
   on(event: "closed", listener: () => void): void;
 }
@@ -137,6 +149,17 @@ interface MiniAppWindowEntry {
   openedAtMs?: number | undefined;
   closedNotified: boolean;
   forceCloseTimer?: ReturnType<typeof setTimeout> | undefined;
+}
+
+interface MiniAppStandbyEntry {
+  window: MiniAppWindowHandle;
+  scope: string;
+  account: string;
+  chromeMode: MiniAppWindowResolvedChrome["mode"];
+  load: Promise<void>;
+  loadFailed: boolean;
+  pendingContextResolve?: ((target: MiniAppWindowTarget | null) => void) | undefined;
+  idleTimer?: ReturnType<typeof setTimeout> | undefined;
 }
 
 export function normalizeMiniAppAccountKey(value: unknown): string | null {
@@ -305,22 +328,127 @@ export class MiniAppWindows {
   private pendingCreates = 0;
   private account: string | null = null;
   private readonly forceCloseTimeoutMs: number;
+  private readonly standbyWarmDelayMs: number;
+  private readonly standbyIdleTtlMs: number;
+  private standby: MiniAppStandbyEntry | null = null;
+  private standbyWarmTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(private readonly ports: {
     scope(): string;
     canOpen?(): MiniAppWindowOpenGuardResult;
     resolveChrome?(preferredChrome?: MiniAppWindowPreferredChrome): MiniAppWindowResolvedChrome;
     create(target: MiniAppWindowTarget, existingCount: number): MiniAppWindowHandle;
+    createStandby?(resolvedChrome: MiniAppWindowResolvedChrome): MiniAppWindowHandle | null;
     notifyClosed?(payload: MiniAppWindowClosedPayload): void;
     notifyPrefillArko?(payload: MiniAppWindowPrefillArkoPayload): void;
     forceCloseTimeoutMs?: number;
+    standbyWarmDelayMs?: number;
+    standbyIdleTtlMs?: number;
   }) {
     this.forceCloseTimeoutMs = ports.forceCloseTimeoutMs ?? MINIAPP_WINDOW_CLOSE_FORCE_TIMEOUT_MS;
+    this.standbyWarmDelayMs = ports.standbyWarmDelayMs ?? MINIAPP_WINDOW_STANDBY_WARM_DELAY_MS;
+    this.standbyIdleTtlMs = ports.standbyIdleTtlMs ?? MINIAPP_WINDOW_STANDBY_IDLE_TTL_MS;
   }
 
   get size(): number {
     this.reconcileScope();
     return this.entries.size + this.pendingCreates;
+  }
+
+  get hasStandby(): boolean {
+    return this.standby !== null;
+  }
+
+  private clearStandbyWarmTimer(): void {
+    if (this.standbyWarmTimer !== undefined) {
+      clearTimeout(this.standbyWarmTimer);
+      this.standbyWarmTimer = undefined;
+    }
+  }
+
+  private discardStandby(destroyWindow = true): void {
+    this.clearStandbyWarmTimer();
+    const current = this.standby;
+    if (!current) return;
+    this.standby = null;
+    if (current.idleTimer !== undefined) {
+      clearTimeout(current.idleTimer);
+      delete current.idleTimer;
+    }
+    const resolveWaiter = current.pendingContextResolve;
+    current.pendingContextResolve = undefined;
+    resolveWaiter?.(null);
+    if (destroyWindow && current.window.isDestroyed?.() !== true) {
+      current.window.destroy();
+    }
+  }
+
+  private scheduleWarmStandby(delayMs = this.standbyWarmDelayMs): void {
+    if (!this.ports.createStandby) return;
+    if (this.account === null || !this.canInteract()) return;
+    if (this.standby !== null) return;
+    if (this.entries.size + this.pendingCreates >= MAX_MINIAPP_WINDOWS) return;
+    this.clearStandbyWarmTimer();
+    const timer = setTimeout(() => {
+      this.standbyWarmTimer = undefined;
+      this.prepareStandbyNow();
+    }, Math.max(0, delayMs));
+    timer.unref?.();
+    this.standbyWarmTimer = timer;
+  }
+
+  private prepareStandbyNow(): void {
+    if (!this.ports.createStandby) return;
+    if (this.standby !== null) return;
+    const activeAccount = this.account;
+    if (activeAccount === null || !this.canInteract()) return;
+    if (this.entries.size + this.pendingCreates >= MAX_MINIAPP_WINDOWS) return;
+
+    const launchScope = this.ports.scope();
+    const resolvedChrome = this.ports.resolveChrome
+      ? this.ports.resolveChrome("unified-v1")
+      : { mode: "native" as const, heightPx: MINIAPP_WINDOW_NATIVE_HEADER_HEIGHT_PX };
+    let window: MiniAppWindowHandle | null = null;
+    try {
+      window = this.ports.createStandby(resolvedChrome);
+    } catch {
+      return;
+    }
+    if (!window) return;
+
+    const warm: MiniAppStandbyEntry = {
+      window,
+      scope: launchScope,
+      account: activeAccount,
+      chromeMode: resolvedChrome.mode,
+      load: Promise.resolve(),
+      loadFailed: false,
+    };
+    this.standby = warm;
+
+    window.on("closed", () => {
+      if (this.standby === warm) {
+        this.discardStandby(false);
+      }
+    });
+
+    const idleTimer = setTimeout(() => {
+      if (this.standby === warm) {
+        this.discardStandby(true);
+      }
+    }, Math.max(1_000, this.standbyIdleTtlMs));
+    idleTimer.unref?.();
+    warm.idleTimer = idleTimer;
+
+    warm.load = window.load().catch((error: unknown) => {
+      warm.loadFailed = true;
+      if (this.standby === warm) {
+        this.discardStandby(true);
+      }
+      throw error;
+    });
+    // Standby preload failures are non-fatal; the next open cleanly falls back to a fresh window.
+    void warm.load.catch(() => {});
   }
 
   private assertCanOpen(): void {
@@ -375,14 +503,33 @@ export class MiniAppWindows {
         this.forceDestroyEntry(entry, true);
       }
     }
+    if (
+      this.standby !== null
+      && (
+        this.standby.scope !== currentScope
+        || this.standby.account !== this.account
+        || !this.canInteract()
+        || this.standby.loadFailed
+        || this.standby.window.isDestroyed?.() === true
+      )
+    ) {
+      this.discardStandby(true);
+    }
   }
 
   setAccount(account: string | null): void {
     const normalized = normalizeMiniAppAccountKey(account);
+    const changed = normalized !== this.account;
     this.account = normalized;
     for (const entry of [...this.entries.values()]) {
       if (entry.target.accountKey !== normalized) {
         this.forceDestroyEntry(entry, true);
+      }
+    }
+    if (normalized === null || changed) {
+      this.discardStandby(true);
+      if (normalized !== null) {
+        this.scheduleWarmStandby();
       }
     }
   }
@@ -395,6 +542,18 @@ export class MiniAppWindows {
       return false;
     }
     return this.canInteract();
+  }
+
+  /** Used exclusively by `arkme-miniapp:active` IPC so parked standby renderers (including legacy plugins) are not falsely invalidated before claim. */
+  isActiveOrStandby(id: number): boolean {
+    if (this.isActive(id)) return true;
+    const warm = this.standby;
+    if (!warm || warm.window.id !== id) return false;
+    if (warm.scope !== this.ports.scope() || warm.account !== this.account || !this.canInteract() || warm.loadFailed) {
+      this.discardStandby(true);
+      return false;
+    }
+    return true;
   }
 
   context(id: number): MiniAppWindowTarget | undefined {
@@ -412,6 +571,22 @@ export class MiniAppWindows {
       };
     }
     return entry.target;
+  }
+
+  /** Resolves immediately for claimed windows; holds a zero-CPU pending promise for a warm standby renderer until claimed or discarded. */
+  awaitContext(id: number): MiniAppWindowTarget | null | Promise<MiniAppWindowTarget | null> {
+    this.reconcileScope();
+    if (!this.canInteract()) return null;
+    const live = this.context(id);
+    if (live !== undefined) return live;
+    const warm = this.standby;
+    if (warm && warm.window.id === id) {
+      return new Promise<MiniAppWindowTarget | null>((resolve) => {
+        warm.pendingContextResolve?.(null);
+        warm.pendingContextResolve = resolve;
+      });
+    }
+    return null;
   }
 
   focusExisting(accountKey: unknown, windowKey: unknown, expectedSessionId?: unknown): boolean {
@@ -535,8 +710,27 @@ export class MiniAppWindows {
     this.pendingCreates += 1;
     let window: MiniAppWindowHandle;
     let entry: MiniAppWindowEntry;
+    let claimedWarm: MiniAppStandbyEntry | null = null;
     try {
-      window = this.ports.create(resolvedTarget, this.entries.size);
+      const warm = this.standby;
+      if (
+        warm !== null
+        && warm.scope === launchScope
+        && warm.account === target.accountKey
+        && warm.chromeMode === resolvedChrome.mode
+        && !warm.loadFailed
+        && warm.window.isDestroyed?.() !== true
+      ) {
+        this.standby = null;
+        if (warm.idleTimer !== undefined) {
+          clearTimeout(warm.idleTimer);
+          delete warm.idleTimer;
+        }
+        claimedWarm = warm;
+        window = warm.window;
+      } else {
+        window = this.ports.create(resolvedTarget, this.entries.size);
+      }
       entry = {
         target: resolvedTarget,
         scope: launchScope,
@@ -544,35 +738,72 @@ export class MiniAppWindows {
         invalidated: false,
         closedNotified: false,
       };
+      const existingCountBeforeAdd = this.entries.size;
       this.entries.set(window.id, entry);
       window.on("closed", () => {
-        this.entries.delete(window.id);
-        this.emitClosedOnce(entry);
+        if (this.entries.get(window.id) === entry) {
+          this.entries.delete(window.id);
+          this.emitClosedOnce(entry);
+        }
       });
+      if (claimedWarm) {
+        try {
+          window.prepareForClaim?.(resolvedTarget, existingCountBeforeAdd);
+        } catch (claimErr) {
+          const resolveWaiter = claimedWarm.pendingContextResolve;
+          claimedWarm.pendingContextResolve = undefined;
+          resolveWaiter?.(null);
+          if (this.entries.has(window.id)) {
+            this.forceDestroyEntry(entry);
+          }
+          throw claimErr;
+        }
+      }
     } finally {
       this.pendingCreates -= 1;
     }
 
+    const cancelWarmContextWaiter = () => {
+      if (!claimedWarm?.pendingContextResolve) return;
+      const resolveWaiter = claimedWarm.pendingContextResolve;
+      claimedWarm.pendingContextResolve = undefined;
+      resolveWaiter(null);
+    };
+
     try {
-      await window.load();
+      if (claimedWarm) {
+        await claimedWarm.load;
+      } else {
+        await window.load();
+      }
       if (!this.entries.has(window.id)) {
+        cancelWarmContextWaiter();
         throw new Error("小程序窗口已关闭");
       }
       const postLoadGuard = this.ports.canOpen?.();
       if (postLoadGuard && !postLoadGuard.ok) {
+        cancelWarmContextWaiter();
         this.forceDestroyEntry(entry);
         throw new Error(postLoadGuard.reason);
       }
       if (!this.isActive(window.id)) {
+        cancelWarmContextWaiter();
         this.forceDestroyEntry(entry);
         throw new Error("账号或运行环境已切换，请重新打开小程序");
+      }
+      if (claimedWarm?.pendingContextResolve) {
+        const deliver = claimedWarm.pendingContextResolve;
+        claimedWarm.pendingContextResolve = undefined;
+        deliver(this.context(window.id) ?? resolvedTarget);
       }
       window.show();
       if (target.initialBounds?.maximized) {
         window.maximize();
       }
       window.focus();
+      this.scheduleWarmStandby();
     } catch (error) {
+      cancelWarmContextWaiter();
       if (this.entries.has(window.id)) {
         this.forceDestroyEntry(entry);
       }
@@ -616,6 +847,11 @@ export class MiniAppWindows {
     return true;
   }
 
+  getBounds(id: number): MiniAppWindowLiveBounds | null {
+    if (!this.isActive(id)) return null;
+    return this.entries.get(id)!.window.getNormalBounds?.() ?? null;
+  }
+
   prefillArko(id: number, prompt: unknown): boolean {
     if (!this.isActive(id) || typeof prompt !== "string") return false;
     const trimmed = prompt.trim();
@@ -645,6 +881,7 @@ export class MiniAppWindows {
   }
 
   closeAll(): void {
+    this.discardStandby(true);
     for (const entry of [...this.entries.values()]) {
       this.forceDestroyEntry(entry, true);
     }
