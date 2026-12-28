@@ -1225,8 +1225,12 @@ contextBridge.exposeInMainWorld("arkmeLongArticle", Object.freeze({
 // Capability marker plus narrowly scoped lifecycle actions; no generic IPC.
 contextBridge.exposeInMainWorld("arkmeAttachmentPreview", Object.freeze({
   version: 1,
+  capabilities: Object.freeze(["fit", "reveal-opener"]),
   focus: () => ipcRenderer.send("arkme-attachment-preview", "focus"),
   close: () => ipcRenderer.send("arkme-attachment-preview", "close"),
+  fit: (request: { contentWidth: number; contentHeight: number; kind?: "image" | "video" | "document"; force?: boolean; generation?: number }) =>
+    ipcRenderer.send("arkme-attachment-preview", "fit", request),
+  revealOpener: () => ipcRenderer.send("arkme-attachment-preview", "reveal-opener"),
 }));
 
 // Conversation windows expose only scoped lifecycle/state methods, never arbitrary IPC.
