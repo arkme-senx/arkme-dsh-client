@@ -126,7 +126,7 @@ import { installApplicationMenuForPlatform } from "./application-menu.js";
 import {
   type ArkmeDeepLinkIntent,
   ArkmeDeepLinkQueue,
-  createExtensionShareHarnessUrl,
+  createDeepLinkHarnessUrl,
   createProtocolClientRegistration,
   findArkmeDeepLink,
   parseArkmeDeepLink
@@ -1870,7 +1870,7 @@ async function deliverPendingDeepLink(): Promise<void> {
   ) {
     armStandaloneShellReadiness(window, standaloneCoreSupervisor, standaloneAuthAbort.signal);
   }
-  await window.loadURL(createExtensionShareHarnessUrl(activeHarnessOrigin, intent));
+  await window.loadURL(createDeepLinkHarnessUrl(activeHarnessOrigin, intent));
   deepLinks.markDelivered(intent);
   focusMainWindow();
 }
@@ -2491,7 +2491,7 @@ async function startUprightStandaloneCore(
         armStandaloneShellReadiness(window, supervisor, abort.signal);
         const intent = deepLinks.peek();
         const targetUrl = intent !== undefined
-          ? createExtensionShareHarnessUrl(ready.url, intent)
+          ? createDeepLinkHarnessUrl(ready.url, intent)
           : options?.initialRouteUrl !== undefined
             ? resolveInPlaceRefreshUrl(options.initialRouteUrl, options.previousOrigin ?? null, ready.origin)
             : ready.url;
@@ -5474,7 +5474,7 @@ async function renderState(
       window.webContents.id, state.url, activeAccountScope
     )) return;
     const intent = deepLinks.peek();
-    await window.loadURL(intent === undefined ? state.url : createExtensionShareHarnessUrl(state.url, intent));
+    await window.loadURL(intent === undefined ? state.url : createDeepLinkHarnessUrl(state.url, intent));
     if (intent !== undefined) deepLinks.markDelivered(intent);
     startupDiagnostics.cancel();
     if (authenticated && !authenticated.signal.aborted) {
