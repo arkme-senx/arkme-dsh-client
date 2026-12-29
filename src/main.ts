@@ -319,6 +319,29 @@ void diagnosticLogReady.catch(() => undefined);
 const processStartMs = Date.now();
 const cachedDesktopComputerNamePromise = readDesktopComputerName().catch(() => "");
 
+function redactDiagnosticUrl(rawUrl: string | undefined): string | undefined {
+  if (rawUrl === undefined || rawUrl === "") return rawUrl;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === "arkme:" || parsed.protocol === "arkme-test:") {
+      if (parsed.hostname === "miniapp") return `${parsed.protocol}//miniapp/open`;
+      if (parsed.hostname === "extensions" && parsed.pathname.startsWith("/share/")) {
+        return `${parsed.protocol}//extensions/share`;
+      }
+      return `${parsed.protocol}//${parsed.hostname}${parsed.pathname}`;
+    }
+    if (parsed.hash.startsWith("#/arkme/miniapp")) {
+      return `${parsed.origin}${parsed.pathname}#/arkme/miniapp`;
+    }
+    if (parsed.hash.startsWith("#/arkme/extensions/share/")) {
+      return `${parsed.origin}${parsed.pathname}#/arkme/extensions/share`;
+    }
+    return rawUrl;
+  } catch {
+    return rawUrl;
+  }
+}
+
 function formatDiagnosticLine(message: string, details?: unknown): string {
   const suffix = details === undefined
     ? ""
@@ -358,7 +381,7 @@ if (initialDeepLink !== undefined) {
 }
 
 logDiagnostic("process-start", {
-  argv: process.argv,
+  argv: process.argv.map(arg => redactDiagnosticUrl(arg) ?? arg),
   execPath: process.execPath,
   platform: process.platform,
   arch: process.arch,
@@ -5194,13 +5217,13 @@ function createMainWindow(): void {
       mainRendererRecoveryTimerGeneration = null;
     }
     handleMainFrameDocumentNavigation(url);
-    logDiagnostic("did-start-main-frame-navigation", { url });
+    logDiagnostic("did-start-main-frame-navigation", { url: redactDiagnosticUrl(url) });
     nativeBadges.releaseDirectory();
     desktopNotifications.markHarnessLoading();
   });
   mainWindow.webContents.on("did-finish-load", () => {
     mainRendererGone = false;
-    const loadedUrl = mainWindow?.webContents.getURL();
+    const loadedUrl = redactDiagnosticUrl(mainWindow?.webContents.getURL());
     logDiagnostic("did-finish-load", { url: loadedUrl });
     if (uprightShellMode) logUprightTiming("did-finish-load", { url: loadedUrl });
     if (runtimeRefreshActive && !runtimeRefreshOwnNavigation && mainWindow !== null && !mainWindow.isDestroyed()) {
@@ -5223,7 +5246,12 @@ function createMainWindow(): void {
   });
   mainWindow.webContents.on("did-fail-load", (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
     if (isMainFrame) invalidateStandaloneShellReadiness();
-    logDiagnostic("did-fail-load", { errorCode, errorDescription, validatedURL, isMainFrame });
+    logDiagnostic("did-fail-load", {
+      errorCode,
+      errorDescription,
+      validatedURL: redactDiagnosticUrl(validatedURL),
+      isMainFrame
+    });
     if (isMainFrame && errorCode !== -3 && !appExitRequested && !runtimeRefreshActive && uprightShellMode) {
       const coreOrigin = standaloneCoreSupervisor?.info?.origin;
       let matchesCore = false;
