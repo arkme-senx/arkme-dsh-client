@@ -27,8 +27,11 @@ const ALLOWED_MINIAPP_ROUTE_KEYS = new Set([
   "conversation_id",
   "tab",
   "subtab",
-  "date"
+  "date",
+  "source_kind"
 ]);
+
+const ALLOWED_ALERT_SOURCE_KINDS = new Set(["all", "prompt_input", "sop_doc"]);
 
 const ALLOWED_MINIAPP_QUERY_KEYS = new Set([
   "extensionid",
@@ -110,10 +113,32 @@ function sanitizeMiniAppPage(rawValue: string): string | undefined {
 function isValidMiniAppRouteParam(key: string, value: string): boolean {
   if (value === "" || value.length > 128 || value.includes("..") || value.includes("://")) return false;
   if (key === "team_ref" || key === "user_id") return POSITIVE_INT_PATTERN.test(value);
+  if (key === "source_kind") return ALLOWED_ALERT_SOURCE_KINDS.has(value);
   if (key === "team_jotmo_id") return TEAM_JOTMO_ID_PATTERN.test(value);
   if (key === "date") return isValidIsoCalendarDate(value);
   if (key === "tab" || key === "subtab") return value.length <= 64 && SAFE_ROUTE_VALUE_PATTERN.test(value);
   return SAFE_ROUTE_VALUE_PATTERN.test(value);
+}
+
+function isEncodedMiniAppIntentWithinLimits(intent: ArkmeMiniAppOpenDeepLink): boolean {
+  if (encodeURIComponent(intent.extensionId).length > ARKME_MINIAPP_DEEPLINK_MAX_FIELD_LEN) return false;
+  if (intent.shareRef !== undefined && encodeURIComponent(intent.shareRef).length > ARKME_MINIAPP_DEEPLINK_MAX_FIELD_LEN) {
+    return false;
+  }
+  if (intent.page !== undefined) {
+    const encodedPage = intent.page.split("/").map(encodeURIComponent).join("/");
+    if (encodedPage.length > ARKME_MINIAPP_DEEPLINK_MAX_FIELD_LEN) return false;
+  }
+  if (intent.params !== undefined) {
+    for (const [key, value] of Object.entries(intent.params)) {
+      if (
+        encodeURIComponent(key).length > ARKME_MINIAPP_DEEPLINK_MAX_FIELD_LEN
+        || encodeURIComponent(value).length > ARKME_MINIAPP_DEEPLINK_MAX_FIELD_LEN
+      ) return false;
+    }
+  }
+  const hash = `#/arkme/miniapp?${serializeMiniAppIntentParams(intent)}`;
+  return hash.length <= ARKME_MINIAPP_DEEPLINK_MAX_URI_LEN;
 }
 
 function parseMiniAppOpenDeepLink(raw: string, url: URL): ArkmeMiniAppOpenDeepLink | undefined {
@@ -127,6 +152,7 @@ function parseMiniAppOpenDeepLink(raw: string, url: URL): ArkmeMiniAppOpenDeepLi
   let extensionId: string | undefined;
   let shareRef: string | undefined;
   let page: string | undefined;
+  let rawUserId: string | undefined;
   const params: Record<string, string> = {};
   let paramCount = 0;
 
@@ -161,6 +187,10 @@ function parseMiniAppOpenDeepLink(raw: string, url: URL): ArkmeMiniAppOpenDeepLi
       page = safePage;
       continue;
     }
+    if (key === "user_id") {
+      rawUserId = value;
+      continue;
+    }
     if (key !== lowerKey || !ALLOWED_MINIAPP_ROUTE_KEYS.has(key) || !isValidMiniAppRouteParam(key, value)) {
       return undefined;
     }
@@ -168,14 +198,26 @@ function parseMiniAppOpenDeepLink(raw: string, url: URL): ArkmeMiniAppOpenDeepLi
     paramCount += 1;
   }
 
+  if (rawUserId !== undefined) {
+    if (rawUserId === "0" && page?.toLowerCase() === "alerts") {
+      // Contract: explicit user_id=0 on alerts means all-team alerts; normalize by omitting user_id.
+    } else if (!isValidMiniAppRouteParam("user_id", rawUserId)) {
+      return undefined;
+    } else {
+      params.user_id = rawUserId;
+      paramCount += 1;
+    }
+  }
+
   if (extensionId === undefined) return undefined;
-  return {
+  const intent: ArkmeMiniAppOpenDeepLink = {
     kind: "miniapp-open",
     extensionId,
     ...(page === undefined ? {} : { page }),
     ...(shareRef === undefined ? {} : { shareRef }),
     ...(paramCount === 0 ? {} : { params })
   };
+  return isEncodedMiniAppIntentWithinLimits(intent) ? intent : undefined;
 }
 
 export function parseArkmeDeepLink(
