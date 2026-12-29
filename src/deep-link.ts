@@ -110,6 +110,68 @@ function sanitizeMiniAppPage(rawValue: string): string | undefined {
   return cleaned;
 }
 
+function canOmitZeroUserId(page: string | undefined, hasTaskLocator: boolean): boolean {
+  const lowerPage = page?.toLowerCase();
+  return lowerPage === "alerts" || ((lowerPage === "task" || !lowerPage) && hasTaskLocator);
+}
+
+export function redactDiagnosticUrl(rawUrl: string | undefined): string | undefined {
+  if (rawUrl === undefined || rawUrl === "") return rawUrl;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === "arkme:" || parsed.protocol === "arkme-test:") {
+      if (parsed.hostname === "miniapp") return `${parsed.protocol}//miniapp/open`;
+      if (parsed.hostname === "extensions" && parsed.pathname.startsWith("/share/")) {
+        return `${parsed.protocol}//extensions/share`;
+      }
+      return `${parsed.protocol}//${parsed.hostname}${parsed.pathname}`;
+    }
+    if (parsed.hash.startsWith("#/arkme/miniapp")) {
+      return `${parsed.origin}${parsed.pathname}#/arkme/miniapp`;
+    }
+    if (parsed.hash.startsWith("#/arkme/extensions/share/")) {
+      return `${parsed.origin}${parsed.pathname}#/arkme/extensions/share`;
+    }
+    return rawUrl;
+  } catch {
+    return rawUrl;
+  }
+}
+
+function redactDiagnosticText(text: string, targetUrl?: string): string {
+  let out = text;
+  if (targetUrl !== undefined && targetUrl !== "") {
+    const redactedTarget = redactDiagnosticUrl(targetUrl);
+    if (redactedTarget !== undefined && redactedTarget !== targetUrl) {
+      out = out.split(targetUrl).join(redactedTarget);
+    }
+  }
+  return out.replace(
+    /(?:arkme(?:-test)?:\/\/[^\s"'()<>]+|https?:\/\/[^\s"'()<>]+#\/arkme\/(?:miniapp|extensions\/share\/)[^\s"'()<>]+)/gi,
+    match => redactDiagnosticUrl(match) ?? match
+  );
+}
+
+export function sanitizeNavigationError(error: unknown, targetUrl: string): Error {
+  const rawMessage = error instanceof Error ? error.message : String(error);
+  const sanitized = new Error(redactDiagnosticText(rawMessage, targetUrl));
+  if (error instanceof Error) {
+    sanitized.name = error.name;
+    if (error.stack !== undefined) {
+      sanitized.stack = redactDiagnosticText(error.stack, targetUrl);
+    }
+    const code = (error as { code?: unknown }).code;
+    const errno = (error as { errno?: unknown }).errno;
+    if (typeof code === "string" || typeof code === "number") {
+      (sanitized as { code?: string | number }).code = code;
+    }
+    if (typeof errno === "number") {
+      (sanitized as { errno?: number }).errno = errno;
+    }
+  }
+  return sanitized;
+}
+
 function isValidMiniAppRouteParam(key: string, value: string): boolean {
   if (value === "" || value.length > 128 || value.includes("..") || value.includes("://")) return false;
   if (key === "team_ref" || key === "user_id") return POSITIVE_INT_PATTERN.test(value);
@@ -199,8 +261,9 @@ function parseMiniAppOpenDeepLink(raw: string, url: URL): ArkmeMiniAppOpenDeepLi
   }
 
   if (rawUserId !== undefined) {
-    if (rawUserId === "0" && page?.toLowerCase() === "alerts") {
-      // Contract: explicit user_id=0 on alerts means all-team alerts; normalize by omitting user_id.
+    const hasTaskLocator = Boolean(params.ticket_uid || params.task_id || params.conversation_id);
+    if (rawUserId === "0" && canOmitZeroUserId(page, hasTaskLocator)) {
+      // Contract: explicit user_id=0 means all-team alerts or server-resolved task owner; omit it.
     } else if (!isValidMiniAppRouteParam("user_id", rawUserId)) {
       return undefined;
     } else {

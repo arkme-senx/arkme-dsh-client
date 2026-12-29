@@ -129,7 +129,9 @@ import {
   createDeepLinkHarnessUrl,
   createProtocolClientRegistration,
   findArkmeDeepLink,
-  parseArkmeDeepLink
+  parseArkmeDeepLink,
+  redactDiagnosticUrl,
+  sanitizeNavigationError
 } from "./deep-link.js";
 import { DesktopController } from "./desktop-controller.js";
 import { openExternalBrowser, showRecordingLinkError } from "./external-browser.js";
@@ -318,29 +320,6 @@ void diagnosticLogReady.catch(() => undefined);
 
 const processStartMs = Date.now();
 const cachedDesktopComputerNamePromise = readDesktopComputerName().catch(() => "");
-
-function redactDiagnosticUrl(rawUrl: string | undefined): string | undefined {
-  if (rawUrl === undefined || rawUrl === "") return rawUrl;
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol === "arkme:" || parsed.protocol === "arkme-test:") {
-      if (parsed.hostname === "miniapp") return `${parsed.protocol}//miniapp/open`;
-      if (parsed.hostname === "extensions" && parsed.pathname.startsWith("/share/")) {
-        return `${parsed.protocol}//extensions/share`;
-      }
-      return `${parsed.protocol}//${parsed.hostname}${parsed.pathname}`;
-    }
-    if (parsed.hash.startsWith("#/arkme/miniapp")) {
-      return `${parsed.origin}${parsed.pathname}#/arkme/miniapp`;
-    }
-    if (parsed.hash.startsWith("#/arkme/extensions/share/")) {
-      return `${parsed.origin}${parsed.pathname}#/arkme/extensions/share`;
-    }
-    return rawUrl;
-  } catch {
-    return rawUrl;
-  }
-}
 
 function logDiagnostic(message: string, details?: unknown): void {
   const suffix = details === undefined
@@ -1515,7 +1494,12 @@ async function deliverPendingDeepLink(): Promise<void> {
   ) {
     armStandaloneShellReadiness(window, standaloneCoreSupervisor, standaloneAuthAbort.signal);
   }
-  await window.loadURL(createDeepLinkHarnessUrl(activeHarnessOrigin, intent));
+  const targetUrl = createDeepLinkHarnessUrl(activeHarnessOrigin, intent);
+  try {
+    await window.loadURL(targetUrl);
+  } catch (error) {
+    throw sanitizeNavigationError(error, targetUrl);
+  }
   deepLinks.markDelivered(intent);
   focusMainWindow();
 }
@@ -1964,12 +1948,20 @@ async function navigateWindowForStandaloneLaunch(
     window.webContents.isCrashed()
   );
   if (mode === "load") {
-    await window.loadURL(targetUrl);
+    try {
+      await window.loadURL(targetUrl);
+    } catch (error) {
+      throw sanitizeNavigationError(error, targetUrl);
+    }
     return;
   }
   if (mode === "hash-then-reload") {
     // Update the fragment first so reloadIgnoringCache() fetches the exact target URL.
-    await window.loadURL(targetUrl);
+    try {
+      await window.loadURL(targetUrl);
+    } catch (error) {
+      throw sanitizeNavigationError(error, targetUrl);
+    }
     if (window.isDestroyed() || window.webContents.isDestroyed()) return;
   }
   const contents = window.webContents;
@@ -5107,7 +5099,12 @@ async function renderState(
       window.webContents.id, state.url, activeAccountScope
     )) return;
     const intent = deepLinks.peek();
-    await window.loadURL(intent === undefined ? state.url : createDeepLinkHarnessUrl(state.url, intent));
+    const targetUrl = intent === undefined ? state.url : createDeepLinkHarnessUrl(state.url, intent);
+    try {
+      await window.loadURL(targetUrl);
+    } catch (error) {
+      throw sanitizeNavigationError(error, targetUrl);
+    }
     if (intent !== undefined) deepLinks.markDelivered(intent);
     startupDiagnostics.cancel();
     if (authenticated && !authenticated.signal.aborted) {

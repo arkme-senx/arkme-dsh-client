@@ -5,7 +5,8 @@ import {
   createProtocolClientRegistration,
   createExtensionShareHarnessUrl,
   findArkmeDeepLink,
-  parseArkmeDeepLink
+  parseArkmeDeepLink,
+  sanitizeNavigationError
 } from "../src/deep-link.js";
 
 const SHARE_REF = "extshare_0123456789abcdef0123456789abcdef";
@@ -260,6 +261,36 @@ describe("Arkme desktop deep links", () => {
       params: { source_kind: "all", user_id: "11" }
     });
     expect(parseArkmeDeepLink(`arkme://miniapp/open?extensionId=${extId}&page=member&user_id=0`)).toBeUndefined();
+    expect(parseArkmeDeepLink(`arkme://miniapp/open?extensionId=${extId}&page=task&user_id=0`)).toBeUndefined();
+    expect(parseArkmeDeepLink(`arkme://miniapp/open?extensionId=${extId}&page=task&user_id=0&conversation_id=conv-1`)).toEqual({
+      kind: "miniapp-open",
+      extensionId: extId,
+      page: "task",
+      params: { conversation_id: "conv-1" }
+    });
+    expect(parseArkmeDeepLink(`arkme://miniapp/open?extensionId=${extId}&user_id=0&ticket_uid=t-9`)).toEqual({
+      kind: "miniapp-open",
+      extensionId: extId,
+      params: { ticket_uid: "t-9" }
+    });
     expect(parseArkmeDeepLink(`arkme://miniapp/open?extensionId=${extId}&page=alerts&source_kind=unknown`)).toBeUndefined();
+  });
+
+  test("sanitizes deep-link URLs out of navigation error messages and stacks while preserving code and errno", () => {
+    const extId = "mp-0123456789abcdef0123456789abcdef";
+    const targetUrl = `http://127.0.0.1:41234/#/arkme/miniapp?extensionId=${extId}&shareRef=${SHARE_REF}&ticket_uid=secret-1`;
+    const rawError = Object.assign(
+      new Error(`ERR_FAILED (-2) loading '${targetUrl}'`),
+      { code: "ERR_FAILED", errno: -2 }
+    );
+    rawError.stack = `Error: ERR_FAILED (-2) loading '${targetUrl}'\n    at navigate (${targetUrl}:1:1)`;
+    const sanitized = sanitizeNavigationError(rawError, targetUrl) as Error & { code?: string; errno?: number };
+    expect(sanitized.code).toBe("ERR_FAILED");
+    expect(sanitized.errno).toBe(-2);
+    expect(sanitized.message).toContain("http://127.0.0.1:41234/#/arkme/miniapp");
+    expect(sanitized.message).not.toContain(SHARE_REF);
+    expect(sanitized.message).not.toContain("secret-1");
+    expect(sanitized.stack).not.toContain(SHARE_REF);
+    expect(sanitized.stack).not.toContain("secret-1");
   });
 });
