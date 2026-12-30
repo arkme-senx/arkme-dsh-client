@@ -7,6 +7,7 @@ export interface HarnessSupervisorPort {
   start(workspacePath: string): Promise<void>;
   restart(workspacePath: string): Promise<void>;
   stop(reason: StopReason): Promise<void>;
+  forceKillNow?(): void;
   onState(listener: (state: HarnessState) => void): () => void;
 }
 
@@ -75,5 +76,9 @@ export class DesktopController {
 
   async stop(reason: StopReason): Promise<void> {
     await this.supervisor.stop(reason);
+  }
+
+  forceKillNow(): void {
+    this.supervisor.forceKillNow?.();
   }
 }

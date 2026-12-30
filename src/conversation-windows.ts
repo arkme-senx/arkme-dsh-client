@@ -49,8 +49,9 @@ export class ConversationWindows {
   private loadFailed = false;
   private locks = new Map<string, {sender: number; token: string}>();
   private submissions = new Map<string, {sender: number; key: string}>();
-  constructor(private readonly ports: { scope(): string; create(target: ConversationTarget): ConversationWindow; notify(event: ConversationEvent): void; persistence?(account: string): ConversationDraftPersistence | undefined }) {}
+  constructor(private readonly ports: { scope(): string; create(target: ConversationTarget): ConversationWindow; notify(event: ConversationEvent): void; persistence?(account: string): ConversationDraftPersistence | undefined; canOpen?(): boolean }) {}
   get size() { return this.entries.size; }
+  hasActiveSubmissions(): boolean { return this.submissions.size > 0; }
   setAccount(account: string | null): Promise<void> {
     if (account === this.account && this.accountScope === this.ports.scope() && !this.loadFailed) return this.hydration;
     const generation = ++this.generation;
@@ -89,6 +90,9 @@ export class ConversationWindows {
         if (entry.window.isMinimized()) entry.window.restore(); entry.window.show(); entry.window.focus(); return;
       }
     }
+    if (this.ports.canOpen && !this.ports.canOpen()) {
+      throw new Error('应用正在退出，暂不能打开新会话窗口');
+    }
     const target = structuredClone(raw);
     const bootstrap = validateConversationBootstrap(initialState, target);
     const window = this.ports.create(target);
@@ -109,7 +113,17 @@ export class ConversationWindows {
     const entry = this.entries.get(id);
     return !!entry && entry.target.accountKey === this.account && entry.scope === this.ports.scope();
   }
-  closeAll(): void { this.closing.clear(); for (const entry of [...this.entries.values()]) { if (entry.window.destroy) entry.window.destroy(); else entry.window.close(); } this.entries.clear(); this.locks.clear(); this.submissions.clear(); }
+  closeAll(): void {
+    this.closing.clear();
+    this.locks.clear();
+    this.submissions.clear();
+    const pending = [...this.entries.values()];
+    this.entries.clear();
+    for (const entry of pending) {
+      if (entry.window.destroy) entry.window.destroy();
+      else entry.window.close();
+    }
+  }
   deferClose(id: number): boolean {
     if (![...this.submissions.values()].some(item => item.sender === id)) return false;
     this.closing.add(id); return true;
@@ -132,7 +146,7 @@ export class ConversationWindows {
     return (event.kind === 'draft' || event.kind === 'article') ? this.persistence?.save(event) ?? Promise.resolve() : Promise.resolve();
   }
   acquire(sender: number, key: string, token = key): boolean {
-    if ((sender !== 0 && !this.isActive(sender)) || this.locks.has(key) || this.submissions.has(token)) return false;
+    if ((this.ports.canOpen && !this.ports.canOpen()) || (sender !== 0 && !this.isActive(sender)) || this.locks.has(key) || this.submissions.has(token)) return false;
     this.locks.set(key, {sender, token}); this.submissions.set(token, {sender, key});
     this.publish(-1, {kind: 'busy', key, value: true}); return true;
   }

@@ -2,7 +2,36 @@ import {beforeEach, expect, it, vi} from 'vitest';
 import {EventEmitter} from 'node:events';
 vi.mock('electron', async () => {
  const {EventEmitter}=await import('node:events');
- return {ipcMain:Object.assign(new EventEmitter(),{handle:vi.fn()}),BrowserWindow:{getAllWindows:vi.fn(()=>[])},dialog:{showErrorBox:vi.fn()},shell:{openExternal:vi.fn()}};
+ class MockBrowserWindow extends EventEmitter {
+  static getAllWindows=vi.fn(()=>[]);
+  static lastCreated:any=null;
+  static nextId=100;
+  webContents:any;
+  destroyed=false;
+  constructor(){
+   super();
+   const frame={url:'http://127.0.0.1:1111/?arkmeConversation=1'};
+   this.webContents=Object.assign(new EventEmitter(),{
+    id:MockBrowserWindow.nextId++,
+    mainFrame:frame,
+    getURL:()=>frame.url,
+    send:vi.fn(),
+    setWindowOpenHandler:vi.fn(),
+    isDestroyed:()=>this.destroyed,
+    isCrashed:()=>false,
+   });
+   MockBrowserWindow.lastCreated=this;
+  }
+  loadURL=vi.fn(async()=>{});
+  show=vi.fn();
+  focus=vi.fn();
+  restore=vi.fn();
+  isMinimized=()=>false;
+  isDestroyed=()=>this.destroyed;
+  close=vi.fn(()=>{const ev={preventDefault:vi.fn()};this.emit('close',ev);if(!ev.preventDefault.mock.calls.length){this.destroyed=true;this.emit('closed');}});
+  destroy=vi.fn(()=>{this.destroyed=true;this.emit('closed');});
+ }
+ return {ipcMain:Object.assign(new EventEmitter(),{handle:vi.fn()}),BrowserWindow:MockBrowserWindow,dialog:{showErrorBox:vi.fn()},shell:{openExternal:vi.fn()}};
 });
 import {ipcMain, BrowserWindow} from 'electron';
 import {ConversationDraftSaveError, installConversationWindowIpc} from '../src/conversation-window-ipc.js';
@@ -127,4 +156,71 @@ it('rejects unconfigured native persistence rather than acknowledging memory-onl
  // Reinstall with a runtime that has not selected its Profile directory yet.
  const manager=installConversationWindowIpc({main:()=>({webContents:event.sender,isDestroyed:()=>false}) as any,origin:()=>event.senderFrame.url.slice(0,-1),scope:()=> 'profile',preload:()=> 'unused',draftsDirectory:()=>null});
  await expect(manager.setAccount('test:7')).rejects.toThrow();
+});
+it('marks conversation windows close-prepared and clears deferred submissions on closeAll()',async()=>{
+ const {manager}=setup();
+ await manager.setAccount('prod:7');
+ await manager.open({accountKey:'prod:7',sourceKey:'chat:1',source:{kind:'private_chat',sourceRef:'chat:1',displayName:'Alice'}});
+ const child=(BrowserWindow as any).lastCreated;
+ expect(child).toBeTruthy();
+ manager.acquire(child.webContents.id,'draft:1','tok:1');
+ const closeEvent={preventDefault:vi.fn()};
+ child.emit('close',closeEvent);
+ expect(closeEvent.preventDefault).toHaveBeenCalledOnce();
+
+ // Simulate a window that fires 'close' synchronously before 'closed' during teardown.
+ let closeInterceptedDuringCloseAll=false;
+ child.destroy.mockImplementationOnce(()=>{
+  const ev={preventDefault:()=>{closeInterceptedDuringCloseAll=true;}};
+  child.emit('close',ev);
+  child.destroyed=true;
+  child.emit('closed');
+ });
+ manager.closeAll();
+ expect(child.destroy).toHaveBeenCalledOnce();
+ expect(closeInterceptedDuringCloseAll).toBe(false);
+});
+it('distinguishes explicit draft save failure from flush timeout',async()=>{
+ const {manager,ready,acknowledge}=setup();
+ ready(true);
+ const explicitFailure=manager.prepareToClose();
+ acknowledge(false);
+ await expect(explicitFailure).rejects.toMatchObject({name:'ConversationDraftSaveError',timedOut:false});
+
+ vi.useFakeTimers();
+ try {
+  ready(true);
+  const timeoutFailure=manager.prepareToClose();
+  const assertion=expect(timeoutFailure).rejects.toMatchObject({name:'ConversationDraftSaveError',timedOut:true});
+  await vi.advanceTimersByTimeAsync(5001);
+  await assertion;
+ } finally {
+  vi.useRealTimers();
+ }
+});
+it('exposes hasActiveSubmissions and blocks opening new conversation windows when canOpen is false',async()=>{
+ const {event}=setup();
+ let allowOpen=true;
+ const manager=installConversationWindowIpc({
+  main:()=>({webContents:event.sender,isDestroyed:()=>false}) as any,
+  origin:()=>event.senderFrame.url.slice(0,-1),
+  scope:()=> 'profile',
+  preload:()=> 'unused',
+  canOpen:()=>allowOpen,
+ });
+ await manager.setAccount('prod:7');
+ expect(manager.hasActiveSubmissions()).toBe(false);
+ await manager.open({accountKey:'prod:7',sourceKey:'chat:1',source:{kind:'private_chat',sourceRef:'chat:1',displayName:'Alice'}});
+ const child=(BrowserWindow as any).lastCreated;
+ manager.acquire(child.webContents.id,'draft:1','tok:1');
+ expect(manager.hasActiveSubmissions()).toBe(true);
+ manager.release(child.webContents.id,'draft:1','tok:1');
+ expect(manager.hasActiveSubmissions()).toBe(false);
+
+ allowOpen=false;
+ await expect(manager.open({accountKey:'prod:7',sourceKey:'chat:2',source:{kind:'private_chat',sourceRef:'chat:2',displayName:'Bob'}})).rejects.toThrow('正在退出');
+ expect(manager.acquire(child.webContents.id,'draft:2','tok:2')).toBe(false);
+ allowOpen=true;
+ expect(manager.acquire(child.webContents.id,'draft:2','tok:2')).toBe(true);
+ manager.release(child.webContents.id,'draft:2','tok:2');
 });
