@@ -1094,30 +1094,9 @@ if (!hasSingleInstanceLock) {
   // Register POSIX signal handlers after app.whenReady() so they override Electron's
   // native PostCreateMainMessageLoop SIGTERM/SIGINT handler instead of being replaced by it.
   actionQueue = app.whenReady().then(() => {
-    installProcessSignalHandlers();
+    if (typeof installProcessSignalHandlers === "function") installProcessSignalHandlers();
     return bootstrap();
   }).catch(showFatalBootstrapError);
-}
-
-let processSignalHandlersInstalled = false;
-function installProcessSignalHandlers(): void {
-  if (processSignalHandlersInstalled) return;
-  processSignalHandlersInstalled = true;
-  const handleProcessSignal = (signal: "SIGTERM" | "SIGINT"): void => {
-    logDiagnosticSync("process-signal-received", { signal });
-    clearRuntimeTransientRetryTimer();
-    startupDiagnostics.cancel();
-    if (appQuitGuard === null) {
-      forceKillChildProcessesForExit();
-      disposeChildWindowsForExit();
-      conversationQuitPrepared = true;
-      app.exit(signal === "SIGINT" ? 130 : 143);
-      return;
-    }
-    appQuitGuard.handleSignal(signal);
-  };
-  process.on("SIGTERM", () => handleProcessSignal("SIGTERM"));
-  process.on("SIGINT", () => handleProcessSignal("SIGINT"));
 }
 
 function registerApplicationLifecycle(): void {
@@ -1228,6 +1207,27 @@ function registerApplicationLifecycle(): void {
     desktopLocationPermission?.dispose();
     desktopLocationPermission = null;
   });
+}
+
+let processSignalHandlersInstalled = false;
+function installProcessSignalHandlers(): void {
+  if (processSignalHandlersInstalled) return;
+  processSignalHandlersInstalled = true;
+  const handleProcessSignal = (signal: "SIGTERM" | "SIGINT"): void => {
+    logDiagnosticSync("process-signal-received", { signal });
+    clearRuntimeTransientRetryTimer();
+    startupDiagnostics.cancel();
+    if (appQuitGuard === null) {
+      forceKillChildProcessesForExit();
+      disposeChildWindowsForExit();
+      conversationQuitPrepared = true;
+      app.exit(signal === "SIGINT" ? 130 : 143);
+      return;
+    }
+    appQuitGuard.handleSignal(signal);
+  };
+  process.on("SIGTERM", () => handleProcessSignal("SIGTERM"));
+  process.on("SIGINT", () => handleProcessSignal("SIGINT"));
 }
 
 function isDshGenerationActive(expectedGeneration?: number): boolean {
@@ -2413,7 +2413,7 @@ async function startUprightStandaloneCore(
       }).catch(() => undefined);
     }
     const desktopComputerName = await cachedDesktopComputerNamePromise;
-    if (appExitRequested || appQuitGuard?.isQuitting() === true) {
+    if (appExitRequested || (typeof appQuitGuard !== "undefined" && appQuitGuard?.isQuitting() === true)) {
       throw new InPlaceRefreshCancelledError();
     }
     throwIfRefreshCancelled(options?.signal);
