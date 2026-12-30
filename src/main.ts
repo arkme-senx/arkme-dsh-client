@@ -1478,16 +1478,11 @@ async function stopHarnessForExit(options?: { mode?: "update" | "quit" | "signal
   const startedAt = Date.now();
   if (isStrictUpdate) {
     if (longArticleWindows.size > 0) throw new Error("请先保存并关闭长文窗口，再重试更新或退出");
+    await conversationWindows.prepareToClose();
+    desktopSessionSelection.invalidate();
+    await desktopSessionSelection.flush();
+    if (longArticleWindows.size > 0) throw new Error("请先保存并关闭长文窗口，再重试更新或退出");
     appExitRequested = true;
-    try {
-      await conversationWindows.prepareToClose();
-      desktopSessionSelection.invalidate();
-      await desktopSessionSelection.flush();
-      if (longArticleWindows.size > 0) throw new Error("请先保存并关闭长文窗口，再重试更新或退出");
-    } catch (error) {
-      if (typeof appQuitGuard === "undefined" || appQuitGuard?.isQuitting() !== true) appExitRequested = false;
-      throw error;
-    }
   } else if (isSignal) {
     logDiagnosticSync("app-quit-started", { mode, signal: options?.signal ?? null });
     if (typeof longArticleWindows !== "undefined") longArticleWindows.forceCloseAll();
@@ -4731,7 +4726,7 @@ const conversationWindows = installConversationWindowIpc({
   draftsDirectory: () => activeAccountScope ? path.join(path.dirname(activeAccountScope.settingsPath), 'conversation-drafts') : null,
   onDraftSaveError: error => logDiagnostic('conversation-draft-save-failed', error),
   preload: () => resolveArkmePreloadPath(moduleDirectory, app.isPackaged, process.resourcesPath),
-  canOpen: () => !appExitRequested && appQuitGuard?.isQuitting() !== true,
+  canOpen: () => !appExitRequested && !appUpdateNotices.isInstalling() && appQuitGuard?.isQuitting() !== true,
 });
 
 const longArticleWindows = installLongArticleWindowIpc({
@@ -4743,7 +4738,7 @@ const longArticleWindows = installLongArticleWindowIpc({
   preload: () => resolveArkmePreloadPath(moduleDirectory, app.isPackaged, process.resourcesPath),
   onQuitTimeout: windowIds => logDiagnosticSync("long-article-quit-timeout", { windowIds }),
   onQuitWaiting: windowIds => logDiagnostic("long-article-quit-waiting-user", { windowIds }),
-  canOpen: () => !appExitRequested && appQuitGuard?.isQuitting() !== true,
+  canOpen: () => !appExitRequested && !appUpdateNotices.isInstalling() && appQuitGuard?.isQuitting() !== true,
 });
 
 const miniAppWindows = installMiniAppWindowIpc({
