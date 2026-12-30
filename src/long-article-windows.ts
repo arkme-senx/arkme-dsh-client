@@ -15,11 +15,13 @@ export interface ArticleWindow {
   restore(): void;
   isMinimized(): boolean;
   close(): void;
+  destroy?(): void;
   load(): Promise<void>;
   send(event: string, value?: unknown): void;
   on(event: "close", listener: (event: { preventDefault(): void }) => void): void;
   on(event: "closed", listener: () => void): void;
 }
+const DEFAULT_LONG_ARTICLE_QUIT_TIMEOUT_MS = 5_000;
 interface Entry {
   target: LongArticleTarget;
   scope: string;
@@ -28,16 +30,28 @@ interface Entry {
   closing: boolean;
   published: boolean;
   ready: boolean;
+  closeAcknowledged: boolean;
 }
 export class LongArticleWindows {
   private entries = new Map<number, Entry>();
   private account: string | null = null;
   private quit: (() => void) | undefined;
+  private quitTimer: ReturnType<typeof setTimeout> | undefined;
+  private quitAttemptToken = 0;
+  private quitRequestedIds = new Set<number>();
+  private readonly quitTimeoutMs: number;
   constructor(private readonly ports: {
     scope(): string;
     create(target: LongArticleTarget): ArticleWindow;
     notify(value: LongArticleTarget & { item: unknown }): void;
-  }) {}
+    quitTimeoutMs?: number;
+    onQuitTimeout?: (windowIds: number[]) => void;
+    onQuitWaiting?: (windowIds: number[]) => void;
+    probeResponsive?: (id: number) => Promise<boolean>;
+    canOpen?: () => boolean;
+  }) {
+    this.quitTimeoutMs = ports.quitTimeoutMs ?? DEFAULT_LONG_ARTICLE_QUIT_TIMEOUT_MS;
+  }
   get size(): number { return this.entries.size; }
   setAccount(account: string | null): void {
     this.account = account;
@@ -87,8 +101,11 @@ export class LongArticleWindows {
         entry.window.show(); entry.window.focus(); return;
       }
     }
+    if (this.quit !== undefined || (this.ports.canOpen && !this.ports.canOpen())) {
+      throw new Error("应用正在退出，暂不能打开新长文窗口");
+    }
     const window = this.ports.create(target);
-    const entry: Entry = { target, scope: this.ports.scope(), window, invalidated: false, closing: false, published: false, ready: false };
+    const entry: Entry = { target, scope: this.ports.scope(), window, invalidated: false, closing: false, published: false, ready: false, closeAcknowledged: false };
     this.entries.set(window.id, entry);
     window.on("close", event => {
       if (entry.closing || !entry.ready) return;
@@ -96,12 +113,20 @@ export class LongArticleWindows {
     });
     window.on("closed", () => {
       this.entries.delete(window.id);
-      if (!this.entries.size && this.quit) { const quit = this.quit; this.quit = undefined; quit(); }
+      this.quitRequestedIds.delete(window.id);
+      if (!this.entries.size && this.quit) {
+        this.clearQuitTimer();
+        this.quitRequestedIds.clear();
+        const quit = this.quit;
+        this.quit = undefined;
+        quit();
+      }
     });
     try { await window.load(); window.show(); }
-    catch (error) { this.cancelClose(); this.finishClose(window.id); throw error; }
+    catch (error) { this.finishClose(window.id); throw error; }
   }
   ready(id: number): void { const entry = this.entries.get(id); if (entry) entry.ready = true; }
+  markCloseAcknowledged(id: number): void { const entry = this.entries.get(id); if (entry) entry.closeAcknowledged = true; }
   context(id: number): LongArticleTarget | undefined { return this.entries.get(id)?.target; }
   isActive(id: number): boolean {
     const entry = this.entries.get(id);
@@ -119,12 +144,120 @@ export class LongArticleWindows {
     const entry = this.entries.get(id);
     if (entry) { entry.closing = true; entry.window.close(); }
   }
-  cancelClose(): void { this.quit = undefined; }
+  cancelClose(): void {
+    this.quitAttemptToken += 1;
+    this.clearQuitTimer();
+    this.quitRequestedIds.clear();
+    this.quit = undefined;
+  }
+  forceCloseAll(): void {
+    this.quitAttemptToken += 1;
+    this.clearQuitTimer();
+    this.quitRequestedIds.clear();
+    this.quit = undefined;
+    for (const entry of [...this.entries.values()]) {
+      entry.closing = true;
+      try {
+        if (entry.window.destroy) entry.window.destroy();
+        else entry.window.close();
+      } catch {}
+    }
+    this.entries.clear();
+  }
   requestQuit(quit: () => void): boolean {
     if (!this.entries.size) return false;
-    if (this.quit) return true;
+    // Coalesce while a timeout check is active; allow a fresh probe if a previous check kept alive editors waiting.
+    if (this.quit && this.quitTimer !== undefined) return true;
     this.quit = quit;
-    for (const entry of this.entries.values()) { entry.window.show(); if (entry.ready) entry.window.send("request-close", undefined); else entry.window.close(); }
+    this.quitRequestedIds.clear();
+    const token = ++this.quitAttemptToken;
+    this.quitTimer = setTimeout(() => {
+      void this.handleQuitTimeout(token);
+    }, this.quitTimeoutMs);
+    this.quitTimer.unref?.();
+    for (const entry of [...this.entries.values()]) {
+      entry.closeAcknowledged = false;
+      this.quitRequestedIds.add(entry.window.id);
+      if (entry.ready) {
+        try {
+          entry.window.show();
+          entry.window.send("request-close", undefined);
+        } catch {
+          this.finishClose(entry.window.id);
+        }
+      } else {
+        entry.closing = true;
+        try { entry.window.close(); } catch { this.entries.delete(entry.window.id); this.quitRequestedIds.delete(entry.window.id); }
+      }
+    }
+    if (!this.entries.size && this.quit) {
+      this.clearQuitTimer();
+      this.quitRequestedIds.clear();
+      const pendingQuit = this.quit;
+      this.quit = undefined;
+      pendingQuit();
+    }
     return true;
+  }
+  private async handleQuitTimeout(token: number): Promise<void> {
+    if (token !== this.quitAttemptToken || !this.quit) return;
+    // Only inspect windows that actually received request-close during this quit attempt.
+    const snapshot: Array<[number, Entry]> = [];
+    for (const id of this.quitRequestedIds) {
+      const entry = this.entries.get(id);
+      if (entry) snapshot.push([id, entry]);
+    }
+    const aliveIds: number[] = [];
+    const unresponsiveIds: number[] = [];
+    await Promise.all(snapshot.map(async ([id, entry]) => {
+      if (entry.closeAcknowledged && this.ports.probeResponsive) {
+        let responsive = false;
+        try { responsive = await this.ports.probeResponsive(id); } catch { responsive = false; }
+        if (responsive) {
+          aliveIds.push(id);
+          return;
+        }
+      }
+      unresponsiveIds.push(id);
+    }));
+    if (token !== this.quitAttemptToken || !this.quit) return;
+    this.clearQuitTimer();
+    if (unresponsiveIds.length > 0) {
+      for (const id of unresponsiveIds) {
+        const entry = this.entries.get(id);
+        if (!entry) continue;
+        entry.closing = true;
+        this.entries.delete(id);
+        try {
+          if (entry.window.destroy) entry.window.destroy();
+          else entry.window.close();
+        } catch {}
+      }
+      this.ports.onQuitTimeout?.(unresponsiveIds);
+    }
+    if (!this.entries.size) {
+      const pendingQuit = this.quit;
+      this.quit = undefined;
+      pendingQuit?.();
+      return;
+    }
+    // Keep alive editors open so the user can finish their save/discard/cancel prompt.
+    const remainingAlive = aliveIds.filter(id => this.entries.has(id));
+    for (const id of remainingAlive) {
+      const entry = this.entries.get(id);
+      if (!entry) continue;
+      try {
+        if (entry.window.isMinimized()) entry.window.restore();
+        entry.window.show();
+        entry.window.focus();
+      } catch {}
+    }
+    if (remainingAlive.length > 0) this.ports.onQuitWaiting?.(remainingAlive);
+  }
+  private clearQuitTimer(): void {
+    if (this.quitTimer !== undefined) {
+      clearTimeout(this.quitTimer);
+      this.quitTimer = undefined;
+    }
   }
 }

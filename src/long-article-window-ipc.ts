@@ -9,11 +9,38 @@ export function installLongArticleWindowIpc(options: {
   preload(): string;
   conversationSender?(id: number): boolean;
   changed?(): void;
+  quitTimeoutMs?: number;
+  onQuitTimeout?(windowIds: number[]): void;
+  onQuitWaiting?(windowIds: number[]): void;
+  canOpen?(): boolean;
 }): LongArticleWindows {
   const sameOrigin = (url: string) => { try { return new URL(url).origin === options.origin(); } catch { return false; } };
   const childOrigins = new Map<number, string>();
   const manager = new LongArticleWindows({
     scope: options.scope,
+    ...(options.quitTimeoutMs === undefined ? {} : { quitTimeoutMs: options.quitTimeoutMs }),
+    ...(options.onQuitTimeout === undefined ? {} : { onQuitTimeout: options.onQuitTimeout }),
+    ...(options.onQuitWaiting === undefined ? {} : { onQuitWaiting: options.onQuitWaiting }),
+    ...(options.canOpen === undefined ? {} : { canOpen: options.canOpen }),
+    probeResponsive: async id => {
+      const window = BrowserWindow.getAllWindows().find(item => !item.isDestroyed() && item.webContents.id === id);
+      if (!window || window.webContents.isDestroyed?.() === true || window.webContents.isCrashed?.() === true) return false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          window.webContents.executeJavaScript("1", false),
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => reject(new Error("Long article responsiveness probe timed out")), 1_000);
+            timer.unref?.();
+          }),
+        ]);
+        return true;
+      } catch {
+        return false;
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    },
     notify: value => { options.changed?.(); const main = options.main(); if (main && !main.isDestroyed()) main.webContents.send(prefix + "created", value); },
     create: target => {
       const main = options.main();
@@ -35,11 +62,19 @@ export function installLongArticleWindowIpc(options: {
         try { if (["https:", "http:"].includes(new URL(destination).protocol)) void openExternalBrowser(window, destination); } catch {}
         return { action: "deny" };
       });
-      window.webContents.on("render-process-gone", () => { manager.cancelClose(); manager.finishClose(window.webContents.id); });
+      window.webContents.on("render-process-gone", () => { manager.finishClose(window.webContents.id); });
       return {
         id: window.webContents.id, show: () => window.show(), focus: () => window.focus(), restore: () => window.restore(),
-        isMinimized: () => window.isMinimized(), close: () => window.close(), load: () => window.loadURL(url.href),
-        send: (event, value) => { if (!window.isDestroyed()) window.webContents.send(prefix + event, value); },
+        isMinimized: () => window.isMinimized(),
+        close: () => { if (!window.isDestroyed()) window.close(); },
+        destroy: () => { if (!window.isDestroyed()) window.destroy(); },
+        load: () => window.loadURL(url.href),
+        send: (event, value) => {
+          if (window.isDestroyed() || window.webContents.isDestroyed?.() === true || window.webContents.isCrashed?.() === true) {
+            throw new Error("Long article renderer is unavailable");
+          }
+          window.webContents.send(prefix + event, value);
+        },
         on: (event: "close" | "closed", listener: (...args: any[]) => void) => { window.on(event as "close", listener); },
       };
     },
@@ -47,10 +82,11 @@ export function installLongArticleWindowIpc(options: {
   const trusted = (event: Electron.IpcMainInvokeEvent) => event.senderFrame !== null
     && event.senderFrame === event.sender.mainFrame && sameOrigin(event.senderFrame.url);
   const mainSender = (event: Electron.IpcMainInvokeEvent) => trusted(event) && event.sender.id === options.main()?.webContents.id;
-  const childSender = (event: Electron.IpcMainInvokeEvent) => {
+  const childSender = (event: { sender: Electron.WebContents; senderFrame: Electron.WebFrameMain | null }) => {
     if (event.senderFrame === null || event.senderFrame !== event.sender.mainFrame || !manager.context(event.sender.id)) return false;
     try { return new URL(event.senderFrame.url).origin === childOrigins.get(event.sender.id); } catch { return false; }
   };
+  ipcMain.on?.(prefix + "close-ack", event => { if (childSender(event)) manager.markCloseAcknowledged(event.sender.id); });
   ipcMain.handle(prefix + "account", (event, account: unknown) => {
     if (!mainSender(event) || (account !== null && (typeof account !== "string" || account.length > 256))) return false;
     manager.setAccount(account as string | null); return true;

@@ -65,6 +65,23 @@ async function readBody(request: IncomingMessage): Promise<{ title?: unknown }> 
   return parsed !== null && typeof parsed === "object" ? parsed as { title?: unknown } : {};
 }
 
-function closeServer(server: Server): Promise<void> {
-  return new Promise((resolve) => server.close(() => resolve()));
+function closeServer(server: Server, timeoutMs = 1_000): Promise<void> {
+  return new Promise((resolve) => {
+    if (!server.listening) {
+      resolve();
+      return;
+    }
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    timer.unref?.();
+    server.close(finish);
+    server.closeIdleConnections?.();
+    server.closeAllConnections?.();
+  });
 }

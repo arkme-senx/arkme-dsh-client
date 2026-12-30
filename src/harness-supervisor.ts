@@ -729,6 +729,27 @@ export class HarnessProcessSupervisor {
     await this.start(workspacePath);
   }
 
+  forceKillNow(): void {
+    const running = this.current;
+    if (running === null) return;
+    running.expectedStop = true;
+    this.releaseDesktopBridgeSession(running);
+    const pid = running.child.pid;
+    if (pid === undefined || running.exit !== null) return;
+    try {
+      if (process.platform === "win32") {
+        const killer = nodeSpawn("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
+          detached: true,
+          stdio: "ignore"
+        });
+        killer.on("error", () => undefined);
+        killer.unref();
+      } else {
+        process.kill(-pid, "SIGKILL");
+      }
+    } catch {}
+  }
+
   async stop(_reason: StopReason): Promise<void> {
     this.lifecycleGeneration += 1;
     this.startupAbort?.abort();

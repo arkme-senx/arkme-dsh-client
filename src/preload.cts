@@ -1178,7 +1178,11 @@ let pendingArticleClose = false;
 const articleCloseListeners = new Set<() => void>();
 ipcRenderer.on(articlePrefix + "request-close", () => {
   pendingArticleClose = true;
-  if (articleCloseListeners.size) { pendingArticleClose = false; for (const listener of articleCloseListeners) listener(); }
+  if (articleCloseListeners.size) {
+    pendingArticleClose = false;
+    ipcRenderer.send(articlePrefix + "close-ack");
+    for (const listener of articleCloseListeners) listener();
+  }
 });
 contextBridge.exposeInMainWorld("arkmeLongArticle", Object.freeze({
   version: 3,
@@ -1208,7 +1212,11 @@ contextBridge.exposeInMainWorld("arkmeLongArticle", Object.freeze({
   onClose: (listener: () => void) => {
     articleCloseListeners.add(listener);
     void ipcRenderer.invoke(articlePrefix + "ready").catch(() => {});
-    if (pendingArticleClose) { pendingArticleClose = false; queueMicrotask(listener); }
+    if (pendingArticleClose) {
+      pendingArticleClose = false;
+      ipcRenderer.send(articlePrefix + "close-ack");
+      queueMicrotask(listener);
+    }
     return () => { articleCloseListeners.delete(listener); };
   },
   onInvalidated: (listener: () => void) => {

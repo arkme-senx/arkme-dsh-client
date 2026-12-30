@@ -8,11 +8,17 @@ import { ConversationDraftStorage } from './conversation-draft-storage.js';
 import { randomUUID } from 'node:crypto';
 const prefix = 'arkme-conversation:';
 export class ConversationDraftSaveError extends Error {
- constructor(cause: unknown) { super('草稿尚未保存，窗口已保留，请稍后重试。', {cause}); this.name = 'ConversationDraftSaveError'; }
+ readonly timedOut: boolean;
+ constructor(cause: unknown, timedOut = false) {
+  super('草稿尚未保存，窗口已保留，请稍后重试。', {cause});
+  this.name = 'ConversationDraftSaveError';
+  this.timedOut = timedOut;
+ }
 }
 export function installConversationWindowIpc(options: {
  main(): BrowserWindow | null; origin(): string | null; scope(): string; preload(): string; draftsDirectory?(): string | null;
  onDraftSaveError?(error: unknown): void;
+ canOpen?(): boolean;
 }) {
  const sameOrigin = (url: string) => { try { return new URL(url).origin === options.origin(); } catch { return false; } };
  const isWindowLive = (window: BrowserWindow | null | undefined): window is BrowserWindow =>
@@ -25,7 +31,9 @@ export function installConversationWindowIpc(options: {
   try { window.webContents.send(channel, ...args); return true; } catch { return false; }
  };
  const closePrepared = new Set<number>();
+ const knownWindowIds = new Set<number>();
  const manager = new ConversationWindows({scope: options.scope,
+  ...(options.canOpen === undefined ? {} : { canOpen: options.canOpen }),
   persistence: account => {
    if (!options.draftsDirectory) return undefined;
    const root = options.draftsDirectory();
@@ -40,6 +48,7 @@ export function installConversationWindowIpc(options: {
     title: target.source.displayName, backgroundColor: '#ffffff', autoHideMenuBar: true,
     webPreferences: {session: main.webContents.session, preload: options.preload(), sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true}});
    const windowId = window.webContents.id;
+   knownWindowIds.add(windowId);
    const gameWindow = installGameWindowNative(window, options.origin);
    const preview = installAttachmentPreviewNative(window, options.origin);
    const confirmation = installDayReviewConfirmationWindow(window, options.origin, (child, expired) => {
@@ -65,7 +74,7 @@ export function installConversationWindowIpc(options: {
     void prepareToClose().then(() => { if (!window.isDestroyed()) { closePrepared.add(id); window.close(); } })
      .catch(error => options.onDraftSaveError?.(error));
    });
-   window.on('closed', () => closePrepared.delete(windowId));
+   window.on('closed', () => { closePrepared.delete(windowId); knownWindowIds.delete(windowId); });
    window.webContents.on('render-process-gone', () => window.destroy());
    return { id: window.webContents.id, show: () => window.show(), focus: () => window.focus(), restore: () => window.restore(),
     isMinimized: () => window.isMinimized(), close: () => window.close(), destroy: () => window.destroy(), load: () => window.loadURL(url.href),
@@ -138,60 +147,70 @@ export function installConversationWindowIpc(options: {
  });
  let closing: Promise<void> | undefined;
  const prepareToClose = (): Promise<void> => closing ??= (async () => {
-  const windows = BrowserWindow.getAllWindows().filter(window => isWindowLive(window)
-   && flushReady.has(window.webContents.id) && sameOrigin(window.webContents.getURL())
-   && (window === options.main() || manager.isActive(window.webContents.id)));
-  const requestId = randomUUID();
-  await new Promise<void>((resolve, reject) => {
-   const waiting = new Set(windows.map(window => window.webContents.id));
-   const detachGoneListeners: Array<() => void> = [];
-   let settled = false;
-   const finish = (error?: Error) => {
-    if (settled) return;
-    settled = true;
-    clearTimeout(timer);
-    ipcMain.removeListener(prefix + 'flushed', acknowledged);
-    for (const detach of detachGoneListeners) detach();
-    detachGoneListeners.length = 0;
-    error ? reject(error) : resolve();
-   };
-   const retire = (id: number) => {
-    flushReady.delete(id);
-    waiting.delete(id);
-    if (waiting.size === 0) finish();
-   };
-   const acknowledged = (event: Electron.IpcMainEvent, id: unknown, ok: unknown) => {
-    if (id !== requestId || !waiting.has(event.sender.id) || !event.senderFrame || event.senderFrame !== event.sender.mainFrame || !sameOrigin(event.senderFrame.url)) return;
-    if (ok !== true) { finish(new Error('草稿保存失败，请保留窗口并重试')); return; }
-    waiting.delete(event.sender.id); if (waiting.size === 0) finish();
-   };
-   const timer = setTimeout(() => finish(new Error('草稿尚未保存，请稍后重试退出')), 5000);
-   ipcMain.on(prefix + 'flushed', acknowledged);
-   for (const window of windows) {
-    const contents = window.webContents;
-    const id = contents.id;
-    const onGone = () => { retire(id); };
-    const onNav = (_event: unknown, _url: unknown, inPlace: unknown, mainFrame: unknown) => {
-     if (mainFrame && !inPlace) retire(id);
+  let flushTimedOut = false;
+  try {
+   const windows = BrowserWindow.getAllWindows().filter(window => isWindowLive(window)
+    && flushReady.has(window.webContents.id) && sameOrigin(window.webContents.getURL())
+    && (window === options.main() || manager.isActive(window.webContents.id)));
+   const requestId = randomUUID();
+   await new Promise<void>((resolve, reject) => {
+    const waiting = new Set(windows.map(window => window.webContents.id));
+    const detachGoneListeners: Array<() => void> = [];
+    let settled = false;
+    const finish = (error?: Error) => {
+     if (settled) return;
+     settled = true;
+     clearTimeout(timer);
+     ipcMain.removeListener(prefix + 'flushed', acknowledged);
+     for (const detach of detachGoneListeners) detach();
+     detachGoneListeners.length = 0;
+     error ? reject(error) : resolve();
     };
-    contents.on('render-process-gone', onGone);
-    contents.on('destroyed', onGone);
-    contents.on('did-start-navigation', onNav);
-    detachGoneListeners.push(() => {
-     try {
-      contents.removeListener('render-process-gone', onGone);
-      contents.removeListener('destroyed', onGone);
-      contents.removeListener('did-start-navigation', onNav);
-     } catch {}
-    });
-   }
-   if (waiting.size === 0) { finish(); return; }
-   for (const window of windows) {
-    if (settled) break;
-    if (!safeSend(window, prefix + 'flush', requestId)) retire(window.webContents.id);
-   }
-  });
-  await manager.flush();
- })().catch(error => { throw new ConversationDraftSaveError(error); }).finally(() => { closing = undefined; });
- return Object.assign(manager, {prepareToClose});
+    const retire = (id: number) => {
+     flushReady.delete(id);
+     waiting.delete(id);
+     if (waiting.size === 0) finish();
+    };
+    const acknowledged = (event: Electron.IpcMainEvent, id: unknown, ok: unknown) => {
+     if (id !== requestId || !waiting.has(event.sender.id) || !event.senderFrame || event.senderFrame !== event.sender.mainFrame || !sameOrigin(event.senderFrame.url)) return;
+     if (ok !== true) { finish(new Error('草稿保存失败，请保留窗口并重试')); return; }
+     waiting.delete(event.sender.id); if (waiting.size === 0) finish();
+    };
+    const timer = setTimeout(() => { flushTimedOut = true; finish(new Error('草稿尚未保存，请稍后重试退出')); }, 5000);
+    ipcMain.on(prefix + 'flushed', acknowledged);
+    for (const window of windows) {
+     const contents = window.webContents;
+     const id = contents.id;
+     const onGone = () => { retire(id); };
+     const onNav = (_event: unknown, _url: unknown, inPlace: unknown, mainFrame: unknown) => {
+      if (mainFrame && !inPlace) retire(id);
+     };
+     contents.on('render-process-gone', onGone);
+     contents.on('destroyed', onGone);
+     contents.on('did-start-navigation', onNav);
+     detachGoneListeners.push(() => {
+      try {
+       contents.removeListener('render-process-gone', onGone);
+       contents.removeListener('destroyed', onGone);
+       contents.removeListener('did-start-navigation', onNav);
+      } catch {}
+     });
+    }
+    if (waiting.size === 0) { finish(); return; }
+    for (const window of windows) {
+     if (settled) break;
+     if (!safeSend(window, prefix + 'flush', requestId)) retire(window.webContents.id);
+    }
+   });
+   await manager.flush();
+  } catch (error) {
+   throw new ConversationDraftSaveError(error, flushTimedOut);
+  }
+ })().finally(() => { closing = undefined; });
+ const baseCloseAll = manager.closeAll.bind(manager);
+ const closeAll = (): void => {
+  for (const id of knownWindowIds) closePrepared.add(id);
+  baseCloseAll();
+ };
+ return Object.assign(manager, {prepareToClose, closeAll});
 }
