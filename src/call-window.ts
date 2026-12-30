@@ -229,7 +229,7 @@ export function installCallWindow(options: {
     active = undefined;
     stopDisplaySleepBlocker();
     if (!previous) return;
-    previous.window?.destroy();
+    if (previous.window && !previous.window.isDestroyed()) previous.window.destroy();
     if (!previous.view.webContents.isDestroyed()) previous.view.webContents.close();
   }
   function create(id: string, owner: WebContents, origin: string, basePath: string) {

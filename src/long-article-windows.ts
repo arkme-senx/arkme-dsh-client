@@ -15,11 +15,13 @@ export interface ArticleWindow {
   restore(): void;
   isMinimized(): boolean;
   close(): void;
+  destroy?(): void;
   load(): Promise<void>;
   send(event: string, value?: unknown): void;
   on(event: "close", listener: (event: { preventDefault(): void }) => void): void;
   on(event: "closed", listener: () => void): void;
 }
+const DEFAULT_LONG_ARTICLE_QUIT_TIMEOUT_MS = 5_000;
 interface Entry {
   target: LongArticleTarget;
   scope: string;
@@ -33,11 +35,17 @@ export class LongArticleWindows {
   private entries = new Map<number, Entry>();
   private account: string | null = null;
   private quit: (() => void) | undefined;
+  private quitTimer: ReturnType<typeof setTimeout> | undefined;
+  private readonly quitTimeoutMs: number;
   constructor(private readonly ports: {
     scope(): string;
     create(target: LongArticleTarget): ArticleWindow;
     notify(value: LongArticleTarget & { item: unknown }): void;
-  }) {}
+    quitTimeoutMs?: number;
+    onQuitTimeout?: (windowIds: number[]) => void;
+  }) {
+    this.quitTimeoutMs = ports.quitTimeoutMs ?? DEFAULT_LONG_ARTICLE_QUIT_TIMEOUT_MS;
+  }
   get size(): number { return this.entries.size; }
   setAccount(account: string | null): void {
     this.account = account;
@@ -96,7 +104,12 @@ export class LongArticleWindows {
     });
     window.on("closed", () => {
       this.entries.delete(window.id);
-      if (!this.entries.size && this.quit) { const quit = this.quit; this.quit = undefined; quit(); }
+      if (!this.entries.size && this.quit) {
+        this.clearQuitTimer();
+        const quit = this.quit;
+        this.quit = undefined;
+        quit();
+      }
     });
     try { await window.load(); window.show(); }
     catch (error) { this.cancelClose(); this.finishClose(window.id); throw error; }
@@ -119,12 +132,59 @@ export class LongArticleWindows {
     const entry = this.entries.get(id);
     if (entry) { entry.closing = true; entry.window.close(); }
   }
-  cancelClose(): void { this.quit = undefined; }
+  cancelClose(): void {
+    this.clearQuitTimer();
+    this.quit = undefined;
+  }
+  forceCloseAll(): void {
+    this.clearQuitTimer();
+    this.quit = undefined;
+    for (const entry of [...this.entries.values()]) {
+      entry.closing = true;
+      try {
+        if (entry.window.destroy) entry.window.destroy();
+        else entry.window.close();
+      } catch {}
+    }
+    this.entries.clear();
+  }
   requestQuit(quit: () => void): boolean {
     if (!this.entries.size) return false;
     if (this.quit) return true;
     this.quit = quit;
-    for (const entry of this.entries.values()) { entry.window.show(); if (entry.ready) entry.window.send("request-close", undefined); else entry.window.close(); }
+    this.quitTimer = setTimeout(() => {
+      const timedOutIds = [...this.entries.keys()];
+      const pendingQuit = this.quit;
+      this.forceCloseAll();
+      this.ports.onQuitTimeout?.(timedOutIds);
+      pendingQuit?.();
+    }, this.quitTimeoutMs);
+    this.quitTimer.unref?.();
+    for (const entry of [...this.entries.values()]) {
+      if (entry.ready) {
+        try {
+          entry.window.show();
+          entry.window.send("request-close", undefined);
+        } catch {
+          this.finishClose(entry.window.id);
+        }
+      } else {
+        entry.closing = true;
+        try { entry.window.close(); } catch { this.entries.delete(entry.window.id); }
+      }
+    }
+    if (!this.entries.size && this.quit) {
+      this.clearQuitTimer();
+      const pendingQuit = this.quit;
+      this.quit = undefined;
+      pendingQuit();
+    }
     return true;
+  }
+  private clearQuitTimer(): void {
+    if (this.quitTimer !== undefined) {
+      clearTimeout(this.quitTimer);
+      this.quitTimer = undefined;
+    }
   }
 }

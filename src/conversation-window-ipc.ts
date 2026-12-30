@@ -25,6 +25,7 @@ export function installConversationWindowIpc(options: {
   try { window.webContents.send(channel, ...args); return true; } catch { return false; }
  };
  const closePrepared = new Set<number>();
+ const knownWindowIds = new Set<number>();
  const manager = new ConversationWindows({scope: options.scope,
   persistence: account => {
    if (!options.draftsDirectory) return undefined;
@@ -40,6 +41,7 @@ export function installConversationWindowIpc(options: {
     title: target.source.displayName, backgroundColor: '#ffffff', autoHideMenuBar: true,
     webPreferences: {session: main.webContents.session, preload: options.preload(), sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true}});
    const windowId = window.webContents.id;
+   knownWindowIds.add(windowId);
    const gameWindow = installGameWindowNative(window, options.origin);
    const preview = installAttachmentPreviewNative(window, options.origin);
    const confirmation = installDayReviewConfirmationWindow(window, options.origin, (child, expired) => {
@@ -65,7 +67,7 @@ export function installConversationWindowIpc(options: {
     void prepareToClose().then(() => { if (!window.isDestroyed()) { closePrepared.add(id); window.close(); } })
      .catch(error => options.onDraftSaveError?.(error));
    });
-   window.on('closed', () => closePrepared.delete(windowId));
+   window.on('closed', () => { closePrepared.delete(windowId); knownWindowIds.delete(windowId); });
    window.webContents.on('render-process-gone', () => window.destroy());
    return { id: window.webContents.id, show: () => window.show(), focus: () => window.focus(), restore: () => window.restore(),
     isMinimized: () => window.isMinimized(), close: () => window.close(), destroy: () => window.destroy(), load: () => window.loadURL(url.href),
@@ -193,5 +195,10 @@ export function installConversationWindowIpc(options: {
   });
   await manager.flush();
  })().catch(error => { throw new ConversationDraftSaveError(error); }).finally(() => { closing = undefined; });
- return Object.assign(manager, {prepareToClose});
+ const baseCloseAll = manager.closeAll.bind(manager);
+ const closeAll = (): void => {
+  for (const id of knownWindowIds) closePrepared.add(id);
+  baseCloseAll();
+ };
+ return Object.assign(manager, {prepareToClose, closeAll});
 }

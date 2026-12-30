@@ -109,7 +109,17 @@ export class ConversationWindows {
     const entry = this.entries.get(id);
     return !!entry && entry.target.accountKey === this.account && entry.scope === this.ports.scope();
   }
-  closeAll(): void { this.closing.clear(); for (const entry of [...this.entries.values()]) { if (entry.window.destroy) entry.window.destroy(); else entry.window.close(); } this.entries.clear(); this.locks.clear(); this.submissions.clear(); }
+  closeAll(): void {
+    this.closing.clear();
+    this.locks.clear();
+    this.submissions.clear();
+    const pending = [...this.entries.values()];
+    this.entries.clear();
+    for (const entry of pending) {
+      if (entry.window.destroy) entry.window.destroy();
+      else entry.window.close();
+    }
+  }
   deferClose(id: number): boolean {
     if (![...this.submissions.values()].some(item => item.sender === id)) return false;
     this.closing.add(id); return true;

@@ -64,3 +64,19 @@ it('broadcasts changes only from active editors or libraries and never accepts l
   expect(mocks.children[1].webContents.send).toHaveBeenCalledWith('arkme-long-article:changed');
   manager.setAccount(null); expect(invoke('changed', eventFor(mocks.children[1]))).toBe(false);
 });
+it('completes pending quit even when a child article renderer crashes', async () => {
+  const { manager } = setup();
+  await manager.open(target);
+  const child = mocks.children[0];
+  child.close.mockImplementation(() => {
+    const event = { preventDefault: vi.fn() };
+    child.emit('close', event);
+    if (!event.preventDefault.mock.calls.length) child.emit('closed');
+  });
+  manager.ready(child.webContents.id);
+  const quit = vi.fn();
+  expect(manager.requestQuit(quit)).toBe(true);
+  child.webContents.emit('render-process-gone');
+  expect(quit).toHaveBeenCalledOnce();
+  expect(manager.size).toBe(0);
+});

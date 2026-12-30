@@ -126,3 +126,92 @@ it('does not reuse a chat send draft for an automatically published library draf
   await manager.open(target); await manager.open({ ...target, autoPublish: true });
   expect(windows).toHaveLength(2);
 });
+
+it('force-closes unresponsive ready windows after quitTimeoutMs without resetting on repeated quit', async () => {
+  vi.useFakeTimers();
+  try {
+    const onQuitTimeout = vi.fn();
+    const windows: any[] = [];
+    const manager = new LongArticleWindows({
+      scope: () => 'runtime-1',
+      quitTimeoutMs: 100,
+      onQuitTimeout,
+      create: () => {
+        const handlers: Record<string, Function> = {};
+        const window = {
+          id: windows.length + 1,
+          show: vi.fn(), focus: vi.fn(), restore: vi.fn(), isMinimized: () => false,
+          on: (name: string, fn: Function) => { handlers[name] = fn; },
+          send: vi.fn(),
+          close: vi.fn(),
+          destroy: vi.fn(() => handlers.closed?.()),
+          load: vi.fn(async () => {}),
+        };
+        windows.push(window);
+        return window;
+      },
+      notify: vi.fn(),
+    });
+    manager.setAccount(target.accountKey);
+    await manager.open(target);
+    manager.ready(1);
+    const quit = vi.fn();
+
+    expect(manager.requestQuit(quit)).toBe(true);
+    await vi.advanceTimersByTimeAsync(60);
+    // Repeated quit coalesces without resetting the timeout deadline.
+    expect(manager.requestQuit(quit)).toBe(true);
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(onQuitTimeout).toHaveBeenCalledWith([1]);
+    expect(windows[0].destroy).toHaveBeenCalledOnce();
+    expect(manager.size).toBe(0);
+    expect(quit).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('cancels the quit timeout on cancelClose and closes immediately when request-close send throws', async () => {
+  vi.useFakeTimers();
+  try {
+    const onQuitTimeout = vi.fn();
+    const windows: any[] = [];
+    const manager = new LongArticleWindows({
+      scope: () => 'runtime-1',
+      quitTimeoutMs: 100,
+      onQuitTimeout,
+      create: () => {
+        const handlers: Record<string, Function> = {};
+        const window = {
+          id: windows.length + 1,
+          show: vi.fn(), focus: vi.fn(), restore: vi.fn(), isMinimized: () => false,
+          on: (name: string, fn: Function) => { handlers[name] = fn; },
+          send: vi.fn(),
+          close: vi.fn(() => { const event = { preventDefault: vi.fn() }; handlers.close?.(event); if (!event.preventDefault.mock.calls.length) handlers.closed?.(); }),
+          load: vi.fn(async () => {}),
+        };
+        windows.push(window);
+        return window;
+      },
+      notify: vi.fn(),
+    });
+    manager.setAccount(target.accountKey);
+    await manager.open(target);
+    manager.ready(1);
+    const quit = vi.fn();
+    manager.requestQuit(quit);
+    manager.cancelClose();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(onQuitTimeout).not.toHaveBeenCalled();
+    expect(quit).not.toHaveBeenCalled();
+    expect(manager.size).toBe(1);
+
+    windows[0].send.mockImplementationOnce(() => { throw new Error('renderer dead'); });
+    expect(manager.requestQuit(quit)).toBe(true);
+    expect(manager.size).toBe(0);
+    expect(quit).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});

@@ -9,11 +9,15 @@ export function installLongArticleWindowIpc(options: {
   preload(): string;
   conversationSender?(id: number): boolean;
   changed?(): void;
+  quitTimeoutMs?: number;
+  onQuitTimeout?(windowIds: number[]): void;
 }): LongArticleWindows {
   const sameOrigin = (url: string) => { try { return new URL(url).origin === options.origin(); } catch { return false; } };
   const childOrigins = new Map<number, string>();
   const manager = new LongArticleWindows({
     scope: options.scope,
+    ...(options.quitTimeoutMs === undefined ? {} : { quitTimeoutMs: options.quitTimeoutMs }),
+    ...(options.onQuitTimeout === undefined ? {} : { onQuitTimeout: options.onQuitTimeout }),
     notify: value => { options.changed?.(); const main = options.main(); if (main && !main.isDestroyed()) main.webContents.send(prefix + "created", value); },
     create: target => {
       const main = options.main();
@@ -35,11 +39,19 @@ export function installLongArticleWindowIpc(options: {
         try { if (["https:", "http:"].includes(new URL(destination).protocol)) void openExternalBrowser(window, destination); } catch {}
         return { action: "deny" };
       });
-      window.webContents.on("render-process-gone", () => { manager.cancelClose(); manager.finishClose(window.webContents.id); });
+      window.webContents.on("render-process-gone", () => { manager.finishClose(window.webContents.id); });
       return {
         id: window.webContents.id, show: () => window.show(), focus: () => window.focus(), restore: () => window.restore(),
-        isMinimized: () => window.isMinimized(), close: () => window.close(), load: () => window.loadURL(url.href),
-        send: (event, value) => { if (!window.isDestroyed()) window.webContents.send(prefix + event, value); },
+        isMinimized: () => window.isMinimized(),
+        close: () => { if (!window.isDestroyed()) window.close(); },
+        destroy: () => { if (!window.isDestroyed()) window.destroy(); },
+        load: () => window.loadURL(url.href),
+        send: (event, value) => {
+          if (window.isDestroyed() || window.webContents.isDestroyed?.() === true || window.webContents.isCrashed?.() === true) {
+            throw new Error("Long article renderer is unavailable");
+          }
+          window.webContents.send(prefix + event, value);
+        },
         on: (event: "close" | "closed", listener: (...args: any[]) => void) => { window.on(event as "close", listener); },
       };
     },
