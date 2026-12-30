@@ -219,4 +219,8 @@ it('exposes hasActiveSubmissions and blocks opening new conversation windows whe
 
  allowOpen=false;
  await expect(manager.open({accountKey:'prod:7',sourceKey:'chat:2',source:{kind:'private_chat',sourceRef:'chat:2',displayName:'Bob'}})).rejects.toThrow('正在退出');
+ expect(manager.acquire(child.webContents.id,'draft:2','tok:2')).toBe(false);
+ allowOpen=true;
+ expect(manager.acquire(child.webContents.id,'draft:2','tok:2')).toBe(true);
+ manager.release(child.webContents.id,'draft:2','tok:2');
 });

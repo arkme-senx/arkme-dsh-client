@@ -115,12 +115,15 @@ describe("createAppQuitGuard", () => {
     guard.handleBeforeQuit(finalEvent);
     expect(finalEvent.preventDefault).not.toHaveBeenCalled();
 
-    // SIGTERM upgrades an in-flight quit so even AppQuitCancelledError proceeds to exit.
+    // SIGTERM upgrades an in-flight quit so even AppQuitCancelledError re-runs stopHarness in signal mode and exits.
     let rejectStop!: (error: unknown) => void;
     const quit2 = vi.fn();
     const close2 = vi.fn(async () => undefined);
+    const stop2 = vi.fn((context: { mode: string }) => context.mode === "signal"
+      ? Promise.resolve()
+      : new Promise<void>((_resolve, reject) => { rejectStop = reject; }));
     const guard2 = createAppQuitGuard({
-      stopHarness: vi.fn(() => new Promise<void>((_resolve, reject) => { rejectStop = reject; })),
+      stopHarness: stop2,
       closeDirectoryPicker: close2,
       quit: quit2,
     });
@@ -128,6 +131,7 @@ describe("createAppQuitGuard", () => {
     guard2.handleSignal("SIGTERM");
     rejectStop(new AppQuitCancelledError("draft save failed"));
     await vi.waitFor(() => expect(quit2).toHaveBeenCalledOnce());
+    expect(stop2).toHaveBeenLastCalledWith({ mode: "signal", signal: "SIGTERM" });
     expect(close2).toHaveBeenCalledOnce();
   });
 
@@ -315,5 +319,34 @@ describe("createAppQuitGuard", () => {
 
     await vi.advanceTimersByTimeAsync(130);
     expect(forceExit).toHaveBeenCalledWith("quit-fallback", "SIGTERM");
+  });
+
+  test("re-runs stopHarness in signal mode when SIGTERM interrupts a cancelled ordinary quit preflight", async () => {
+    let rejectQuitStop!: (error: Error) => void;
+    const stopCalls: Array<{ mode: string; signal?: string }> = [];
+    const quit = vi.fn();
+    const guard = createAppQuitGuard({
+      stopHarness: context => {
+        stopCalls.push(context);
+        if (context.mode === "quit") {
+          return new Promise<void>((_resolve, reject) => { rejectQuitStop = reject; });
+        }
+        return Promise.resolve();
+      },
+      closeDirectoryPicker: vi.fn(async () => undefined),
+      quit,
+    });
+
+    guard.handleBeforeQuit({ preventDefault: vi.fn() });
+    expect(guard.getMode()).toBe("quit");
+    guard.handleSignal("SIGTERM");
+    expect(guard.getMode()).toBe("signal");
+    rejectQuitStop(new AppQuitCancelledError("active submission"));
+
+    await vi.waitFor(() => expect(quit).toHaveBeenCalledOnce());
+    expect(stopCalls).toEqual([
+      { mode: "quit" },
+      { mode: "signal", signal: "SIGTERM" },
+    ]);
   });
 });

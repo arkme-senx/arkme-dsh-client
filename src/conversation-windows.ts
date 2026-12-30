@@ -146,7 +146,7 @@ export class ConversationWindows {
     return (event.kind === 'draft' || event.kind === 'article') ? this.persistence?.save(event) ?? Promise.resolve() : Promise.resolve();
   }
   acquire(sender: number, key: string, token = key): boolean {
-    if ((sender !== 0 && !this.isActive(sender)) || this.locks.has(key) || this.submissions.has(token)) return false;
+    if ((this.ports.canOpen && !this.ports.canOpen()) || (sender !== 0 && !this.isActive(sender)) || this.locks.has(key) || this.submissions.has(token)) return false;
     this.locks.set(key, {sender, token}); this.submissions.set(token, {sender, key});
     this.publish(-1, {kind: 'busy', key, value: true}); return true;
   }

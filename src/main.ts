@@ -1468,6 +1468,7 @@ function releaseQuitRefreshGuardLease(): void {
 }
 
 async function confirmMainWindowCloseForQuit(): Promise<"closed" | "prevented" | "timeout" | "signal"> {
+  if (appQuitGuard?.getMode() === "signal") return "signal";
   const window = mainWindow;
   if (
     window === null
@@ -5138,7 +5139,7 @@ function createMainWindow(): void {
   lockWindowTitle(mainWindow, appName);
   mainWindow.on('close', event => { if (!conversationQuitPrepared && !allowMainWindowNativeClose) { event.preventDefault(); app.quit(); } });
   mainWindow.webContents.on("will-prevent-unload", event => {
-    if (cancelMainWindowQuitConfirm !== null) {
+    if (cancelMainWindowQuitConfirm !== null && appQuitGuard?.getMode() !== "signal") {
       cancelMainWindowQuitConfirm("prevented");
       logDiagnosticSync("app-quit-blocked-by-beforeunload", { allowed: true, phase: "preflight" });
       return;

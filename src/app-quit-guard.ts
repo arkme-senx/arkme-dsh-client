@@ -21,6 +21,7 @@ export interface AppQuitGuard {
   allowImmediateQuit(): boolean;
   restoreGuardedQuit(): boolean;
   isQuitting(): boolean;
+  getMode(): AppQuitMode | null;
   notifyWillQuit(): void;
   notifyBeforeUnloadPrevented(): boolean;
   handleBeforeQuit(event: AppQuitEvent): void;
@@ -160,6 +161,18 @@ export function createAppQuitGuard(options: {
           return;
         }
         options.onStopError?.(error, effectiveContext);
+        if (
+          context.mode === "quit"
+          && effectiveContext.mode === "signal"
+          && error instanceof AppQuitCancelledError
+        ) {
+          try {
+            await options.stopHarness(effectiveContext);
+          } catch (signalStopError) {
+            if (token !== shutdownToken || finalized) return;
+            options.onStopError?.(signalStopError, effectiveContext);
+          }
+        }
       }
       if (token !== shutdownToken || finalized) return;
 
@@ -224,6 +237,10 @@ export function createAppQuitGuard(options: {
 
     isQuitting(): boolean {
       return phase === "shutting-down" || phase === "complete";
+    },
+
+    getMode(): AppQuitMode | null {
+      return phase === "idle" ? null : (lastContext?.mode ?? null);
     },
 
     notifyWillQuit(): void {
