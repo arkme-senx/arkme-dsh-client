@@ -126,10 +126,12 @@ import { installApplicationMenuForPlatform } from "./application-menu.js";
 import {
   type ArkmeDeepLinkIntent,
   ArkmeDeepLinkQueue,
-  createExtensionShareHarnessUrl,
+  createDeepLinkHarnessUrl,
   createProtocolClientRegistration,
   findArkmeDeepLink,
-  parseArkmeDeepLink
+  parseArkmeDeepLink,
+  redactDiagnosticUrl,
+  sanitizeNavigationError
 } from "./deep-link.js";
 import { DesktopController } from "./desktop-controller.js";
 import { openExternalBrowser, showRecordingLinkError } from "./external-browser.js";
@@ -358,7 +360,7 @@ if (initialDeepLink !== undefined) {
 }
 
 logDiagnostic("process-start", {
-  argv: process.argv,
+  argv: process.argv.map(arg => redactDiagnosticUrl(arg) ?? arg),
   execPath: process.execPath,
   platform: process.platform,
   arch: process.arch,
@@ -1870,7 +1872,12 @@ async function deliverPendingDeepLink(): Promise<void> {
   ) {
     armStandaloneShellReadiness(window, standaloneCoreSupervisor, standaloneAuthAbort.signal);
   }
-  await window.loadURL(createExtensionShareHarnessUrl(activeHarnessOrigin, intent));
+  const targetUrl = createDeepLinkHarnessUrl(activeHarnessOrigin, intent);
+  try {
+    await window.loadURL(targetUrl);
+  } catch (error) {
+    throw sanitizeNavigationError(error, targetUrl);
+  }
   deepLinks.markDelivered(intent);
   focusMainWindow();
 }
@@ -2319,12 +2326,20 @@ async function navigateWindowForStandaloneLaunch(
     window.webContents.isCrashed()
   );
   if (mode === "load") {
-    await window.loadURL(targetUrl);
+    try {
+      await window.loadURL(targetUrl);
+    } catch (error) {
+      throw sanitizeNavigationError(error, targetUrl);
+    }
     return;
   }
   if (mode === "hash-then-reload") {
     // Update the fragment first so reloadIgnoringCache() fetches the exact target URL.
-    await window.loadURL(targetUrl);
+    try {
+      await window.loadURL(targetUrl);
+    } catch (error) {
+      throw sanitizeNavigationError(error, targetUrl);
+    }
     if (window.isDestroyed() || window.webContents.isDestroyed()) return;
   }
   const contents = window.webContents;
@@ -2491,7 +2506,7 @@ async function startUprightStandaloneCore(
         armStandaloneShellReadiness(window, supervisor, abort.signal);
         const intent = deepLinks.peek();
         const targetUrl = intent !== undefined
-          ? createExtensionShareHarnessUrl(ready.url, intent)
+          ? createDeepLinkHarnessUrl(ready.url, intent)
           : options?.initialRouteUrl !== undefined
             ? resolveInPlaceRefreshUrl(options.initialRouteUrl, options.previousOrigin ?? null, ready.origin)
             : ready.url;
@@ -5194,13 +5209,13 @@ function createMainWindow(): void {
       mainRendererRecoveryTimerGeneration = null;
     }
     handleMainFrameDocumentNavigation(url);
-    logDiagnostic("did-start-main-frame-navigation", { url });
+    logDiagnostic("did-start-main-frame-navigation", { url: redactDiagnosticUrl(url) });
     nativeBadges.releaseDirectory();
     desktopNotifications.markHarnessLoading();
   });
   mainWindow.webContents.on("did-finish-load", () => {
     mainRendererGone = false;
-    const loadedUrl = mainWindow?.webContents.getURL();
+    const loadedUrl = redactDiagnosticUrl(mainWindow?.webContents.getURL());
     logDiagnostic("did-finish-load", { url: loadedUrl });
     if (uprightShellMode) logUprightTiming("did-finish-load", { url: loadedUrl });
     if (runtimeRefreshActive && !runtimeRefreshOwnNavigation && mainWindow !== null && !mainWindow.isDestroyed()) {
@@ -5223,7 +5238,12 @@ function createMainWindow(): void {
   });
   mainWindow.webContents.on("did-fail-load", (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
     if (isMainFrame) invalidateStandaloneShellReadiness();
-    logDiagnostic("did-fail-load", { errorCode, errorDescription, validatedURL, isMainFrame });
+    logDiagnostic("did-fail-load", {
+      errorCode,
+      errorDescription,
+      validatedURL: redactDiagnosticUrl(validatedURL),
+      isMainFrame
+    });
     if (isMainFrame && errorCode !== -3 && !appExitRequested && !runtimeRefreshActive && uprightShellMode) {
       const coreOrigin = standaloneCoreSupervisor?.info?.origin;
       let matchesCore = false;
@@ -5474,7 +5494,12 @@ async function renderState(
       window.webContents.id, state.url, activeAccountScope
     )) return;
     const intent = deepLinks.peek();
-    await window.loadURL(intent === undefined ? state.url : createExtensionShareHarnessUrl(state.url, intent));
+    const targetUrl = intent === undefined ? state.url : createDeepLinkHarnessUrl(state.url, intent);
+    try {
+      await window.loadURL(targetUrl);
+    } catch (error) {
+      throw sanitizeNavigationError(error, targetUrl);
+    }
     if (intent !== undefined) deepLinks.markDelivered(intent);
     startupDiagnostics.cancel();
     if (authenticated && !authenticated.signal.aborted) {
