@@ -49,8 +49,9 @@ export class ConversationWindows {
   private loadFailed = false;
   private locks = new Map<string, {sender: number; token: string}>();
   private submissions = new Map<string, {sender: number; key: string}>();
-  constructor(private readonly ports: { scope(): string; create(target: ConversationTarget): ConversationWindow; notify(event: ConversationEvent): void; persistence?(account: string): ConversationDraftPersistence | undefined }) {}
+  constructor(private readonly ports: { scope(): string; create(target: ConversationTarget): ConversationWindow; notify(event: ConversationEvent): void; persistence?(account: string): ConversationDraftPersistence | undefined; canOpen?(): boolean }) {}
   get size() { return this.entries.size; }
+  hasActiveSubmissions(): boolean { return this.submissions.size > 0; }
   setAccount(account: string | null): Promise<void> {
     if (account === this.account && this.accountScope === this.ports.scope() && !this.loadFailed) return this.hydration;
     const generation = ++this.generation;
@@ -88,6 +89,9 @@ export class ConversationWindows {
       if (this.isActive(entry.window.id) && entry.target.sourceKey === raw.sourceKey) {
         if (entry.window.isMinimized()) entry.window.restore(); entry.window.show(); entry.window.focus(); return;
       }
+    }
+    if (this.ports.canOpen && !this.ports.canOpen()) {
+      throw new Error('应用正在退出，暂不能打开新会话窗口');
     }
     const target = structuredClone(raw);
     const bootstrap = validateConversationBootstrap(initialState, target);

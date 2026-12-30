@@ -38,6 +38,7 @@ export class LongArticleWindows {
   private quit: (() => void) | undefined;
   private quitTimer: ReturnType<typeof setTimeout> | undefined;
   private quitAttemptToken = 0;
+  private quitRequestedIds = new Set<number>();
   private readonly quitTimeoutMs: number;
   constructor(private readonly ports: {
     scope(): string;
@@ -47,6 +48,7 @@ export class LongArticleWindows {
     onQuitTimeout?: (windowIds: number[]) => void;
     onQuitWaiting?: (windowIds: number[]) => void;
     probeResponsive?: (id: number) => Promise<boolean>;
+    canOpen?: () => boolean;
   }) {
     this.quitTimeoutMs = ports.quitTimeoutMs ?? DEFAULT_LONG_ARTICLE_QUIT_TIMEOUT_MS;
   }
@@ -99,6 +101,9 @@ export class LongArticleWindows {
         entry.window.show(); entry.window.focus(); return;
       }
     }
+    if (this.quit !== undefined || (this.ports.canOpen && !this.ports.canOpen())) {
+      throw new Error("应用正在退出，暂不能打开新长文窗口");
+    }
     const window = this.ports.create(target);
     const entry: Entry = { target, scope: this.ports.scope(), window, invalidated: false, closing: false, published: false, ready: false, closeAcknowledged: false };
     this.entries.set(window.id, entry);
@@ -108,8 +113,10 @@ export class LongArticleWindows {
     });
     window.on("closed", () => {
       this.entries.delete(window.id);
+      this.quitRequestedIds.delete(window.id);
       if (!this.entries.size && this.quit) {
         this.clearQuitTimer();
+        this.quitRequestedIds.clear();
         const quit = this.quit;
         this.quit = undefined;
         quit();
@@ -140,11 +147,13 @@ export class LongArticleWindows {
   cancelClose(): void {
     this.quitAttemptToken += 1;
     this.clearQuitTimer();
+    this.quitRequestedIds.clear();
     this.quit = undefined;
   }
   forceCloseAll(): void {
     this.quitAttemptToken += 1;
     this.clearQuitTimer();
+    this.quitRequestedIds.clear();
     this.quit = undefined;
     for (const entry of [...this.entries.values()]) {
       entry.closing = true;
@@ -160,6 +169,7 @@ export class LongArticleWindows {
     // Coalesce while a timeout check is active; allow a fresh probe if a previous check kept alive editors waiting.
     if (this.quit && this.quitTimer !== undefined) return true;
     this.quit = quit;
+    this.quitRequestedIds.clear();
     const token = ++this.quitAttemptToken;
     this.quitTimer = setTimeout(() => {
       void this.handleQuitTimeout(token);
@@ -171,6 +181,7 @@ export class LongArticleWindows {
         try {
           entry.window.show();
           entry.window.send("request-close", undefined);
+          this.quitRequestedIds.add(entry.window.id);
         } catch {
           this.finishClose(entry.window.id);
         }
@@ -181,6 +192,7 @@ export class LongArticleWindows {
     }
     if (!this.entries.size && this.quit) {
       this.clearQuitTimer();
+      this.quitRequestedIds.clear();
       const pendingQuit = this.quit;
       this.quit = undefined;
       pendingQuit();
@@ -189,7 +201,12 @@ export class LongArticleWindows {
   }
   private async handleQuitTimeout(token: number): Promise<void> {
     if (token !== this.quitAttemptToken || !this.quit) return;
-    const snapshot = [...this.entries.entries()];
+    // Only inspect windows that actually received request-close during this quit attempt.
+    const snapshot: Array<[number, Entry]> = [];
+    for (const id of this.quitRequestedIds) {
+      const entry = this.entries.get(id);
+      if (entry) snapshot.push([id, entry]);
+    }
     const aliveIds: number[] = [];
     const unresponsiveIds: number[] = [];
     await Promise.all(snapshot.map(async ([id, entry]) => {

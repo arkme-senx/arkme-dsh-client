@@ -18,6 +18,7 @@ export class ConversationDraftSaveError extends Error {
 export function installConversationWindowIpc(options: {
  main(): BrowserWindow | null; origin(): string | null; scope(): string; preload(): string; draftsDirectory?(): string | null;
  onDraftSaveError?(error: unknown): void;
+ canOpen?(): boolean;
 }) {
  const sameOrigin = (url: string) => { try { return new URL(url).origin === options.origin(); } catch { return false; } };
  const isWindowLive = (window: BrowserWindow | null | undefined): window is BrowserWindow =>
@@ -32,6 +33,7 @@ export function installConversationWindowIpc(options: {
  const closePrepared = new Set<number>();
  const knownWindowIds = new Set<number>();
  const manager = new ConversationWindows({scope: options.scope,
+  ...(options.canOpen === undefined ? {} : { canOpen: options.canOpen }),
   persistence: account => {
    if (!options.draftsDirectory) return undefined;
    const root = options.draftsDirectory();

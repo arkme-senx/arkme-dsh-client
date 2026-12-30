@@ -12,6 +12,7 @@ export function installLongArticleWindowIpc(options: {
   quitTimeoutMs?: number;
   onQuitTimeout?(windowIds: number[]): void;
   onQuitWaiting?(windowIds: number[]): void;
+  canOpen?(): boolean;
 }): LongArticleWindows {
   const sameOrigin = (url: string) => { try { return new URL(url).origin === options.origin(); } catch { return false; } };
   const childOrigins = new Map<number, string>();
@@ -20,6 +21,7 @@ export function installLongArticleWindowIpc(options: {
     ...(options.quitTimeoutMs === undefined ? {} : { quitTimeoutMs: options.quitTimeoutMs }),
     ...(options.onQuitTimeout === undefined ? {} : { onQuitTimeout: options.onQuitTimeout }),
     ...(options.onQuitWaiting === undefined ? {} : { onQuitWaiting: options.onQuitWaiting }),
+    ...(options.canOpen === undefined ? {} : { canOpen: options.canOpen }),
     probeResponsive: async id => {
       const window = BrowserWindow.getAllWindows().find(item => !item.isDestroyed() && item.webContents.id === id);
       if (!window || window.webContents.isDestroyed?.() === true || window.webContents.isCrashed?.() === true) return false;

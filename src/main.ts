@@ -563,6 +563,7 @@ ipcMain.handle("arkme-desktop-engine:set-lazy", async (event, value: unknown) =>
 });
 let appUpdateController: ArkmeAppUpdateController | null = null;
 let appQuitGuard: AppQuitGuard | null = null;
+let quitRefreshGuardLeaseToken: string | null = null;
 let desktopResumeGeneration = 0;
 let desktopSuspended = false;
 let lifecycleHooksInstalled = false;
@@ -1456,6 +1457,35 @@ async function runBoundedExitStep(
   }
 }
 
+function releaseQuitRefreshGuardLease(): void {
+  if (quitRefreshGuardLeaseToken === null) return;
+  const lease = quitRefreshGuardLeaseToken;
+  quitRefreshGuardLeaseToken = null;
+  void requestRendererRefreshGuard("release", 500, lease).catch(() => undefined);
+}
+
+function isLiveDirectRecordingBusy(): boolean {
+  return mainWindow !== null
+    && !mainWindow.isDestroyed()
+    && !mainRendererGone
+    && rendererRuntimePageState.directRecordingBusy;
+}
+
+function assertOrdinaryQuitPreconditions(): void {
+  if (isLiveDirectRecordingBusy()) {
+    logDiagnosticSync("app-quit-deferred-direct-recording", rendererRuntimePageState);
+    throw new AppQuitCancelledError("录音正在进行或仍有未保存的录音数据，已保留窗口");
+  }
+  if (typeof conversationWindows !== "undefined" && conversationWindows.hasActiveSubmissions()) {
+    logDiagnosticSync("app-quit-deferred-conversation-submission");
+    throw new AppQuitCancelledError("独立会话正在发送消息，已保留窗口");
+  }
+  if (typeof longArticleWindows !== "undefined" && longArticleWindows.size > 0) {
+    logDiagnosticSync("app-quit-deferred-long-article-open", { count: longArticleWindows.size });
+    throw new AppQuitCancelledError("仍有长文编辑窗口未关闭，已保留窗口");
+  }
+}
+
 async function stopHarnessForExit(options?: { mode?: "update" | "quit" | "signal"; signal?: NodeJS.Signals }): Promise<void> {
   const mode = options?.mode ?? "update";
   const isStrictUpdate = mode === "update";
@@ -1478,12 +1508,7 @@ async function stopHarnessForExit(options?: { mode?: "update" | "quit" | "signal
     conversationQuitPrepared = true;
   } else {
     logDiagnosticSync("app-quit-started", { mode, signal: options?.signal ?? null });
-    if (
-      mainWindow !== null
-      && !mainWindow.isDestroyed()
-      && !mainRendererGone
-      && (rendererRuntimePageState.directRecordingBusy || rendererRuntimePageState.pendingLocalRecordings)
-    ) {
+    if (isLiveDirectRecordingBusy()) {
       logDiagnosticSync("app-quit-deferred-direct-recording", rendererRuntimePageState);
       throw new AppQuitCancelledError("录音正在进行或仍有未保存的录音数据，已保留窗口");
     }
@@ -1516,11 +1541,46 @@ async function stopHarnessForExit(options?: { mode?: "update" | "quit" | "signal
     } finally {
       if (prepareTimer !== undefined) clearTimeout(prepareTimer);
     }
+    assertOrdinaryQuitPreconditions();
+    if (mainWindow !== null && !mainWindow.isDestroyed() && !mainRendererGone) {
+      const guard = await requestRendererRefreshGuard("acquire", 1_500);
+      if (guard.ok) {
+        quitRefreshGuardLeaseToken = guard.leaseToken ?? null;
+      } else if (guard.reason === "recording-busy") {
+        logDiagnosticSync("app-quit-aborted-recording-guard", guard);
+        throw new AppQuitCancelledError("录音正在进行或仍有未保存的录音数据，已保留窗口");
+      } else {
+        logDiagnosticSync("app-quit-recording-guard-skipped", guard);
+      }
+      try {
+        if (typeof conversationWindows !== "undefined" && conversationWindows.hasActiveSubmissions()) {
+          logDiagnosticSync("app-quit-deferred-conversation-submission");
+          throw new AppQuitCancelledError("独立会话正在发送消息，已保留窗口");
+        }
+        if (typeof longArticleWindows !== "undefined" && longArticleWindows.size > 0) {
+          logDiagnosticSync("app-quit-deferred-long-article-open", { count: longArticleWindows.size });
+          throw new AppQuitCancelledError("仍有长文编辑窗口未关闭，已保留窗口");
+        }
+        if (!guard.ok && isLiveDirectRecordingBusy()) {
+          logDiagnosticSync("app-quit-deferred-direct-recording", rendererRuntimePageState);
+          throw new AppQuitCancelledError("录音正在进行或仍有未保存的录音数据，已保留窗口");
+        }
+      } catch (error) {
+        releaseQuitRefreshGuardLease();
+        throw error;
+      }
+    }
     desktopSessionSelection.invalidate();
     await runBoundedExitStep("session-selection-flush", () => desktopSessionSelection.flush(), 1_000);
+    if (typeof conversationWindows !== "undefined" && conversationWindows.hasActiveSubmissions()) {
+      releaseQuitRefreshGuardLease();
+      logDiagnosticSync("app-quit-deferred-conversation-submission");
+      throw new AppQuitCancelledError("独立会话正在发送消息，已保留窗口");
+    }
     if (typeof longArticleWindows !== "undefined" && longArticleWindows.size > 0) {
-      logDiagnosticSync("app-quit-force-closing-long-article-windows", { count: longArticleWindows.size });
-      longArticleWindows.forceCloseAll();
+      releaseQuitRefreshGuardLease();
+      logDiagnosticSync("app-quit-deferred-long-article-open", { count: longArticleWindows.size });
+      throw new AppQuitCancelledError("仍有长文编辑窗口未关闭，已保留窗口");
     }
     appExitRequested = true;
     disposeChildWindowsForExit();
@@ -2299,6 +2359,9 @@ async function startUprightStandaloneCore(
       }).catch(() => undefined);
     }
     const desktopComputerName = await cachedDesktopComputerNamePromise;
+    if (appExitRequested || appQuitGuard?.isQuitting() === true) {
+      throw new InPlaceRefreshCancelledError();
+    }
     throwIfRefreshCancelled(options?.signal);
     throwIfUnexpectedRefreshNavigation(options);
     const harnessModulesDir = harnessNodeModulesPath(runtime);
@@ -4685,6 +4748,7 @@ const conversationWindows = installConversationWindowIpc({
   draftsDirectory: () => activeAccountScope ? path.join(path.dirname(activeAccountScope.settingsPath), 'conversation-drafts') : null,
   onDraftSaveError: error => logDiagnostic('conversation-draft-save-failed', error),
   preload: () => resolveArkmePreloadPath(moduleDirectory, app.isPackaged, process.resourcesPath),
+  canOpen: () => appQuitGuard?.isQuitting() !== true,
 });
 
 const longArticleWindows = installLongArticleWindowIpc({
@@ -4696,6 +4760,7 @@ const longArticleWindows = installLongArticleWindowIpc({
   preload: () => resolveArkmePreloadPath(moduleDirectory, app.isPackaged, process.resourcesPath),
   onQuitTimeout: windowIds => logDiagnosticSync("long-article-quit-timeout", { windowIds }),
   onQuitWaiting: windowIds => logDiagnostic("long-article-quit-waiting-user", { windowIds }),
+  canOpen: () => appQuitGuard?.isQuitting() !== true,
 });
 
 const miniAppWindows = installMiniAppWindowIpc({
@@ -5040,6 +5105,7 @@ function createMainWindow(): void {
   mainWindow.on('close', event => { if (!conversationQuitPrepared) { event.preventDefault(); app.quit(); } });
   mainWindow.webContents.on("will-prevent-unload", () => {
     const allowed = appQuitGuard?.notifyBeforeUnloadPrevented() ?? true;
+    if (allowed) releaseQuitRefreshGuardLease();
     logDiagnosticSync("app-quit-blocked-by-beforeunload", { allowed });
   });
   mainWindow.on('closed', () => callWindow.dispose());

@@ -198,3 +198,25 @@ it('distinguishes explicit draft save failure from flush timeout',async()=>{
   vi.useRealTimers();
  }
 });
+it('exposes hasActiveSubmissions and blocks opening new conversation windows when canOpen is false',async()=>{
+ const {event}=setup();
+ let allowOpen=true;
+ const manager=installConversationWindowIpc({
+  main:()=>({webContents:event.sender,isDestroyed:()=>false}) as any,
+  origin:()=>event.senderFrame.url.slice(0,-1),
+  scope:()=> 'profile',
+  preload:()=> 'unused',
+  canOpen:()=>allowOpen,
+ });
+ await manager.setAccount('prod:7');
+ expect(manager.hasActiveSubmissions()).toBe(false);
+ await manager.open({accountKey:'prod:7',sourceKey:'chat:1',source:{kind:'private_chat',sourceRef:'chat:1',displayName:'Alice'}});
+ const child=(BrowserWindow as any).lastCreated;
+ manager.acquire(child.webContents.id,'draft:1','tok:1');
+ expect(manager.hasActiveSubmissions()).toBe(true);
+ manager.release(child.webContents.id,'draft:1','tok:1');
+ expect(manager.hasActiveSubmissions()).toBe(false);
+
+ allowOpen=false;
+ await expect(manager.open({accountKey:'prod:7',sourceKey:'chat:2',source:{kind:'private_chat',sourceRef:'chat:2',displayName:'Bob'}})).rejects.toThrow('正在退出');
+});

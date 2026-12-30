@@ -272,34 +272,56 @@ it('keeps responsive acknowledged editors open for user confirmation and force-c
   }
 });
 
-it('does not cancel another window quit request when a second window load fails', async () => {
-  const windows: any[] = [];
-  let shouldFailLoad = false;
-  const manager = new LongArticleWindows({
-    scope: () => 'runtime-1',
-    create: () => {
-      const handlers: Record<string, Function> = {};
-      const fail = shouldFailLoad;
-      const window = {
-        id: windows.length + 1,
-        show: vi.fn(), focus: vi.fn(), restore: vi.fn(), isMinimized: () => false,
-        on: (name: string, fn: Function) => { handlers[name] = fn; },
-        send: vi.fn(),
-        close: vi.fn(() => handlers.closed?.()),
-        load: vi.fn(async () => { if (fail) throw new Error('load failed'); }),
-      };
-      windows.push(window);
-      return window;
-    },
-    notify: vi.fn(),
-  });
-  manager.setAccount(target.accountKey);
-  await manager.open(target);
-  manager.ready(1);
-  const quit = vi.fn();
-  manager.requestQuit(quit);
-  shouldFailLoad = true;
-  await expect(manager.open({ ...target, sourceKey: 'chat:2' })).rejects.toThrow('load failed');
-  manager.finishClose(1);
-  expect(quit).toHaveBeenCalledOnce();
+it('blocks opening new windows during quit and restores opening after cancelClose without breaking active quit', async () => {
+  vi.useFakeTimers();
+  try {
+    let quitting = false;
+    const windows: any[] = [];
+    const onQuitTimeout = vi.fn();
+    let shouldFailLoad = false;
+    const manager = new LongArticleWindows({
+      scope: () => 'runtime-1',
+      quitTimeoutMs: 100,
+      onQuitTimeout,
+      canOpen: () => !quitting,
+      create: () => {
+        const handlers: Record<string, Function> = {};
+        const fail = shouldFailLoad;
+        const window = {
+          id: windows.length + 1,
+          show: vi.fn(), focus: vi.fn(), restore: vi.fn(), isMinimized: () => false,
+          on: (name: string, fn: Function) => { handlers[name] = fn; },
+          send: vi.fn(),
+          close: vi.fn(() => handlers.closed?.()),
+          destroy: vi.fn(() => handlers.closed?.()),
+          load: vi.fn(async () => { if (fail) throw new Error('load failed'); }),
+        };
+        windows.push(window);
+        return window;
+      },
+      notify: vi.fn(),
+    });
+    manager.setAccount(target.accountKey);
+    await manager.open(target);
+    manager.ready(1);
+    const quit = vi.fn();
+    manager.requestQuit(quit);
+    await expect(manager.open({ ...target, sourceKey: 'chat:2' })).rejects.toThrow('正在退出');
+    expect(windows).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(120);
+    expect(onQuitTimeout).toHaveBeenCalledWith([1]);
+    expect(quit).toHaveBeenCalledOnce();
+
+    // Also block opening while appQuitGuard is still draining conversation drafts.
+    quitting = true;
+    await expect(manager.open({ ...target, sourceKey: 'chat:3' })).rejects.toThrow('正在退出');
+    quitting = false;
+    shouldFailLoad = true;
+    await expect(manager.open({ ...target, sourceKey: 'chat:4' })).rejects.toThrow('load failed');
+    shouldFailLoad = false;
+    await manager.open({ ...target, sourceKey: 'chat:5' });
+    expect(manager.size).toBe(1);
+  } finally {
+    vi.useRealTimers();
+  }
 });

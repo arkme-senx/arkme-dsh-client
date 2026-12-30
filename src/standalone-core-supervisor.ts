@@ -308,6 +308,7 @@ export class StandaloneCoreSupervisor {
   private readyInfo: StandaloneCoreReadyInfo | null = null;
   private desktopBridgeSessionId: string | undefined;
   private stopping = false;
+  private startCancelled = false;
   private stopPromise: Promise<void> | null = null;
   private conditionalStopPromise: Promise<void> | null = null;
 
@@ -323,8 +324,9 @@ export class StandaloneCoreSupervisor {
 
   async start(): Promise<StandaloneCoreReadyInfo> {
     if (this.readyInfo !== null) return this.readyInfo;
-    this.stopping = false;
+    if (this.startCancelled) throw new Error("Arkme standalone core start cancelled");
     await mkdir(path.dirname(this.config.logPath), { recursive: true });
+    if (this.stopping || this.startCancelled) throw new Error("Arkme standalone core start cancelled");
     const log = new RotatingLog(this.config.logPath);
     this.log = log;
 
@@ -531,6 +533,7 @@ export class StandaloneCoreSupervisor {
   forceKillNow(): void {
     const child = this.child;
     this.stopping = true;
+    this.startCancelled = true;
     this.deactivateBridge();
     if (child === null || hasChildExited(child)) return;
     if (process.platform === "win32" && child.pid !== undefined) {
@@ -557,6 +560,9 @@ export class StandaloneCoreSupervisor {
       this.conditionalStopPromise = task;
       return task;
     }
+    this.stopping = true;
+    this.startCancelled = true;
+    this.deactivateBridge();
     const pendingConditional = this.conditionalStopPromise;
     const task = (async () => {
       if (pendingConditional !== null) {

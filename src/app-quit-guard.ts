@@ -202,7 +202,7 @@ export function createAppQuitGuard(options: {
 
   return {
     allowImmediateQuit(): boolean {
-      if (phase === "shutting-down") return false;
+      if (!immediateQuitAllowed && (phase === "shutting-down" || phase === "complete")) return false;
       clearTimers();
       immediateQuitAllowed = true;
       phase = "complete";

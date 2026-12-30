@@ -294,4 +294,26 @@ describe("createAppQuitGuard", () => {
     releaseStop();
     await vi.waitFor(() => expect(quit).toHaveBeenCalledOnce());
   });
+
+  test("rejects updater handoff and rollback after SIGTERM enters complete before will-quit", async () => {
+    vi.useFakeTimers();
+    const quit = vi.fn();
+    const forceExit = vi.fn();
+    const guard = createAppQuitGuard({
+      stopHarness: vi.fn(async () => undefined),
+      closeDirectoryPicker: vi.fn(async () => undefined),
+      quit,
+      forceExit,
+      quitFallbackMs: 120,
+    });
+
+    guard.handleSignal("SIGTERM");
+    await vi.advanceTimersByTimeAsync(10);
+    expect(quit).toHaveBeenCalledOnce();
+    expect(guard.allowImmediateQuit()).toBe(false);
+    expect(guard.restoreGuardedQuit()).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(130);
+    expect(forceExit).toHaveBeenCalledWith("quit-fallback", "SIGTERM");
+  });
 });
