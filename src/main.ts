@@ -1519,6 +1519,23 @@ function isLiveDirectRecordingBusy(): boolean {
     && rendererRuntimePageState.directRecordingBusy;
 }
 
+function cancelOrdinaryQuitForOpenConversationWindows(): never {
+  try {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed() && conversationWindows.isActive(win.webContents.id)) {
+        if (win.isMinimized()) win.restore();
+        win.show();
+        win.focus();
+      }
+    }
+    if (Notification.isSupported()) {
+      new Notification({ title: appName, body: "请先关闭独立会话窗口，再退出应用。" }).show();
+    }
+  } catch {}
+  logDiagnosticSync("app-quit-deferred-conversation-open", { count: conversationWindows.size });
+  throw new AppQuitCancelledError("仍有独立会话窗口未关闭，已保留窗口");
+}
+
 async function stopHarnessForExit(options?: { mode?: "update" | "quit" | "signal"; signal?: NodeJS.Signals }): Promise<void> {
   const mode = options?.mode ?? "update";
   const isStrictUpdate = mode === "update";
@@ -1545,6 +1562,9 @@ async function stopHarnessForExit(options?: { mode?: "update" | "quit" | "signal
     if (isLiveDirectRecordingBusy()) {
       logDiagnosticSync("app-quit-deferred-direct-recording", rendererRuntimePageState);
       throw new AppQuitCancelledError("录音正在进行或仍有未保存的录音数据，已保留窗口");
+    }
+    if (typeof conversationWindows !== "undefined" && conversationWindows.size > 0) {
+      cancelOrdinaryQuitForOpenConversationWindows();
     }
     await runBoundedExitStep("session-selection-flush", () => desktopSessionSelection.flush(), 1_000);
     let recordingGuardOk = false;
@@ -1586,6 +1606,9 @@ async function stopHarnessForExit(options?: { mode?: "update" | "quit" | "signal
       } finally {
         if (prepareTimer !== undefined) clearTimeout(prepareTimer);
       }
+      if (typeof conversationWindows !== "undefined" && conversationWindows.size > 0) {
+        cancelOrdinaryQuitForOpenConversationWindows();
+      }
       if (typeof conversationWindows !== "undefined" && conversationWindows.hasActiveSubmissions()) {
         logDiagnosticSync("app-quit-deferred-conversation-submission");
         throw new AppQuitCancelledError("独立会话正在发送消息，已保留窗口");
@@ -1606,10 +1629,6 @@ async function stopHarnessForExit(options?: { mode?: "update" | "quit" | "signal
       }
       if (unloadOutcome === "timeout") {
         logDiagnosticSync("app-quit-main-beforeunload-timeout");
-      }
-      if (unloadOutcome !== "signal" && typeof conversationWindows !== "undefined" && conversationWindows.size > 0) {
-        // Drain any tail edits entered in open conversation windows while mainWindow ran beforeunload.
-        await runBoundedExitStep("conversation-prepare-close-final", () => conversationWindows.prepareToClose(), 1_500);
       }
     } catch (error) {
       releaseQuitRefreshGuardLease();
@@ -5152,7 +5171,7 @@ function createMainWindow(): void {
   mainWindow.on('closed', () => callWindow.dispose());
   mainWindow.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => { if (mainFrame && !inPlace) callWindow.dispose(); });
   mainWindow.webContents.on('render-process-gone', () => callWindow.dispose());
-  mainWindow.on('closed', () => { if (!allowMainWindowNativeClose) conversationWindows.closeAll(); miniAppWindows.closeAll(); docsMiniAppWindow.closeAll(); arkoQuickWindow.invalidate(); });
+  mainWindow.on('closed', () => { conversationWindows.closeAll(); miniAppWindows.closeAll(); docsMiniAppWindow.closeAll(); arkoQuickWindow.invalidate(); });
   mainWindow.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => { if (mainFrame && !inPlace) { conversationWindows.closeAll(); miniAppWindows.closeAll(); docsMiniAppWindow.closeAll(); arkoQuickWindow.invalidate(); } });
   mainWindow.webContents.on('render-process-gone', () => { conversationWindows.closeAll(); miniAppWindows.closeAll(); docsMiniAppWindow.closeAll(); arkoQuickWindow.invalidate(); });
   installNavigationPolicy(mainWindow);
