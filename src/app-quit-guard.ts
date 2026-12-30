@@ -10,11 +10,19 @@ export interface AppQuitEvent {
   preventDefault(): void;
 }
 
+export class AppQuitCancelledError extends Error {
+  constructor(message: string, cause?: unknown) {
+    super(message, cause === undefined ? undefined : { cause });
+    this.name = "AppQuitCancelledError";
+  }
+}
+
 export interface AppQuitGuard {
-  allowImmediateQuit(): void;
-  restoreGuardedQuit(): void;
+  allowImmediateQuit(): boolean;
+  restoreGuardedQuit(): boolean;
   isQuitting(): boolean;
   notifyWillQuit(): void;
+  notifyBeforeUnloadPrevented(): boolean;
   handleBeforeQuit(event: AppQuitEvent): void;
   handleSignal(signal: AppQuitSignal): void;
 }
@@ -54,6 +62,7 @@ export function createAppQuitGuard(options: {
   clearNativeBadge?: () => Promise<void> | void;
   quit: () => void;
   forceExit?: (reason: "hard-timeout" | "signal-repeated" | "signal-after-complete" | "quit-fallback", signal?: AppQuitSignal) => void;
+  shouldArmQuitFallback?: (context: AppQuitContext) => boolean;
   onStopError?: (error: unknown, context: AppQuitContext) => void;
   onCloseError?: (error: unknown) => void;
   onDesktopCapabilitiesCloseError?: (error: unknown) => void;
@@ -77,6 +86,7 @@ export function createAppQuitGuard(options: {
   let shutdownToken = 0;
   let shutdownStartedAtMs = 0;
   let signalInterruptCount = 0;
+  let lastContext: AppQuitContext | undefined;
   let hardTimeoutTimer: ReturnType<typeof setTimeout> | undefined;
   let quitFallbackTimer: ReturnType<typeof setTimeout> | undefined;
   let finalized = false;
@@ -123,19 +133,33 @@ export function createAppQuitGuard(options: {
     const token = ++shutdownToken;
     phase = "shutting-down";
     finalized = false;
+    lastContext = context;
     shutdownStartedAtMs = Date.now();
     signalInterruptCount = mode === "signal" ? 1 : 0;
     const budgetMs = mode === "signal" ? signalHardTimeoutMs : hardTimeoutMs;
     scheduleHardTimeout(context, budgetMs);
 
     void (async () => {
-      // Stop Harness & flush drafts with bounded time; never abort quit on failure or timeout.
       try {
         await options.stopHarness(context);
       } catch (error) {
-        if (token === shutdownToken && !finalized) {
-          options.onStopError?.(error, context);
+        if (token !== shutdownToken || finalized) return;
+        const effectiveContext = lastContext ?? context;
+        // Preserve windows and bridges only when an ordinary quit explicitly aborted
+        // (e.g. renderer reported a real draft save failure or active recording).
+        if (
+          effectiveContext.mode === "quit"
+          && signalInterruptCount === 0
+          && error instanceof AppQuitCancelledError
+        ) {
+          clearTimers();
+          phase = "idle";
+          finalized = false;
+          lastContext = undefined;
+          options.onStopError?.(error, effectiveContext);
+          return;
         }
+        options.onStopError?.(error, effectiveContext);
       }
       if (token !== shutdownToken || finalized) return;
 
@@ -156,16 +180,20 @@ export function createAppQuitGuard(options: {
         if (token !== shutdownToken || finalized) return;
       }
 
+      const finalContext = lastContext ?? context;
       clearTimers();
       phase = "complete";
       finalized = true;
-      options.onComplete?.(context);
+      options.onComplete?.(finalContext);
       options.quit();
-      if (options.quitFallbackMs !== undefined && options.quitFallbackMs >= 0) {
+      const armFallback = options.quitFallbackMs !== undefined
+        && options.quitFallbackMs >= 0
+        && (options.shouldArmQuitFallback ? options.shouldArmQuitFallback(finalContext) : true);
+      if (armFallback) {
         quitFallbackTimer = setTimeout(() => {
           quitFallbackTimer = undefined;
           if (token !== shutdownToken) return;
-          triggerForceExit("quit-fallback", context.signal);
+          triggerForceExit("quit-fallback", finalContext.signal);
         }, options.quitFallbackMs);
         quitFallbackTimer.unref?.();
       }
@@ -173,20 +201,25 @@ export function createAppQuitGuard(options: {
   };
 
   return {
-    allowImmediateQuit(): void {
+    allowImmediateQuit(): boolean {
+      if (phase === "shutting-down") return false;
       clearTimers();
       immediateQuitAllowed = true;
       phase = "complete";
       finalized = true;
+      return true;
     },
 
-    restoreGuardedQuit(): void {
+    restoreGuardedQuit(): boolean {
+      if (!immediateQuitAllowed && (phase === "shutting-down" || phase === "complete")) return false;
       clearTimers();
       shutdownToken += 1;
       immediateQuitAllowed = false;
       phase = "idle";
       finalized = false;
+      lastContext = undefined;
       signalInterruptCount = 0;
+      return true;
     },
 
     isQuitting(): boolean {
@@ -198,6 +231,15 @@ export function createAppQuitGuard(options: {
         clearTimeout(quitFallbackTimer);
         quitFallbackTimer = undefined;
       }
+    },
+
+    notifyBeforeUnloadPrevented(): boolean {
+      if (lastContext?.mode === "signal") return false;
+      if (quitFallbackTimer !== undefined) {
+        clearTimeout(quitFallbackTimer);
+        quitFallbackTimer = undefined;
+      }
+      return true;
     },
 
     handleBeforeQuit(event: AppQuitEvent): void {
@@ -219,6 +261,7 @@ export function createAppQuitGuard(options: {
         }
         signalInterruptCount = 1;
         const nextContext: AppQuitContext = { mode: "signal", signal };
+        lastContext = nextContext;
         options.onSignalInterrupt?.(signal);
         const remaining = Math.min(
           signalHardTimeoutMs,

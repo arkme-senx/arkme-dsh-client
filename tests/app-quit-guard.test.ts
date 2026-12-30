@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { createAppQuitGuard } from "../src/app-quit-guard.js";
+import { AppQuitCancelledError, createAppQuitGuard } from "../src/app-quit-guard.js";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -13,7 +13,7 @@ describe("createAppQuitGuard", () => {
     const guard = createAppQuitGuard({ stopHarness, closeDirectoryPicker, quit });
     const event = { preventDefault: vi.fn() };
 
-    guard.allowImmediateQuit();
+    expect(guard.allowImmediateQuit()).toBe(true);
     guard.handleBeforeQuit(event);
 
     expect(event.preventDefault).not.toHaveBeenCalled();
@@ -30,8 +30,8 @@ describe("createAppQuitGuard", () => {
       closeDirectoryPicker: vi.fn(async () => undefined),
       quit,
     });
-    guard.allowImmediateQuit();
-    guard.restoreGuardedQuit();
+    expect(guard.allowImmediateQuit()).toBe(true);
+    expect(guard.restoreGuardedQuit()).toBe(true);
 
     const event = { preventDefault: vi.fn() };
     guard.handleBeforeQuit(event);
@@ -58,8 +58,34 @@ describe("createAppQuitGuard", () => {
     expect(onComplete).toHaveBeenCalledWith({ mode: "quit" });
   });
 
-  test("continues bridge cleanup and exits even when stopHarness rejects instead of deadlocking", async () => {
-    const stopHarness = vi.fn().mockRejectedValueOnce(new Error("draft save failed"));
+  test("preserves windows and bridges on AppQuitCancelledError during ordinary quit, then allows retry", async () => {
+    const stopHarness = vi.fn()
+      .mockRejectedValueOnce(new AppQuitCancelledError("draft save failed"))
+      .mockResolvedValueOnce(undefined);
+    const closeDirectoryPicker = vi.fn(async () => undefined);
+    const quit = vi.fn();
+    const onStopError = vi.fn();
+    const guard = createAppQuitGuard({
+      stopHarness,
+      closeDirectoryPicker,
+      quit,
+      onStopError,
+    });
+
+    guard.handleBeforeQuit({ preventDefault: vi.fn() });
+    await vi.waitFor(() => expect(onStopError).toHaveBeenCalledOnce());
+    expect(guard.isQuitting()).toBe(false);
+    expect(closeDirectoryPicker).not.toHaveBeenCalled();
+    expect(quit).not.toHaveBeenCalled();
+
+    guard.handleBeforeQuit({ preventDefault: vi.fn() });
+    await vi.waitFor(() => expect(quit).toHaveBeenCalledOnce());
+    expect(stopHarness).toHaveBeenCalledTimes(2);
+    expect(closeDirectoryPicker).toHaveBeenCalledOnce();
+  });
+
+  test("continues bridge cleanup and exits on non-cancellation stop failure or when SIGTERM interrupts", async () => {
+    const stopHarness = vi.fn().mockRejectedValueOnce(new Error("harness hang"));
     const closeDirectoryPicker = vi.fn(async () => undefined);
     const closeDesktopCapabilities = vi.fn(async () => undefined);
     const clearNativeBadge = vi.fn();
@@ -88,6 +114,21 @@ describe("createAppQuitGuard", () => {
     const finalEvent = { preventDefault: vi.fn() };
     guard.handleBeforeQuit(finalEvent);
     expect(finalEvent.preventDefault).not.toHaveBeenCalled();
+
+    // SIGTERM upgrades an in-flight quit so even AppQuitCancelledError proceeds to exit.
+    let rejectStop!: (error: unknown) => void;
+    const quit2 = vi.fn();
+    const close2 = vi.fn(async () => undefined);
+    const guard2 = createAppQuitGuard({
+      stopHarness: vi.fn(() => new Promise<void>((_resolve, reject) => { rejectStop = reject; })),
+      closeDirectoryPicker: close2,
+      quit: quit2,
+    });
+    guard2.handleBeforeQuit({ preventDefault: vi.fn() });
+    guard2.handleSignal("SIGTERM");
+    rejectStop(new AppQuitCancelledError("draft save failed"));
+    await vi.waitFor(() => expect(quit2).toHaveBeenCalledOnce());
+    expect(close2).toHaveBeenCalledOnce();
   });
 
   test("coalesces repeated before-quit events while Harness shutdown is pending", async () => {
@@ -159,7 +200,7 @@ describe("createAppQuitGuard", () => {
     expect(quit).not.toHaveBeenCalled();
   });
 
-  test("handles SIGTERM gracefully, tightens active quit deadline, and force-exits on repeated signal", async () => {
+  test("handles SIGTERM gracefully, ignores update rollback/handoff during shutdown, and force-exits on repeated signal", async () => {
     vi.useFakeTimers();
     const onSignalInterrupt = vi.fn();
     const onHardTimeout = vi.fn();
@@ -180,20 +221,27 @@ describe("createAppQuitGuard", () => {
     guard.handleBeforeQuit({ preventDefault: vi.fn() });
     guard.handleSignal("SIGTERM");
     expect(onSignalInterrupt).toHaveBeenCalledWith("SIGTERM");
+    // Updater handoff or rollback must never cancel an in-flight SIGTERM shutdown.
+    expect(guard.allowImmediateQuit()).toBe(false);
+    expect(guard.restoreGuardedQuit()).toBe(false);
 
     await vi.advanceTimersByTimeAsync(210);
     expect(onHardTimeout).toHaveBeenCalledWith({ mode: "signal", signal: "SIGTERM" });
     expect(forceExit).toHaveBeenCalledWith("hard-timeout", "SIGTERM");
 
-    // Repeated signal during an active shutdown forces immediate exit.
-    guard.restoreGuardedQuit();
-    forceExit.mockClear();
-    guard.handleSignal("SIGTERM");
-    guard.handleSignal("SIGTERM");
-    expect(forceExit).toHaveBeenCalledWith("signal-repeated", "SIGTERM");
+    const repeatedForceExit = vi.fn();
+    const guardRepeated = createAppQuitGuard({
+      stopHarness,
+      closeDirectoryPicker: vi.fn(async () => undefined),
+      quit: vi.fn(),
+      forceExit: repeatedForceExit,
+    });
+    guardRepeated.handleSignal("SIGTERM");
+    guardRepeated.handleSignal("SIGTERM");
+    expect(repeatedForceExit).toHaveBeenCalledWith("signal-repeated", "SIGTERM");
   });
 
-  test("falls back to forceExit if quit() never triggers will-quit, and cancels fallback when notified", async () => {
+  test("respects beforeunload cancellation in ordinary quit but still force-exits in signal mode or when fallback triggers", async () => {
     vi.useFakeTimers();
     const forceExit = vi.fn();
     const quit = vi.fn();
@@ -208,19 +256,28 @@ describe("createAppQuitGuard", () => {
     guard.handleBeforeQuit({ preventDefault: vi.fn() });
     await vi.advanceTimersByTimeAsync(20);
     expect(quit).toHaveBeenCalledOnce();
-    guard.notifyWillQuit();
+    expect(guard.notifyBeforeUnloadPrevented()).toBe(true);
     await vi.advanceTimersByTimeAsync(150);
     expect(forceExit).not.toHaveBeenCalled();
 
-    guard.restoreGuardedQuit();
-    quit.mockClear();
-    guard.handleBeforeQuit({ preventDefault: vi.fn() });
-    await vi.advanceTimersByTimeAsync(150);
-    expect(quit).toHaveBeenCalledOnce();
-    expect(forceExit).toHaveBeenCalledWith("quit-fallback", undefined);
+    const sigForceExit = vi.fn();
+    const sigQuit = vi.fn();
+    const sigGuard = createAppQuitGuard({
+      stopHarness: vi.fn(async () => undefined),
+      closeDirectoryPicker: vi.fn(async () => undefined),
+      quit: sigQuit,
+      forceExit: sigForceExit,
+      quitFallbackMs: 100,
+    });
+    sigGuard.handleSignal("SIGTERM");
+    await vi.advanceTimersByTimeAsync(20);
+    expect(sigQuit).toHaveBeenCalledOnce();
+    expect(sigGuard.notifyBeforeUnloadPrevented()).toBe(false);
+    await vi.advanceTimersByTimeAsync(120);
+    expect(sigForceExit).toHaveBeenCalledWith("quit-fallback", "SIGTERM");
   });
 
-  test("restoreGuardedQuit invalidates an in-flight shutdown so stale completion cannot call quit()", async () => {
+  test("restoreGuardedQuit after updater immediate-quit handoff keeps stale state isolated", async () => {
     let releaseStop!: () => void;
     const quit = vi.fn();
     const guard = createAppQuitGuard({
@@ -229,12 +286,12 @@ describe("createAppQuitGuard", () => {
       quit,
     });
 
-    guard.handleBeforeQuit({ preventDefault: vi.fn() });
-    guard.restoreGuardedQuit();
+    expect(guard.allowImmediateQuit()).toBe(true);
+    expect(guard.restoreGuardedQuit()).toBe(true);
     expect(guard.isQuitting()).toBe(false);
+    guard.handleBeforeQuit({ preventDefault: vi.fn() });
+    expect(guard.restoreGuardedQuit()).toBe(false);
     releaseStop();
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(quit).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(quit).toHaveBeenCalledOnce());
   });
 });

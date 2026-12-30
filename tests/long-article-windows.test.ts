@@ -215,3 +215,91 @@ it('cancels the quit timeout on cancelClose and closes immediately when request-
     vi.useRealTimers();
   }
 });
+
+it('keeps responsive acknowledged editors open for user confirmation and force-closes if they later hang', async () => {
+  vi.useFakeTimers();
+  try {
+    const onQuitTimeout = vi.fn();
+    const onQuitWaiting = vi.fn();
+    let responsive = true;
+    const windows: any[] = [];
+    const manager = new LongArticleWindows({
+      scope: () => 'runtime-1',
+      quitTimeoutMs: 100,
+      onQuitTimeout,
+      onQuitWaiting,
+      probeResponsive: async () => responsive,
+      create: () => {
+        const handlers: Record<string, Function> = {};
+        const window = {
+          id: windows.length + 1,
+          show: vi.fn(), focus: vi.fn(), restore: vi.fn(), isMinimized: () => false,
+          on: (name: string, fn: Function) => { handlers[name] = fn; },
+          send: vi.fn(),
+          close: vi.fn(),
+          destroy: vi.fn(() => handlers.closed?.()),
+          load: vi.fn(async () => {}),
+        };
+        windows.push(window);
+        return window;
+      },
+      notify: vi.fn(),
+    });
+    manager.setAccount(target.accountKey);
+    await manager.open(target);
+    manager.ready(1);
+    const quit = vi.fn();
+
+    expect(manager.requestQuit(quit)).toBe(true);
+    manager.markCloseAcknowledged(1);
+    await vi.advanceTimersByTimeAsync(120);
+    expect(onQuitWaiting).toHaveBeenCalledWith([1]);
+    expect(onQuitTimeout).not.toHaveBeenCalled();
+    expect(windows[0].destroy).not.toHaveBeenCalled();
+    expect(manager.size).toBe(1);
+    expect(quit).not.toHaveBeenCalled();
+
+    // If the renderer later freezes and the user quits again, force-close kicks in.
+    responsive = false;
+    expect(manager.requestQuit(quit)).toBe(true);
+    await vi.advanceTimersByTimeAsync(120);
+    expect(onQuitTimeout).toHaveBeenCalledWith([1]);
+    expect(windows[0].destroy).toHaveBeenCalledOnce();
+    expect(manager.size).toBe(0);
+    expect(quit).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('does not cancel another window quit request when a second window load fails', async () => {
+  const windows: any[] = [];
+  let shouldFailLoad = false;
+  const manager = new LongArticleWindows({
+    scope: () => 'runtime-1',
+    create: () => {
+      const handlers: Record<string, Function> = {};
+      const fail = shouldFailLoad;
+      const window = {
+        id: windows.length + 1,
+        show: vi.fn(), focus: vi.fn(), restore: vi.fn(), isMinimized: () => false,
+        on: (name: string, fn: Function) => { handlers[name] = fn; },
+        send: vi.fn(),
+        close: vi.fn(() => handlers.closed?.()),
+        load: vi.fn(async () => { if (fail) throw new Error('load failed'); }),
+      };
+      windows.push(window);
+      return window;
+    },
+    notify: vi.fn(),
+  });
+  manager.setAccount(target.accountKey);
+  await manager.open(target);
+  manager.ready(1);
+  const quit = vi.fn();
+  manager.requestQuit(quit);
+  shouldFailLoad = true;
+  await expect(manager.open({ ...target, sourceKey: 'chat:2' })).rejects.toThrow('load failed');
+  manager.finishClose(1);
+  expect(quit).toHaveBeenCalledOnce();
+});

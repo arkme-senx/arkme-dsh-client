@@ -528,6 +528,25 @@ export class StandaloneCoreSupervisor {
     }
   }
 
+  forceKillNow(): void {
+    const child = this.child;
+    this.stopping = true;
+    this.deactivateBridge();
+    if (child === null || hasChildExited(child)) return;
+    if (process.platform === "win32" && child.pid !== undefined) {
+      try {
+        const killer = spawn("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], {
+          detached: true,
+          stdio: "ignore"
+        });
+        killer.on("error", () => undefined);
+        killer.unref();
+      } catch {}
+    }
+    try { child.kill("SIGKILL"); } catch {}
+    if (this.readyInfo !== null) this.readyInfo = null;
+  }
+
   stop(options?: { onlyIfIdle?: boolean }): Promise<void> {
     if (this.stopPromise !== null) return this.stopPromise;
     if (options?.onlyIfIdle === true) {

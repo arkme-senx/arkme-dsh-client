@@ -180,3 +180,21 @@ it('marks conversation windows close-prepared and clears deferred submissions on
  expect(child.destroy).toHaveBeenCalledOnce();
  expect(closeInterceptedDuringCloseAll).toBe(false);
 });
+it('distinguishes explicit draft save failure from flush timeout',async()=>{
+ const {manager,ready,acknowledge}=setup();
+ ready(true);
+ const explicitFailure=manager.prepareToClose();
+ acknowledge(false);
+ await expect(explicitFailure).rejects.toMatchObject({name:'ConversationDraftSaveError',timedOut:false});
+
+ vi.useFakeTimers();
+ try {
+  ready(true);
+  const timeoutFailure=manager.prepareToClose();
+  const assertion=expect(timeoutFailure).rejects.toMatchObject({name:'ConversationDraftSaveError',timedOut:true});
+  await vi.advanceTimersByTimeAsync(5001);
+  await assertion;
+ } finally {
+  vi.useRealTimers();
+ }
+});

@@ -121,7 +121,7 @@ import {
 } from "./app-update-install-receipt.js";
 import { readAppVersionCode } from "./app-version-code.js";
 import { resolveArkmeAppIdentity } from "./app-identity.js";
-import { createAppQuitGuard, type AppQuitGuard } from "./app-quit-guard.js";
+import { AppQuitCancelledError, createAppQuitGuard, type AppQuitGuard } from "./app-quit-guard.js";
 import { installApplicationMenuForPlatform } from "./application-menu.js";
 import {
   type ArkmeDeepLinkIntent,
@@ -1088,7 +1088,33 @@ if (!hasSingleInstanceLock) {
   registerApplicationLifecycle();
   // The supervisor can show a failure page before bootstrap finishes restoring
   // user data. Queue clicks behind that restore, including the final error page.
-  actionQueue = app.whenReady().then(() => bootstrap()).catch(showFatalBootstrapError);
+  // Register POSIX signal handlers after app.whenReady() so they override Electron's
+  // native PostCreateMainMessageLoop SIGTERM/SIGINT handler instead of being replaced by it.
+  actionQueue = app.whenReady().then(() => {
+    installProcessSignalHandlers();
+    return bootstrap();
+  }).catch(showFatalBootstrapError);
+}
+
+let processSignalHandlersInstalled = false;
+function installProcessSignalHandlers(): void {
+  if (processSignalHandlersInstalled) return;
+  processSignalHandlersInstalled = true;
+  const handleProcessSignal = (signal: "SIGTERM" | "SIGINT"): void => {
+    logDiagnosticSync("process-signal-received", { signal });
+    clearRuntimeTransientRetryTimer();
+    startupDiagnostics.cancel();
+    if (appQuitGuard === null) {
+      forceKillChildProcessesForExit();
+      disposeChildWindowsForExit();
+      conversationQuitPrepared = true;
+      app.exit(signal === "SIGINT" ? 130 : 143);
+      return;
+    }
+    appQuitGuard.handleSignal(signal);
+  };
+  process.on("SIGTERM", () => handleProcessSignal("SIGTERM"));
+  process.on("SIGINT", () => handleProcessSignal("SIGINT"));
 }
 
 function registerApplicationLifecycle(): void {
@@ -1098,8 +1124,10 @@ function registerApplicationLifecycle(): void {
     closeDesktopCapabilities: closeDesktopCapabilitiesForExit,
     clearNativeBadge: clearNativeBadgeForExit,
     quitFallbackMs: 2_500,
+    shouldArmQuitFallback: context => context.mode === "signal" || mainWindow === null || mainWindow.isDestroyed() || mainRendererGone,
     quit: () => app.quit(),
     forceExit: (reason, signal) => {
+      forceKillChildProcessesForExit();
       disposeChildWindowsForExit();
       conversationQuitPrepared = true;
       logDiagnosticSync("app-quit-force-exit", {
@@ -1112,7 +1140,12 @@ function registerApplicationLifecycle(): void {
     },
     onStopError: (error: unknown, context) => {
       releasePendingRestartGuard();
-      logDiagnosticSync("app-quit-stop-error", { mode: context.mode, signal: context.signal ?? null, error: error instanceof Error ? error.stack ?? error.message : String(error) });
+      logDiagnosticSync("app-quit-stop-error", {
+        mode: context.mode,
+        signal: context.signal ?? null,
+        cancelled: error instanceof AppQuitCancelledError,
+        error: error instanceof Error ? error.stack ?? error.message : String(error)
+      });
       console.error("Failed to stop Harness cleanly", error);
     },
     onCloseError: (error: unknown) => {
@@ -1130,9 +1163,9 @@ function registerApplicationLifecycle(): void {
     onSignalInterrupt: (signal) => {
       logDiagnosticSync("app-quit-signal-interrupt", { signal });
       if (typeof longArticleWindows !== "undefined") longArticleWindows.forceCloseAll();
-      if (typeof conversationWindows !== "undefined") conversationWindows.closeAll();
     },
     onHardTimeout: (context) => {
+      forceKillChildProcessesForExit();
       disposeChildWindowsForExit();
       conversationQuitPrepared = true;
       logDiagnosticSync("app-quit-hard-timeout", {
@@ -1146,21 +1179,6 @@ function registerApplicationLifecycle(): void {
       logDiagnosticSync("app-quit-complete", { mode: context.mode, signal: context.signal ?? null });
     }
   });
-
-  const handleProcessSignal = (signal: "SIGTERM" | "SIGINT"): void => {
-    logDiagnosticSync("process-signal-received", { signal });
-    clearRuntimeTransientRetryTimer();
-    startupDiagnostics.cancel();
-    if (appQuitGuard === null) {
-      disposeChildWindowsForExit();
-      conversationQuitPrepared = true;
-      app.exit(signal === "SIGINT" ? 130 : 143);
-      return;
-    }
-    appQuitGuard.handleSignal(signal);
-  };
-  process.on("SIGTERM", () => handleProcessSignal("SIGTERM"));
-  process.on("SIGINT", () => handleProcessSignal("SIGINT"));
 
   app.on("open-url", (event, url) => {
     event.preventDefault();
@@ -1390,6 +1408,11 @@ function handleMainFrameDocumentNavigation(url: string): void {
   invalidateStandaloneShellReadiness();
 }
 
+function forceKillChildProcessesForExit(): void {
+  try { standaloneCoreSupervisor?.forceKillNow(); } catch {}
+  try { controller?.forceKillNow(); } catch {}
+}
+
 function disposeChildWindowsForExit(): void {
   try { if (typeof callWindow !== "undefined") callWindow.dispose(); } catch {}
   try { if (typeof conversationWindows !== "undefined") conversationWindows.closeAll(); } catch {}
@@ -1438,29 +1461,70 @@ async function stopHarnessForExit(options?: { mode?: "update" | "quit" | "signal
   const isStrictUpdate = mode === "update";
   const isSignal = mode === "signal";
   const startedAt = Date.now();
-  if (!isStrictUpdate) {
-    logDiagnosticSync("app-quit-started", { mode, signal: options?.signal ?? null });
-    appExitRequested = true;
-    if (isSignal) {
-      if (typeof longArticleWindows !== "undefined") longArticleWindows.forceCloseAll();
-    } else if (typeof longArticleWindows !== "undefined" && longArticleWindows.size > 0) {
-      logDiagnosticSync("app-quit-force-closing-long-article-windows", { count: longArticleWindows.size });
-      longArticleWindows.forceCloseAll();
-    }
-    await runBoundedExitStep("conversation-prepare-close", () => conversationWindows.prepareToClose(), isSignal ? 1_500 : 5_500);
-    desktopSessionSelection.invalidate();
-    await runBoundedExitStep("session-selection-flush", () => desktopSessionSelection.flush(), isSignal ? 500 : 1_000);
-    disposeChildWindowsForExit();
-    conversationQuitPrepared = true;
-  } else {
+  if (isStrictUpdate) {
     if (longArticleWindows.size > 0) throw new Error("请先保存并关闭长文窗口，再重试更新或退出");
     await conversationWindows.prepareToClose();
-    arkoQuickWindow.invalidate();
     desktopSessionSelection.invalidate();
     await desktopSessionSelection.flush();
     appExitRequested = true;
-    miniAppWindows.closeAll();
-    if (typeof docsMiniAppWindow !== "undefined") docsMiniAppWindow.closeAll();
+  } else if (isSignal) {
+    logDiagnosticSync("app-quit-started", { mode, signal: options?.signal ?? null });
+    if (typeof longArticleWindows !== "undefined") longArticleWindows.forceCloseAll();
+    await runBoundedExitStep("conversation-prepare-close", () => conversationWindows.prepareToClose(), 1_500);
+    desktopSessionSelection.invalidate();
+    await runBoundedExitStep("session-selection-flush", () => desktopSessionSelection.flush(), 500);
+    appExitRequested = true;
+    disposeChildWindowsForExit();
+    conversationQuitPrepared = true;
+  } else {
+    logDiagnosticSync("app-quit-started", { mode, signal: options?.signal ?? null });
+    if (
+      mainWindow !== null
+      && !mainWindow.isDestroyed()
+      && !mainRendererGone
+      && (rendererRuntimePageState.directRecordingBusy || rendererRuntimePageState.pendingLocalRecordings)
+    ) {
+      logDiagnosticSync("app-quit-deferred-direct-recording", rendererRuntimePageState);
+      throw new AppQuitCancelledError("录音正在进行或仍有未保存的录音数据，已保留窗口");
+    }
+    let prepareTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        conversationWindows.prepareToClose(),
+        new Promise<never>((_resolve, reject) => {
+          prepareTimer = setTimeout(() => {
+            reject(new ConversationDraftSaveError(new Error("conversation-prepare-close timed out after 5500ms"), true));
+          }, 5_500);
+          prepareTimer.unref?.();
+        })
+      ]);
+    } catch (error) {
+      // Explicit save failures (non-timeout) mean a live renderer declined discarding user data.
+      if (error instanceof ConversationDraftSaveError && !error.timedOut) {
+        logDiagnosticSync("app-quit-aborted-draft-save-failed", {
+          error: error.stack ?? error.message
+        });
+        throw new AppQuitCancelledError(error.message, error);
+      }
+      logDiagnosticSync("app-quit-step-error", {
+        step: "conversation-prepare-close",
+        timedOut: error instanceof ConversationDraftSaveError ? error.timedOut : false,
+        timeoutMs: 5_500,
+        elapsedMs: Math.max(0, Date.now() - startedAt),
+        error: error instanceof Error ? error.stack ?? error.message : String(error)
+      });
+    } finally {
+      if (prepareTimer !== undefined) clearTimeout(prepareTimer);
+    }
+    desktopSessionSelection.invalidate();
+    await runBoundedExitStep("session-selection-flush", () => desktopSessionSelection.flush(), 1_000);
+    if (typeof longArticleWindows !== "undefined" && longArticleWindows.size > 0) {
+      logDiagnosticSync("app-quit-force-closing-long-article-windows", { count: longArticleWindows.size });
+      longArticleWindows.forceCloseAll();
+    }
+    appExitRequested = true;
+    disposeChildWindowsForExit();
+    conversationQuitPrepared = true;
   }
   runtimeRefreshAbort?.abort();
   const pendingRefresh = runtimeRefreshInFlight;
@@ -1510,7 +1574,15 @@ async function stopHarnessForExit(options?: { mode?: "update" | "quit" | "signal
       standaloneCoreSupervisor = null;
       standaloneCorePluginPath = null;
       await harnessCookieInstaller?.idle();
-      disposeChildWindowsForExit();
+      if (typeof disposeChildWindowsForExit === "function") disposeChildWindowsForExit();
+      else {
+        if (typeof callWindow !== "undefined") callWindow.dispose();
+        if (typeof conversationWindows !== "undefined") conversationWindows.closeAll();
+        if (typeof longArticleWindows !== "undefined") longArticleWindows.forceCloseAll();
+        if (typeof miniAppWindows !== "undefined") miniAppWindows.closeAll();
+        if (typeof docsMiniAppWindow !== "undefined") docsMiniAppWindow.closeAll();
+        if (typeof arkoQuickWindow !== "undefined") arkoQuickWindow.invalidate();
+      }
       conversationQuitPrepared = true;
       return;
     }
@@ -1570,6 +1642,9 @@ async function stopHarnessForExit(options?: { mode?: "update" | "quit" | "signal
       });
       return;
     }
+    if (typeof appQuitGuard !== "undefined" && appQuitGuard?.isQuitting() === true) {
+      throw error;
+    }
     appExitRequested = false;
     if (uprightShellMode) {
       const message = error instanceof Error ? error.message : String(error);
@@ -1605,15 +1680,18 @@ async function closeDesktopCapabilitiesForExit(): Promise<void> {
   await bridge?.close();
 }
 
-function restoreDesktopLifecycleAfterCancelledExit(): void {
+function restoreDesktopLifecycleAfterCancelledExit(): boolean {
+  if (typeof appQuitGuard !== "undefined" && appQuitGuard !== null && appQuitGuard.restoreGuardedQuit() === false) {
+    if (typeof logDiagnosticSync === "function") logDiagnosticSync("app-update-rollback-skipped-quit-in-progress");
+    return false;
+  }
   if (typeof releasePendingRestartGuard === "function") releasePendingRestartGuard();
   appExitRequested = false;
   conversationQuitPrepared = false;
-  appQuitGuard?.restoreGuardedQuit();
   if (uprightShellMode && controller === null) {
     if (activeLaunchRuntime?.harnessInstalled === false) {
       setDesktopDshEngineState(buildNotInstalledDshEngineState(activeLaunchRuntime));
-      return;
+      return true;
     }
     const quarantined = desktopDshEngineState.quarantinedPackages;
     setDesktopDshEngineState({
@@ -1625,6 +1703,7 @@ function restoreDesktopLifecycleAfterCancelledExit(): void {
       ...(quarantined === undefined ? {} : { quarantinedPackages: quarantined })
     });
   }
+  return true;
 }
 
 function clearNativeBadgeForExit(): void {
@@ -4366,7 +4445,9 @@ async function installAppUpdateController(currentVersionCode: number): Promise<v
           await closeDirectoryPickerForExit().catch(error => logDiagnostic("app-update-directory-picker-close-failed", error));
           await closeDesktopCapabilitiesForExit().catch(error => logDiagnostic("app-update-desktop-capabilities-close-failed", error));
           clearNativeBadgeForExit();
-          appQuitGuard?.allowImmediateQuit();
+          if (appQuitGuard !== null && !appQuitGuard.allowImmediateQuit()) {
+            throw new Error("应用正在退出，已取消安装更新");
+          }
           launchInstaller();
         } catch (error) {
           safetyGate.releaseGuard();
@@ -4389,10 +4470,10 @@ async function installAppUpdateController(currentVersionCode: number): Promise<v
     if (snapshot.status === "failed" && snapshot.failureStage === "install") {
       const shouldRestart = installStoppedServices;
       installStoppedServices = false;
-      restoreDesktopLifecycleAfterCancelledExit();
-      if (shouldRestart && standaloneCoreSupervisor === null && controller === null && mainWindow !== null && !mainWindow.isDestroyed()) {
+      const restored = restoreDesktopLifecycleAfterCancelledExit();
+      if (restored && shouldRestart && appQuitGuard?.isQuitting() !== true && standaloneCoreSupervisor === null && controller === null && mainWindow !== null && !mainWindow.isDestroyed()) {
         enqueueAction(async () => {
-          if (!appExitRequested && standaloneCoreSupervisor === null && controller === null) {
+          if (!appExitRequested && appQuitGuard?.isQuitting() !== true && standaloneCoreSupervisor === null && controller === null) {
             await bootstrap(true);
           }
         });
@@ -4614,6 +4695,7 @@ const longArticleWindows = installLongArticleWindowIpc({
   scope: () => JSON.stringify([activeHarnessOrigin, activeAccountScope?.dshHome, accountScopeReady]),
   preload: () => resolveArkmePreloadPath(moduleDirectory, app.isPackaged, process.resourcesPath),
   onQuitTimeout: windowIds => logDiagnosticSync("long-article-quit-timeout", { windowIds }),
+  onQuitWaiting: windowIds => logDiagnostic("long-article-quit-waiting-user", { windowIds }),
 });
 
 const miniAppWindows = installMiniAppWindowIpc({
@@ -4956,6 +5038,10 @@ function createMainWindow(): void {
 
   lockWindowTitle(mainWindow, appName);
   mainWindow.on('close', event => { if (!conversationQuitPrepared) { event.preventDefault(); app.quit(); } });
+  mainWindow.webContents.on("will-prevent-unload", () => {
+    const allowed = appQuitGuard?.notifyBeforeUnloadPrevented() ?? true;
+    logDiagnosticSync("app-quit-blocked-by-beforeunload", { allowed });
+  });
   mainWindow.on('closed', () => callWindow.dispose());
   mainWindow.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => { if (mainFrame && !inPlace) callWindow.dispose(); });
   mainWindow.webContents.on('render-process-gone', () => callWindow.dispose());
