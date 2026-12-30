@@ -1573,20 +1573,16 @@ async function stopHarnessForExit(options?: { mode?: "update" | "quit" | "signal
           })
         ]);
       } catch (error) {
-        // Explicit save failures (non-timeout) mean a live renderer declined discarding user data.
-        if (error instanceof ConversationDraftSaveError && !error.timedOut) {
-          logDiagnosticSync("app-quit-aborted-draft-save-failed", {
-            error: error.stack ?? error.message
-          });
-          throw new AppQuitCancelledError(error.message, error);
-        }
-        logDiagnosticSync("app-quit-step-error", {
-          step: "conversation-prepare-close",
+        // Ordinary quit never discards unconfirmed drafts (crashed windows retire automatically);
+        // SIGTERM still overrides via bounded signal shutdown in AppQuitGuard.
+        logDiagnosticSync("app-quit-aborted-draft-save-failed", {
           timedOut: error instanceof ConversationDraftSaveError ? error.timedOut : false,
-          timeoutMs: 5_500,
-          elapsedMs: Math.max(0, Date.now() - startedAt),
           error: error instanceof Error ? error.stack ?? error.message : String(error)
         });
+        throw new AppQuitCancelledError(
+          error instanceof Error ? error.message : "草稿保存失败或超时，已保留窗口",
+          error
+        );
       } finally {
         if (prepareTimer !== undefined) clearTimeout(prepareTimer);
       }
@@ -1610,6 +1606,10 @@ async function stopHarnessForExit(options?: { mode?: "update" | "quit" | "signal
       }
       if (unloadOutcome === "timeout") {
         logDiagnosticSync("app-quit-main-beforeunload-timeout");
+      }
+      if (unloadOutcome !== "signal" && typeof conversationWindows !== "undefined" && conversationWindows.size > 0) {
+        // Drain any tail edits entered in open conversation windows while mainWindow ran beforeunload.
+        await runBoundedExitStep("conversation-prepare-close-final", () => conversationWindows.prepareToClose(), 1_500);
       }
     } catch (error) {
       releaseQuitRefreshGuardLease();
@@ -5152,7 +5152,7 @@ function createMainWindow(): void {
   mainWindow.on('closed', () => callWindow.dispose());
   mainWindow.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => { if (mainFrame && !inPlace) callWindow.dispose(); });
   mainWindow.webContents.on('render-process-gone', () => callWindow.dispose());
-  mainWindow.on('closed', () => { conversationWindows.closeAll(); miniAppWindows.closeAll(); docsMiniAppWindow.closeAll(); arkoQuickWindow.invalidate(); });
+  mainWindow.on('closed', () => { if (!allowMainWindowNativeClose) conversationWindows.closeAll(); miniAppWindows.closeAll(); docsMiniAppWindow.closeAll(); arkoQuickWindow.invalidate(); });
   mainWindow.webContents.on('did-start-navigation', (_event, _url, inPlace, mainFrame) => { if (mainFrame && !inPlace) { conversationWindows.closeAll(); miniAppWindows.closeAll(); docsMiniAppWindow.closeAll(); arkoQuickWindow.invalidate(); } });
   mainWindow.webContents.on('render-process-gone', () => { conversationWindows.closeAll(); miniAppWindows.closeAll(); docsMiniAppWindow.closeAll(); arkoQuickWindow.invalidate(); });
   installNavigationPolicy(mainWindow);
