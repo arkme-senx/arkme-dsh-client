@@ -177,17 +177,17 @@ export class LongArticleWindows {
     this.quitTimer.unref?.();
     for (const entry of [...this.entries.values()]) {
       entry.closeAcknowledged = false;
+      this.quitRequestedIds.add(entry.window.id);
       if (entry.ready) {
         try {
           entry.window.show();
           entry.window.send("request-close", undefined);
-          this.quitRequestedIds.add(entry.window.id);
         } catch {
           this.finishClose(entry.window.id);
         }
       } else {
         entry.closing = true;
-        try { entry.window.close(); } catch { this.entries.delete(entry.window.id); }
+        try { entry.window.close(); } catch { this.entries.delete(entry.window.id); this.quitRequestedIds.delete(entry.window.id); }
       }
     }
     if (!this.entries.size && this.quit) {

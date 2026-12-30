@@ -325,3 +325,52 @@ it('blocks opening new windows during quit and restores opening after cancelClos
     vi.useRealTimers();
   }
 });
+
+it('force-closes an unready window whose close() hangs while keeping a responsive acknowledged editor', async () => {
+  vi.useFakeTimers();
+  try {
+    const onQuitTimeout = vi.fn();
+    const onQuitWaiting = vi.fn();
+    const windows: any[] = [];
+    const manager = new LongArticleWindows({
+      scope: () => 'runtime-1',
+      quitTimeoutMs: 100,
+      onQuitTimeout,
+      onQuitWaiting,
+      probeResponsive: async () => true,
+      create: () => {
+        const handlers: Record<string, Function> = {};
+        const window = {
+          id: windows.length + 1,
+          show: vi.fn(), focus: vi.fn(), restore: vi.fn(), isMinimized: () => false,
+          on: (name: string, fn: Function) => { handlers[name] = fn; },
+          send: vi.fn(),
+          close: vi.fn(), // hangs without emitting closed
+          destroy: vi.fn(() => handlers.closed?.()),
+          load: vi.fn(async () => {}),
+        };
+        windows.push(window);
+        return window;
+      },
+      notify: vi.fn(),
+    });
+    manager.setAccount(target.accountKey);
+    await manager.open(target); // window 1: ready & responsive
+    manager.ready(1);
+    await manager.open({ ...target, sourceKey: 'chat:2' }); // window 2: never ready, close hangs
+
+    const quit = vi.fn();
+    expect(manager.requestQuit(quit)).toBe(true);
+    manager.markCloseAcknowledged(1);
+    await vi.advanceTimersByTimeAsync(120);
+
+    expect(onQuitTimeout).toHaveBeenCalledWith([2]);
+    expect(windows[1].destroy).toHaveBeenCalledOnce();
+    expect(onQuitWaiting).toHaveBeenCalledWith([1]);
+    expect(windows[0].destroy).not.toHaveBeenCalled();
+    expect(manager.size).toBe(1);
+    expect(quit).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});

@@ -1471,21 +1471,6 @@ function isLiveDirectRecordingBusy(): boolean {
     && rendererRuntimePageState.directRecordingBusy;
 }
 
-function assertOrdinaryQuitPreconditions(): void {
-  if (isLiveDirectRecordingBusy()) {
-    logDiagnosticSync("app-quit-deferred-direct-recording", rendererRuntimePageState);
-    throw new AppQuitCancelledError("录音正在进行或仍有未保存的录音数据，已保留窗口");
-  }
-  if (typeof conversationWindows !== "undefined" && conversationWindows.hasActiveSubmissions()) {
-    logDiagnosticSync("app-quit-deferred-conversation-submission");
-    throw new AppQuitCancelledError("独立会话正在发送消息，已保留窗口");
-  }
-  if (typeof longArticleWindows !== "undefined" && longArticleWindows.size > 0) {
-    logDiagnosticSync("app-quit-deferred-long-article-open", { count: longArticleWindows.size });
-    throw new AppQuitCancelledError("仍有长文编辑窗口未关闭，已保留窗口");
-  }
-}
-
 async function stopHarnessForExit(options?: { mode?: "update" | "quit" | "signal"; signal?: NodeJS.Signals }): Promise<void> {
   const mode = options?.mode ?? "update";
   const isStrictUpdate = mode === "update";
@@ -1493,10 +1478,16 @@ async function stopHarnessForExit(options?: { mode?: "update" | "quit" | "signal
   const startedAt = Date.now();
   if (isStrictUpdate) {
     if (longArticleWindows.size > 0) throw new Error("请先保存并关闭长文窗口，再重试更新或退出");
-    await conversationWindows.prepareToClose();
-    desktopSessionSelection.invalidate();
-    await desktopSessionSelection.flush();
     appExitRequested = true;
+    try {
+      await conversationWindows.prepareToClose();
+      desktopSessionSelection.invalidate();
+      await desktopSessionSelection.flush();
+      if (longArticleWindows.size > 0) throw new Error("请先保存并关闭长文窗口，再重试更新或退出");
+    } catch (error) {
+      if (typeof appQuitGuard === "undefined" || appQuitGuard?.isQuitting() !== true) appExitRequested = false;
+      throw error;
+    }
   } else if (isSignal) {
     logDiagnosticSync("app-quit-started", { mode, signal: options?.signal ?? null });
     if (typeof longArticleWindows !== "undefined") longArticleWindows.forceCloseAll();
@@ -1512,39 +1503,12 @@ async function stopHarnessForExit(options?: { mode?: "update" | "quit" | "signal
       logDiagnosticSync("app-quit-deferred-direct-recording", rendererRuntimePageState);
       throw new AppQuitCancelledError("录音正在进行或仍有未保存的录音数据，已保留窗口");
     }
-    let prepareTimer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await Promise.race([
-        conversationWindows.prepareToClose(),
-        new Promise<never>((_resolve, reject) => {
-          prepareTimer = setTimeout(() => {
-            reject(new ConversationDraftSaveError(new Error("conversation-prepare-close timed out after 5500ms"), true));
-          }, 5_500);
-          prepareTimer.unref?.();
-        })
-      ]);
-    } catch (error) {
-      // Explicit save failures (non-timeout) mean a live renderer declined discarding user data.
-      if (error instanceof ConversationDraftSaveError && !error.timedOut) {
-        logDiagnosticSync("app-quit-aborted-draft-save-failed", {
-          error: error.stack ?? error.message
-        });
-        throw new AppQuitCancelledError(error.message, error);
-      }
-      logDiagnosticSync("app-quit-step-error", {
-        step: "conversation-prepare-close",
-        timedOut: error instanceof ConversationDraftSaveError ? error.timedOut : false,
-        timeoutMs: 5_500,
-        elapsedMs: Math.max(0, Date.now() - startedAt),
-        error: error instanceof Error ? error.stack ?? error.message : String(error)
-      });
-    } finally {
-      if (prepareTimer !== undefined) clearTimeout(prepareTimer);
-    }
-    assertOrdinaryQuitPreconditions();
+    await runBoundedExitStep("session-selection-flush", () => desktopSessionSelection.flush(), 1_000);
+    let recordingGuardOk = false;
     if (mainWindow !== null && !mainWindow.isDestroyed() && !mainRendererGone) {
       const guard = await requestRendererRefreshGuard("acquire", 1_500);
       if (guard.ok) {
+        recordingGuardOk = true;
         quitRefreshGuardLeaseToken = guard.leaseToken ?? null;
       } else if (guard.reason === "recording-busy") {
         logDiagnosticSync("app-quit-aborted-recording-guard", guard);
@@ -1552,36 +1516,55 @@ async function stopHarnessForExit(options?: { mode?: "update" | "quit" | "signal
       } else {
         logDiagnosticSync("app-quit-recording-guard-skipped", guard);
       }
+    }
+    try {
+      let prepareTimer: ReturnType<typeof setTimeout> | undefined;
       try {
-        if (typeof conversationWindows !== "undefined" && conversationWindows.hasActiveSubmissions()) {
-          logDiagnosticSync("app-quit-deferred-conversation-submission");
-          throw new AppQuitCancelledError("独立会话正在发送消息，已保留窗口");
-        }
-        if (typeof longArticleWindows !== "undefined" && longArticleWindows.size > 0) {
-          logDiagnosticSync("app-quit-deferred-long-article-open", { count: longArticleWindows.size });
-          throw new AppQuitCancelledError("仍有长文编辑窗口未关闭，已保留窗口");
-        }
-        if (!guard.ok && isLiveDirectRecordingBusy()) {
-          logDiagnosticSync("app-quit-deferred-direct-recording", rendererRuntimePageState);
-          throw new AppQuitCancelledError("录音正在进行或仍有未保存的录音数据，已保留窗口");
-        }
+        await Promise.race([
+          conversationWindows.prepareToClose(),
+          new Promise<never>((_resolve, reject) => {
+            prepareTimer = setTimeout(() => {
+              reject(new ConversationDraftSaveError(new Error("conversation-prepare-close timed out after 5500ms"), true));
+            }, 5_500);
+            prepareTimer.unref?.();
+          })
+        ]);
       } catch (error) {
-        releaseQuitRefreshGuardLease();
-        throw error;
+        // Explicit save failures (non-timeout) mean a live renderer declined discarding user data.
+        if (error instanceof ConversationDraftSaveError && !error.timedOut) {
+          logDiagnosticSync("app-quit-aborted-draft-save-failed", {
+            error: error.stack ?? error.message
+          });
+          throw new AppQuitCancelledError(error.message, error);
+        }
+        logDiagnosticSync("app-quit-step-error", {
+          step: "conversation-prepare-close",
+          timedOut: error instanceof ConversationDraftSaveError ? error.timedOut : false,
+          timeoutMs: 5_500,
+          elapsedMs: Math.max(0, Date.now() - startedAt),
+          error: error instanceof Error ? error.stack ?? error.message : String(error)
+        });
+      } finally {
+        if (prepareTimer !== undefined) clearTimeout(prepareTimer);
       }
+      if (typeof conversationWindows !== "undefined" && conversationWindows.hasActiveSubmissions()) {
+        logDiagnosticSync("app-quit-deferred-conversation-submission");
+        throw new AppQuitCancelledError("独立会话正在发送消息，已保留窗口");
+      }
+      if (typeof longArticleWindows !== "undefined" && longArticleWindows.size > 0) {
+        logDiagnosticSync("app-quit-deferred-long-article-open", { count: longArticleWindows.size });
+        throw new AppQuitCancelledError("仍有长文编辑窗口未关闭，已保留窗口");
+      }
+      if (!recordingGuardOk && isLiveDirectRecordingBusy()) {
+        logDiagnosticSync("app-quit-deferred-direct-recording", rendererRuntimePageState);
+        throw new AppQuitCancelledError("录音正在进行或仍有未保存的录音数据，已保留窗口");
+      }
+    } catch (error) {
+      releaseQuitRefreshGuardLease();
+      throw error;
     }
+    // Commit synchronously after the final draft flush so no extra IPC wait widens the edit gap.
     desktopSessionSelection.invalidate();
-    await runBoundedExitStep("session-selection-flush", () => desktopSessionSelection.flush(), 1_000);
-    if (typeof conversationWindows !== "undefined" && conversationWindows.hasActiveSubmissions()) {
-      releaseQuitRefreshGuardLease();
-      logDiagnosticSync("app-quit-deferred-conversation-submission");
-      throw new AppQuitCancelledError("独立会话正在发送消息，已保留窗口");
-    }
-    if (typeof longArticleWindows !== "undefined" && longArticleWindows.size > 0) {
-      releaseQuitRefreshGuardLease();
-      logDiagnosticSync("app-quit-deferred-long-article-open", { count: longArticleWindows.size });
-      throw new AppQuitCancelledError("仍有长文编辑窗口未关闭，已保留窗口");
-    }
     appExitRequested = true;
     disposeChildWindowsForExit();
     conversationQuitPrepared = true;
@@ -4748,7 +4731,7 @@ const conversationWindows = installConversationWindowIpc({
   draftsDirectory: () => activeAccountScope ? path.join(path.dirname(activeAccountScope.settingsPath), 'conversation-drafts') : null,
   onDraftSaveError: error => logDiagnostic('conversation-draft-save-failed', error),
   preload: () => resolveArkmePreloadPath(moduleDirectory, app.isPackaged, process.resourcesPath),
-  canOpen: () => appQuitGuard?.isQuitting() !== true,
+  canOpen: () => !appExitRequested && appQuitGuard?.isQuitting() !== true,
 });
 
 const longArticleWindows = installLongArticleWindowIpc({
@@ -4760,7 +4743,7 @@ const longArticleWindows = installLongArticleWindowIpc({
   preload: () => resolveArkmePreloadPath(moduleDirectory, app.isPackaged, process.resourcesPath),
   onQuitTimeout: windowIds => logDiagnosticSync("long-article-quit-timeout", { windowIds }),
   onQuitWaiting: windowIds => logDiagnostic("long-article-quit-waiting-user", { windowIds }),
-  canOpen: () => appQuitGuard?.isQuitting() !== true,
+  canOpen: () => !appExitRequested && appQuitGuard?.isQuitting() !== true,
 });
 
 const miniAppWindows = installMiniAppWindowIpc({
