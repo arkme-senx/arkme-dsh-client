@@ -1314,7 +1314,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         accountScopeTransitions: { reset: vi.fn() },
         accountScopeReady: true,
         deepLinks: { peek: () => undefined, markDelivered: vi.fn() },
-        createExtensionShareHarnessUrl: (base: string) => `${base}?share=1`,
+        createDeepLinkHarnessUrl: (base: string) => `${base}?share=1`,
         focusMainWindow: vi.fn(),
         app: { getPath: () => "/tmp/u" },
         accountScopeLaunchPaths: () => ({ userDataPath: "/tmp/u", dshHome: "/tmp/dsh", settingsPath: "/tmp/s.json", accountScopeRequired: false, runtimeScopeRef: "web:1" }),
@@ -1433,7 +1433,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         accountScopeTransitions: { reset: vi.fn() },
         accountScopeReady: true,
         deepLinks: { peek: () => undefined, markDelivered: vi.fn() },
-        createExtensionShareHarnessUrl: (base: string) => base,
+        createDeepLinkHarnessUrl: (base: string) => base,
         focusMainWindow: vi.fn(),
         app: { getPath: () => "/tmp/u" },
         accountScopeLaunchPaths: () => ({ userDataPath: "/tmp/u", dshHome: "/tmp/dsh", settingsPath: "/tmp/s.json", accountScopeRequired: false, runtimeScopeRef: "web:1" }),
@@ -1529,7 +1529,7 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
           peek: () => ({ extensionId: "ext-1" }),
           markDelivered: vi.fn()
         },
-        createExtensionShareHarnessUrl: (base: string) => `${base}/?share=ext-1`,
+        createDeepLinkHarnessUrl: (base: string) => `${base}/?share=ext-1`,
         focusMainWindow: vi.fn(),
         logDiagnostic: vi.fn(),
         logUprightTiming: vi.fn()
