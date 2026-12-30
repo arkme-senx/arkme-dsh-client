@@ -564,6 +564,8 @@ ipcMain.handle("arkme-desktop-engine:set-lazy", async (event, value: unknown) =>
 let appUpdateController: ArkmeAppUpdateController | null = null;
 let appQuitGuard: AppQuitGuard | null = null;
 let quitRefreshGuardLeaseToken: string | null = null;
+let allowMainWindowNativeClose = false;
+let cancelMainWindowQuitConfirm: ((reason: "signal" | "prevented") => void) | null = null;
 let desktopResumeGeneration = 0;
 let desktopSuspended = false;
 let lifecycleHooksInstalled = false;
@@ -1163,6 +1165,7 @@ function registerApplicationLifecycle(): void {
     },
     onSignalInterrupt: (signal) => {
       logDiagnosticSync("app-quit-signal-interrupt", { signal });
+      cancelMainWindowQuitConfirm?.("signal");
       if (typeof longArticleWindows !== "undefined") longArticleWindows.forceCloseAll();
     },
     onHardTimeout: (context) => {
@@ -1464,6 +1467,50 @@ function releaseQuitRefreshGuardLease(): void {
   void requestRendererRefreshGuard("release", 500, lease).catch(() => undefined);
 }
 
+async function confirmMainWindowCloseForQuit(): Promise<"closed" | "prevented" | "timeout" | "signal"> {
+  const window = mainWindow;
+  if (
+    window === null
+    || window.isDestroyed()
+    || mainRendererGone
+    || window.webContents.isDestroyed()
+    || window.webContents.isCrashed()
+  ) {
+    return "closed";
+  }
+  const contents = window.webContents;
+  return await new Promise<"closed" | "prevented" | "timeout" | "signal">(resolve => {
+    let settled = false;
+    const finish = (outcome: "closed" | "prevented" | "timeout" | "signal") => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cancelMainWindowQuitConfirm = null;
+      if (outcome === "prevented") allowMainWindowNativeClose = false;
+      try { window.removeListener("closed", onClosed); } catch {}
+      try { contents.removeListener("render-process-gone", onClosed); } catch {}
+      try { contents.removeListener("destroyed", onClosed); } catch {}
+      if (outcome === "timeout") {
+        try { if (!window.isDestroyed()) window.destroy(); } catch {}
+      }
+      resolve(outcome);
+    };
+    const onClosed = () => finish("closed");
+    cancelMainWindowQuitConfirm = reason => finish(reason);
+    const timer = setTimeout(() => finish("timeout"), 2_000);
+    timer.unref?.();
+    window.once("closed", onClosed);
+    contents.once("render-process-gone", onClosed);
+    contents.once("destroyed", onClosed);
+    allowMainWindowNativeClose = true;
+    try {
+      window.close();
+    } catch {
+      finish("closed");
+    }
+  });
+}
+
 function isLiveDirectRecordingBusy(): boolean {
   return mainWindow !== null
     && !mainWindow.isDestroyed()
@@ -1553,6 +1600,15 @@ async function stopHarnessForExit(options?: { mode?: "update" | "quit" | "signal
       if (!recordingGuardOk && isLiveDirectRecordingBusy()) {
         logDiagnosticSync("app-quit-deferred-direct-recording", rendererRuntimePageState);
         throw new AppQuitCancelledError("录音正在进行或仍有未保存的录音数据，已保留窗口");
+      }
+      // Confirm mainWindow beforeunload BEFORE destroying child windows or stopping Core/Harness.
+      const unloadOutcome = await confirmMainWindowCloseForQuit();
+      if (unloadOutcome === "prevented") {
+        logDiagnosticSync("app-quit-aborted-main-beforeunload");
+        throw new AppQuitCancelledError("主窗口阻止卸载，已保留应用运行");
+      }
+      if (unloadOutcome === "timeout") {
+        logDiagnosticSync("app-quit-main-beforeunload-timeout");
       }
     } catch (error) {
       releaseQuitRefreshGuardLease();
@@ -5080,10 +5136,16 @@ function createMainWindow(): void {
   }, statusHtmlPath, runtimeEnvironment);
 
   lockWindowTitle(mainWindow, appName);
-  mainWindow.on('close', event => { if (!conversationQuitPrepared) { event.preventDefault(); app.quit(); } });
-  mainWindow.webContents.on("will-prevent-unload", () => {
+  mainWindow.on('close', event => { if (!conversationQuitPrepared && !allowMainWindowNativeClose) { event.preventDefault(); app.quit(); } });
+  mainWindow.webContents.on("will-prevent-unload", event => {
+    if (cancelMainWindowQuitConfirm !== null) {
+      cancelMainWindowQuitConfirm("prevented");
+      logDiagnosticSync("app-quit-blocked-by-beforeunload", { allowed: true, phase: "preflight" });
+      return;
+    }
     const allowed = appQuitGuard?.notifyBeforeUnloadPrevented() ?? true;
     if (allowed) releaseQuitRefreshGuardLease();
+    else event.preventDefault();
     logDiagnosticSync("app-quit-blocked-by-beforeunload", { allowed });
   });
   mainWindow.on('closed', () => callWindow.dispose());
